@@ -287,7 +287,11 @@ impl ProgramStatusTracker {
         }
     }
 
-    pub(crate) fn observe(&mut self, update: ProgramStatusUpdate) -> Option<String> {
+    pub(crate) fn observe(
+        &mut self,
+        update: ProgramStatusUpdate,
+        seen_on_arrival: bool,
+    ) -> Option<String> {
         let next =
             match update {
                 ProgramStatusUpdate::Report(body) => parse_report(&body)?,
@@ -315,6 +319,14 @@ impl ProgramStatusTracker {
         }
         let previous = std::mem::replace(&mut self.current, next);
         let next = self.current.as_ref()?;
+        if seen_on_arrival
+            && next.pending_kind().is_some()
+            && previous
+                .as_ref()
+                .is_none_or(|previous| !next.matches_acknowledged(previous, false))
+        {
+            self.acknowledged = Some(next.clone());
+        }
         if previous.as_ref().is_some_and(|previous| {
             previous.state == next.state
                 && previous
@@ -340,7 +352,7 @@ mod tests {
     use super::*;
 
     fn report(tracker: &mut ProgramStatusTracker, body: &str) -> Option<String> {
-        tracker.observe(ProgramStatusUpdate::Report(body.as_bytes().to_vec()))
+        tracker.observe(ProgramStatusUpdate::Report(body.as_bytes().to_vec()), false)
     }
 
     #[test]
@@ -359,7 +371,10 @@ mod tests {
             report(&mut tracker, "state=done:app=Example").as_deref(),
             Some("Example is done")
         );
-        assert_eq!(tracker.observe(ProgramStatusUpdate::PromptStart), None);
+        assert_eq!(
+            tracker.observe(ProgramStatusUpdate::PromptStart, false),
+            None
+        );
         assert_eq!(report(&mut tracker, "state=done:app=Example"), None);
         assert_eq!(report(&mut tracker, "state=working:app=Example"), None);
         assert_eq!(
@@ -414,7 +429,11 @@ mod tests {
         assert_eq!(tracker.pending().unwrap().1.reason(), "approval");
         tracker.acknowledge();
         tracker.restore(None);
-        assert!(tracker.observe(ProgramStatusUpdate::PromptStart).is_none());
+        assert!(
+            tracker
+                .observe(ProgramStatusUpdate::PromptStart, false)
+                .is_none()
+        );
         report(&mut tracker, approval);
         assert!(tracker.pending().is_some());
     }

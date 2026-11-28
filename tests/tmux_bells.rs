@@ -1212,6 +1212,63 @@ fn pending_tmux_chooser_prioritizes_and_acknowledges_only_visits() {
 }
 
 #[test]
+fn active_events_are_seen_at_arrival_even_without_terminal_focus() {
+    let (mut app, mut sr, recorder, _clock, mut physical) = make_app(true);
+    let mut router = add_ready_connection(&mut app, &mut sr, &mut physical, 1);
+    sr.set_program_status_announcements(false);
+    sr.set_tmux_bell_mode(TmuxBellMode::Off);
+    app.drain_scheduled_output(&mut physical, true).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[O", &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(!sr.terminal_focused());
+
+    let done = "\\033]7501;state=done:app=Sample\\033\\134";
+    for record in [
+        pane_output(20, done), // Active on arrival.
+        pane_output(20, "\\007"),
+        b"%window-pane-changed @10 %23\n".to_vec(),
+        pane_output(20, done), // Unchanged reports do not rearm a seen status.
+        pane_output(23, "\\007"), // Active even before the render is committed.
+        b"%window-pane-changed @10 %20\n".to_vec(),
+    ] {
+        feed(&mut app, &mut sr, &mut router, &record, &mut physical);
+    }
+    // Leave the original pane too so its event cannot merely be hidden by
+    // the chooser's current-pane filter.
+    feed(
+        &mut app,
+        &mut sr,
+        &mut router,
+        b"%session-window-changed $1 @11\n",
+        &mut physical,
+    );
+    app.drain_scheduled_output(&mut physical, true).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[I", &mut Vec::new(), &mut physical)
+        .unwrap();
+    recorder.clear();
+    app.show_pending_tmux_panes(&mut sr, &mut physical).unwrap();
+    assert!(!app.has_overlay());
+    assert_eq!(recorder.messages(), ["No pending panes"]);
+
+    for (pane, data) in [
+        (20, "\\033]7501;state=error:app=Sample\\033\\134"),
+        (23, "\\007"),
+    ] {
+        feed(
+            &mut app,
+            &mut sr,
+            &mut router,
+            &pane_output(pane, data),
+            &mut physical,
+        );
+    }
+    app.show_pending_tmux_panes(&mut sr, &mut physical).unwrap();
+    let rows = app.debug_active_view_contents();
+    assert!(rows.contains("window 1, pane 1, Sample, failed"), "{rows}");
+    assert!(rows.contains("window 1, pane 2, bell"), "{rows}");
+}
+
+#[test]
 fn pending_pane_acknowledgment_waits_for_presentation() {
     let (mut app, mut sr, recorder, _clock, mut physical) = make_app(true);
     let mut router = add_ready_connection(&mut app, &mut sr, &mut physical, 1);
@@ -1224,17 +1281,15 @@ fn pending_pane_acknowledgment_waits_for_presentation() {
         &pane_output(21, "\\033]7501;state=done\\033\\134"),
         &mut physical,
     );
-    // The two location changes coalesce. The briefly selected pane was
-    // never presented, so the report is still available.
-    for window in [11, 10] {
-        let notification = format!("%session-window-changed $1 @{window}\n");
-        feed(
-            &mut app,
-            &mut sr,
-            &mut router,
-            notification.as_bytes(),
-            &mut physical,
-        );
+    // The two location changes coalesce. A repeat of the unseen status
+    // and a fresh bell do not acknowledge that older report.
+    for record in [
+        b"%session-window-changed $1 @11\n".to_vec(),
+        pane_output(21, "\\033]7501;state=done\\033\\134"),
+        pane_output(21, "\\007"),
+        b"%session-window-changed $1 @10\n".to_vec(),
+    ] {
+        feed(&mut app, &mut sr, &mut router, &record, &mut physical);
     }
     app.drain_scheduled_output(&mut physical, true).unwrap();
     app.show_pending_tmux_panes(&mut sr, &mut physical).unwrap();

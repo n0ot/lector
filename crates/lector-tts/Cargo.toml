@@ -1,6 +1,6 @@
 [package]
 name = "lector-tts"
-version = "0.5.0"
+version = "0.5.1"
 authors = ["Nolan Darilek <nolan@thewordnerd.info>"]
 edition = "2024"
 rust-version.workspace = true

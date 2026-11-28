@@ -357,23 +357,37 @@ impl ViewStack {
             .downcast_mut::<crate::views::TmuxConnectionView>()
     }
 
-    pub(crate) fn active_tmux_chooser_mut(&mut self) -> Option<&mut crate::views::TmuxChooserView> {
-        self.views
-            .last_mut()?
-            .as_any_mut()
-            .downcast_mut::<crate::views::TmuxChooserView>()
-    }
-
-    pub(crate) fn tmux_chooser_by_id_mut(
+    pub(crate) fn update_tmux_choosers(
         &mut self,
-        view_id: crate::presentation::ViewId,
-    ) -> Option<&mut crate::views::TmuxChooserView> {
-        self.views[self.base_count..].iter_mut().find_map(|view| {
-            let chooser = view
+        connection_id: u64,
+        mut update: impl FnMut(
+            &mut crate::views::TmuxChooserView,
+            &crate::views::TmuxConnectionView,
+        ) -> bool,
+    ) -> bool {
+        let (base, overlays) = self.views.split_at_mut(self.base_count);
+        if overlays.is_empty() {
+            return false;
+        }
+        let Some(connection) = base.iter().find_map(|view| {
+            view.as_any()
+                .downcast_ref::<crate::views::TmuxConnectionView>()
+                .filter(|connection| connection.connection_id() == connection_id)
+        }) else {
+            return false;
+        };
+        let active = overlays.len() - 1;
+        let mut active_changed = false;
+        for (index, view) in overlays.iter_mut().enumerate() {
+            if let Some(chooser) = view
                 .as_any_mut()
-                .downcast_mut::<crate::views::TmuxChooserView>()?;
-            (chooser.model().view_id() == view_id).then_some(chooser)
-        })
+                .downcast_mut::<crate::views::TmuxChooserView>()
+                .filter(|chooser| chooser.connection_id() == Some(connection_id))
+            {
+                active_changed |= update(chooser, connection) && index == active;
+            }
+        }
+        active_changed
     }
 
     pub(crate) fn active_tmux_connection_chooser_mut(

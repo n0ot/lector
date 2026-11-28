@@ -347,7 +347,7 @@ impl App {
             .view_stack
             .root_mut()
             .model()
-            .program_status_announcements(&mut terminal_update);
+            .program_status_announcements(&mut terminal_update, false);
         let current = self.view_stack.presented_tmux_connection_mut().is_none();
         Self::announce_program_status(sr, announcements, current)?;
         let output_screen = (
@@ -923,7 +923,7 @@ impl App {
             &destroyed_gateway_panes,
             &destroyed_gateway_windows,
         )?;
-        let chooser_updated = sync_topology && self.sync_tmux_panes(connection_id)?;
+        let mut chooser_updated = sync_topology && self.sync_tmux_panes(connection_id)?;
         let tmux_review_source_ready = self
             .view_stack
             .active_tmux_connection_mut()
@@ -935,8 +935,7 @@ impl App {
             self.open_review(sr, false, term_out)?;
         }
         // 4. Applying captures may raise new render/announcement/resume work.
-        let pending_pane_state_changed = sync_topology
-            || bootstrap_reply.is_some()
+        let capture_changed = bootstrap_reply.is_some()
             || matches!(pane_resync_result, Some(TmuxPaneResyncResult::Success(..)));
         if let Some(pane_id) = bootstrap_status_sampled {
             self.process_tmux_output_in_order(sr, connection_id, pane_id, &[], term_out)?;
@@ -1213,7 +1212,10 @@ impl App {
             inventory_finished.then_some(connection_id),
             term_out,
         )?;
-        if pending_pane_state_changed && self.refresh_pending_tmux_panes() {
+        if capture_changed {
+            chooser_updated |= self.sync_tmux_chooser_rows(connection_id);
+        }
+        if (sync_topology || capture_changed) && self.refresh_pending_tmux_panes() {
             self.render_active_view(term_out)?;
         }
         if let Some((pane_id, bytes)) = pane_output {
@@ -1343,25 +1345,31 @@ impl App {
         bytes: &[u8],
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        let mut queued = self
-            .pending_tmux_background_output
-            .take((connection_id, pane_id));
-        let bytes = if let Some(queued) = &mut queued {
-            // Older retained bytes must precede immediate output when a
-            // pane becomes visible or starts carrying a nested connection.
-            queued.extend(bytes);
-            let bytes = queued.make_contiguous();
-            if self.discard_stale_tmux_pane_output(connection_id, pane_id, bytes) {
+        let seen_on_arrival = self
+            .view_stack
+            .base_tmux_pane()
+            .is_some_and(|pane| pane.connection_id == connection_id && pane.pane_id == pane_id);
+        let key = (connection_id, pane_id);
+        if let Some(mut queued) = self.pending_tmux_background_output.take(key) {
+            // Queued bytes arrived in the background. If the pane now owns
+            // input, parse the older bytes first without marking their events
+            // seen. A sequence completed in the new batch belongs to that batch.
+            if !seen_on_arrival {
+                queued.extend(bytes);
+            }
+            let queued = queued.make_contiguous();
+            if self.discard_stale_tmux_pane_output(connection_id, pane_id, queued) {
                 return Ok(());
             }
-            bytes
-        } else {
-            bytes
-        };
+            self.process_tmux_pane_output(sr, connection_id, pane_id, queued, false, term_out)?;
+            if !seen_on_arrival {
+                return Ok(());
+            }
+        }
         if bytes.is_empty() {
             return Ok(());
         }
-        self.process_tmux_pane_output(sr, connection_id, pane_id, bytes, term_out)
+        self.process_tmux_pane_output(sr, connection_id, pane_id, bytes, seen_on_arrival, term_out)
     }
 
     fn process_or_defer_tmux_pane_output(
@@ -1403,7 +1411,14 @@ impl App {
             self.tmux_hidden_output_bytes_this_turn = self
                 .tmux_hidden_output_bytes_this_turn
                 .saturating_add(bytes.len());
-            return self.process_tmux_pane_output(sr, connection_id, pane_id, bytes, term_out);
+            return self.process_tmux_pane_output(
+                sr,
+                connection_id,
+                pane_id,
+                bytes,
+                false,
+                term_out,
+            );
         }
 
         self.defer_tmux_pane_output(connection_id, pane_id, bytes);
@@ -1582,7 +1597,7 @@ impl App {
             };
             remaining -= bytes.len();
             if !self.discard_stale_tmux_pane_output(key.0, key.1, &bytes) {
-                self.process_tmux_pane_output(sr, key.0, key.1, &bytes, term_out)?;
+                self.process_tmux_pane_output(sr, key.0, key.1, &bytes, false, term_out)?;
             }
         }
         Ok(())
@@ -1753,6 +1768,7 @@ impl App {
         connection_id: u64,
         pane_id: crate::tmux_model::PaneId,
         bytes: &[u8],
+        seen_on_arrival: bool,
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let (is_visible, is_active_pane) =
@@ -1769,7 +1785,7 @@ impl App {
         let mut outcome = self
             .view_stack
             .tmux_connection_mut(connection_id)
-            .map(|view| view.process_output(pane_id, bytes, is_active_pane))
+            .map(|view| view.process_output(pane_id, bytes, is_active_pane, seen_on_arrival))
             .transpose()?
             .flatten();
         // Current tmux asks a control client to supply default-colour reports.
@@ -1796,6 +1812,9 @@ impl App {
         let pending_changed = outcome
             .as_ref()
             .is_some_and(|outcome| outcome.pending_changed);
+        let description_changed = outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.description_changed);
         let output_screen = outcome.as_ref().map(|outcome| {
             (
                 outcome.update.screen_after,
@@ -1829,7 +1848,9 @@ impl App {
                 );
             }
         }
-        if pending_changed && self.refresh_pending_tmux_panes() {
+        let pending_updated = pending_changed && self.refresh_pending_tmux_panes();
+        let chooser_updated = description_changed && self.sync_tmux_chooser_rows(connection_id);
+        if pending_updated || chooser_updated {
             self.render_active_view(term_out)?;
         }
         Ok(())
@@ -2126,13 +2147,22 @@ impl App {
         for pane_id in pane_resync_requests {
             self.queue_tmux_pane_resync(connection_id, pane_id)?;
         }
-        let chooser_updated = self
-            .view_stack
-            .active_tmux_chooser_mut()
-            .filter(|chooser| chooser.connection_id() == Some(connection_id))
-            .map(|chooser| chooser.sync_topology(&topology))
-            .is_some();
-        Ok(chooser_updated)
+        Ok(self.sync_tmux_chooser_rows(connection_id))
+    }
+
+    fn sync_tmux_chooser_rows(&mut self, connection_id: u64) -> bool {
+        let Some(topology) = self
+            .tmux_connections
+            .iter()
+            .find(|connection| connection.id == connection_id)
+            .map(|connection| &connection.topology)
+        else {
+            return false;
+        };
+        self.view_stack
+            .update_tmux_choosers(connection_id, |chooser, connection| {
+                chooser.sync_connection(topology, Some(connection))
+            })
     }
 
     fn queue_tmux_bootstrap_capture(

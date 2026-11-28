@@ -57,7 +57,7 @@ pub struct LocationProgram {
 }
 
 impl LocationProgram {
-    fn describe(&self, title: &str, fallback: &str) -> String {
+    pub(crate) fn describe(&self, title: &str, fallback: &str) -> String {
         let name = self.name.as_deref().filter(|name| !name.is_empty());
         let subject = name.unwrap_or(fallback);
         let mut label = if title.is_empty() {

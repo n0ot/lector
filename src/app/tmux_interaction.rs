@@ -1572,6 +1572,7 @@ impl App {
                 );
             }
         };
+        chooser.sync_connection(&topology, self.view_stack.tmux_connection(connection_id));
         let view_id = views::ViewController::model(&mut chooser).view_id();
         self.handle_view_action(sr, views::ViewAction::Push(Box::new(chooser)), term_out)?;
         for (kind, bytes) in queries {
@@ -1600,15 +1601,23 @@ impl App {
         else {
             return Ok(());
         };
-        let announcement = self
-            .view_stack
-            .tmux_chooser_by_id_mut(reply.view_id)
-            .and_then(|chooser| {
-                chooser.apply_tree_reply(reply.kind, reply.status, &reply.output, topology)
-            });
-        if let Some(announcement) = announcement
-            && self.view_stack.logical_active_view_id() == reply.view_id
-        {
+        let mut announcement = None;
+        let active_updated =
+            self.view_stack
+                .update_tmux_choosers(connection_id, |chooser, connection| {
+                    if views::ViewController::model(chooser).view_id() != reply.view_id {
+                        return false;
+                    }
+                    announcement = chooser.apply_tree_reply(
+                        reply.kind,
+                        reply.status,
+                        &reply.output,
+                        topology,
+                        connection,
+                    );
+                    announcement.is_some()
+                });
+        if active_updated && let Some(announcement) = announcement {
             self.render_active_view(term_out)?;
             sr.speak(&announcement, false)?;
         }
@@ -1655,7 +1664,8 @@ impl App {
             return Ok(false);
         };
         let (rows, cols) = self.view_stack.root_mut().model().live_size();
-        let chooser = create(rows, cols, connection_id, &topology);
+        let mut chooser = create(rows, cols, connection_id, &topology);
+        chooser.sync_connection(&topology, self.view_stack.tmux_connection(connection_id));
         self.handle_view_action(sr, views::ViewAction::Push(Box::new(chooser)), term_out)?;
         Ok(true)
     }
@@ -1714,12 +1724,50 @@ impl App {
             }
             return Ok(());
         }
+        if let views::TmuxChooserTarget::WindowPane(window_id, pane_id) = target {
+            let destination = self
+                .tmux_connections
+                .iter()
+                .find(|connection| connection.id == connection_id)
+                .and_then(|connection| {
+                    let topology = &connection.topology;
+                    let session = topology.session(topology.attached_session()?)?;
+                    (session.windows.values().any(|id| *id == window_id)
+                        && topology
+                            .pane(pane_id)
+                            .is_some_and(|pane| pane.window_id == window_id))
+                    .then_some(session.id)
+                });
+            let Some(session_id) = destination else {
+                self.emit_physical_bells(term_out, 1)?;
+                return Ok(());
+            };
+            self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
+            // This generated target is constrained to the attached session.
+            // tmux can select the window and its pane together by stable ID.
+            let description = format!(
+                "switch-client -E -t '${}:@{}.%{}'",
+                session_id.0, window_id.0, pane_id.0,
+            );
+            self.pending_tmux_commands.push_back(PendingTmuxCommand {
+                connection_id,
+                bytes: format!("{description}\n").into_bytes(),
+                expected_replies: vec![ExpectedTmuxReply::UserCommand {
+                    description,
+                    show_success: false,
+                }],
+                kind: PendingTmuxCommandKind::Ordinary,
+            });
+            return Ok(());
+        }
         let command = self
             .tmux_connections
             .iter()
             .find(|connection| connection.id == connection_id)
             .and_then(|connection| match target {
-                views::TmuxChooserTarget::Session(_) | views::TmuxChooserTarget::PendingPane(_) => {
+                views::TmuxChooserTarget::Session(_)
+                | views::TmuxChooserTarget::PendingPane(_)
+                | views::TmuxChooserTarget::WindowPane(..) => {
                     unreachable!("handled separately")
                 }
                 views::TmuxChooserTarget::Window(window_id) => {

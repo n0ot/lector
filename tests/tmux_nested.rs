@@ -670,6 +670,59 @@ fn current_location_keeps_matching_pane_ids_in_nested_connections_separate() {
 }
 
 #[test]
+fn pending_events_use_the_actual_input_connection_for_matching_pane_ids() {
+    let (mut app, mut sr, _, mut physical) = recording_app();
+    sr.set_program_status_announcements(false);
+    sr.set_tmux_bell_mode(lector::screen_reader::TmuxBellMode::Off);
+    ready_root(&mut app, &mut sr, &mut physical);
+    start_nested(&mut app, &mut sr, &mut physical, 1);
+    ready_nested_with_layout(&mut app, &mut sr, &mut physical, 1, "inner", "child", true);
+    acknowledge_root_replies(&mut app, &mut sr, &mut physical, 120);
+    feed_at_depth(
+        &mut app,
+        &mut sr,
+        &mut physical,
+        1,
+        b"%window-pane-changed @10 %21\n",
+    );
+    app.activate_tmux_connection(1, &mut sr, &mut physical)
+        .unwrap();
+    feed_at_depth(
+        &mut app,
+        &mut sr,
+        &mut physical,
+        0,
+        b"%window-pane-changed @10 %21\n",
+    );
+
+    // Both connections select pane 21 locally. Only the outer one owns input.
+    for (depth, app_name) in [(0, "Outer"), (1, "Inner")] {
+        let report = format!("\x1b]7501;state=done:app={app_name}\x1b\\\x07");
+        feed_at_depth(
+            &mut app,
+            &mut sr,
+            &mut physical,
+            depth,
+            &pane_output(21, report.as_bytes()),
+        );
+    }
+    feed_at_depth(
+        &mut app,
+        &mut sr,
+        &mut physical,
+        0,
+        b"%window-pane-changed @10 %20\n",
+    );
+    input(&mut app, &mut sr, &mut physical, b"\x1bP");
+    let rows = app.debug_active_view_contents();
+    assert!(rows.contains("Inner, done"), "{rows}");
+    assert!(
+        !rows.contains("Outer, done") && !rows.contains(", bell"),
+        "{rows}"
+    );
+}
+
+#[test]
 fn pending_pane_visit_routes_nested_colliding_ids_and_rejects_target_loss() {
     let (mut app, mut sr, recorder, mut physical) = recording_app();
     sr.set_program_status_announcements(false);
@@ -1102,7 +1155,7 @@ fn parent_session_switch_links_the_nested_carrier_before_switching() {
     );
     let chooser = app.debug_active_view_contents();
     assert!(chooser.contains("@11 1 foo"), "{chooser:?}");
-    assert!(chooser.contains("@12 2 other"), "{chooser:?}");
+    assert!(chooser.contains("@12 2, pane 1 - other"), "{chooser:?}");
     assert!(
         !chooser.contains("1000000") && !chooser.contains("@10"),
         "Lector's carrier alias leaked into its window chooser: {chooser:?}"
