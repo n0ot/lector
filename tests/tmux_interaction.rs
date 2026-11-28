@@ -344,8 +344,8 @@ fn window_and_pane_choosers_never_flatten_other_scopes() {
 
     let mut panes = TmuxChooserView::panes(8, 60, 1, &topology);
     let pane_text = panes.model().contents_full();
-    assert!(pane_text.contains("%20 pane 1 - left"));
-    assert!(pane_text.contains("%23 pane 2 - right"));
+    assert!(pane_text.contains("%20 pane 1.1 - left"));
+    assert!(pane_text.contains("%23 pane 1.2 - right"));
     assert!(!pane_text.contains("%21"));
     assert!(!pane_text.contains("%22"));
     assert_eq!(
@@ -533,7 +533,7 @@ fn prefix_window_chooser_describes_active_and_expanded_panes() {
         rows.contains("@10 1 duplicate, Plan - Project North (sAmPlE) (working)"),
         "{rows}"
     );
-    assert!(rows.contains("@11 2 duplicate, pane 1"), "{rows}");
+    assert!(rows.contains("@11 2 duplicate, pane 2.1"), "{rows}");
     assert!(
         !rows.contains("Project South") && !rows.contains("(done)"),
         "{rows}"
@@ -1129,7 +1129,7 @@ fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
         &mut app,
         &mut sr,
         &mut physical,
-        ["pane 1 - left", "tmux, work, 1.1: pane 1 - left"],
+        ["pane 1.1 - left", "tmux, work, 1.1: pane 1.1 - left"],
     );
     app.handle_pty(
         &mut sr,
@@ -1192,7 +1192,7 @@ fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
         &mut app,
         &mut sr,
         &mut physical,
-        ["pane 2", "tmux, work, 1.2: pane 2"],
+        ["pane 1.2", "tmux, work, 1.2: pane 1.2"],
     );
 
     app.handle_pty(
@@ -1207,7 +1207,7 @@ fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
         &mut app,
         &mut sr,
         &mut physical,
-        ["pane 2 (working)", "tmux, work, 1.2: pane 2 (working)"],
+        ["pane 1.2 (working)", "tmux, work, 1.2: pane 1.2 (working)"],
     );
 
     assert!(

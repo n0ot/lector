@@ -436,7 +436,7 @@ fn identical_tmux_ids_remain_isolated_across_connections_input_replies_and_speec
             .0
             .borrow()
             .iter()
-            .any(|message| message == "tmux, same, 1: pane 1 - same"),
+            .any(|message| message == "tmux, same, 1: pane 1.1 - same"),
         "speech={:?}",
         recorder.0.borrow()
     );
@@ -496,8 +496,8 @@ fn tmux_title_receipt_cannot_rename_the_still_presented_standalone_terminal() {
     assert_eq!(
         &*recorder.0.borrow(),
         &[
-            "pane 1 - Pane label",
-            "tmux, fixture, 1: pane 1 - Pane label"
+            "pane 1.1 - Pane label",
+            "tmux, fixture, 1: pane 1.1 - Pane label"
         ]
     );
 }

@@ -65,6 +65,14 @@ pub struct Session {
     pub active_window: Option<WindowId>,
 }
 
+impl Session {
+    pub(crate) fn window_index(&self, window: WindowId) -> Option<u32> {
+        self.windows
+            .iter()
+            .find_map(|(&index, &id)| (id == window).then_some(index))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Window {
     pub id: WindowId,
@@ -389,10 +397,7 @@ impl TmuxTopology {
     pub fn attached_location(&self) -> Option<TmuxLocation> {
         let session = self.session(self.attached_session?)?;
         let window_id = session.active_window?;
-        let (&window_index, _) = session
-            .windows
-            .iter()
-            .find(|(_, candidate)| **candidate == window_id)?;
+        let window_index = session.window_index(window_id)?;
         let window = self.window(window_id)?;
         let pane_id = window.active_pane;
         let pane_index = pane_id.and_then(|pane_id| self.pane(pane_id).map(|pane| pane.index));

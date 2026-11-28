@@ -450,7 +450,7 @@ impl TmuxChooserView {
                             label.push_str(&window.name);
                         }
                         label.push_str(", ");
-                        label.push_str(&program.describe(title, &format!("pane {}", pane.index)));
+                        label.push_str(&program.describe_pane(title, *index, pane.index));
                     } else if !window.name.is_empty() {
                         label.push(' ');
                         label.push_str(&window.name);
@@ -462,14 +462,18 @@ impl TmuxChooserView {
                     items.extend(panes_by_window.get(window_id).into_iter().flatten().map(
                         |pane| ChooserItem {
                             target: TmuxChooserTarget::WindowPane(*window_id, pane.id),
-                            label: format!("  {}", pane_label(pane, connection)),
+                            label: format!("  {}", pane_label(pane, *index, connection)),
                         },
                     ));
                 }
                 items
             }
-            TmuxChooserScope::Panes(_, window_id) => window_panes(topology, window_id)
-                .map(|pane| ChooserItem {
+            TmuxChooserScope::Panes(session_id, window_id) => topology
+                .session(session_id)
+                .and_then(|session| session.window_index(window_id))
+                .into_iter()
+                .flat_map(|index| window_panes(topology, window_id).map(move |pane| (index, pane)))
+                .map(|(index, pane)| ChooserItem {
                     target: TmuxChooserTarget::Pane(pane.id),
                     label: if self
                         .tree_rows
@@ -478,7 +482,7 @@ impl TmuxChooserView {
                     {
                         format!("%{} {} {}", pane.id.0, pane.index, pane.title)
                     } else {
-                        pane_label(pane, connection)
+                        pane_label(pane, index, connection)
                     },
                 })
                 .collect(),
@@ -770,12 +774,11 @@ fn pane_location<'a>(
     )
 }
 
-fn pane_label(pane: &Pane, connection: Option<&TmuxConnectionView>) -> String {
+fn pane_label(pane: &Pane, window_index: u32, connection: Option<&TmuxConnectionView>) -> String {
     let (title, program) = pane_location(pane, connection);
-    let number = format!("pane {}", pane.index);
-    let description = program.describe(title, &number);
+    let description = program.describe_pane(title, window_index, pane.index);
     if program.name.is_some() {
-        format!("%{} {number}, {description}", pane.id.0)
+        format!("%{} pane {}, {description}", pane.id.0, pane.index)
     } else {
         format!("%{} {description}", pane.id.0)
     }

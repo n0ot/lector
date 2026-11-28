@@ -57,6 +57,10 @@ pub struct LocationProgram {
 }
 
 impl LocationProgram {
+    pub(crate) fn describe_pane(&self, title: &str, window: u32, pane: u32) -> String {
+        self.describe(title, &format!("pane {window}.{pane}"))
+    }
+
     pub(crate) fn describe(&self, title: &str, fallback: &str) -> String {
         let name = self.name.as_deref().filter(|name| !name.is_empty());
         let subject = name.unwrap_or(fallback);
@@ -128,7 +132,7 @@ impl PresentedLocation {
                 pane_number,
                 program,
             } => {
-                let label = program.describe(title, &format!("pane {pane_number}"));
+                let label = program.describe_pane(title, location.window_index, *pane_number);
                 if detailed {
                     format!(
                         "tmux, {}, {}: {label}",
