@@ -108,11 +108,11 @@ Each chooser is scoped so that similar names from elsewhere never mix in:
 
 Each row includes the stable ID, so duplicate names stay distinguishable.
 
-The selection is held by stable ID. It survives renames and topology
-changes. If the selected item is destroyed, selection moves to the first
-remaining match. Long lists scroll in a bounded viewport that keeps the
-selection and help line visible. The physical cursor sits on the selected
-row.
+The selection is held by stable ID. If an update removes the selected row
+or makes it stop matching the search, the selection clears. Moving with
+the arrow keys or editing the search selects a match again. Long lists
+scroll in a bounded viewport that keeps the selection and help line
+visible. The physical cursor sits on the selected row.
 
 The command prompt keeps 100 history entries per connection. Pasted control
 characters are shown as visible symbols.

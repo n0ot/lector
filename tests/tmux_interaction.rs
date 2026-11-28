@@ -587,6 +587,50 @@ fn prefix_window_chooser_describes_active_and_expanded_panes() {
 }
 
 #[test]
+fn window_chooser_clears_selection_when_a_passive_update_removes_its_match() {
+    let working = b"\x1b]7501;state=working\x1b\\";
+    let (mut app, mut sr, recorder, mut physical) = ready_app();
+    sr.set_program_status_announcements(false);
+    for pane in [20, 21] {
+        app.handle_pty(&mut sr, &pane_output_record(pane, working), &mut physical)
+            .unwrap();
+    }
+    input(&mut app, &mut sr, &mut physical, b"\x01w(working)\x1b[B");
+    assert!(
+        recorder
+            .0
+            .borrow()
+            .last()
+            .unwrap()
+            .contains("second-window")
+    );
+
+    app.handle_pty(
+        &mut sr,
+        &pane_output_record(21, b"\x1b]7501;state=blocked\x1b\\"),
+        &mut physical,
+    )
+    .unwrap();
+    let rows = app.debug_active_view_contents();
+    assert!(rows.contains("@10") && !rows.contains("@11"), "{rows}");
+    input(&mut app, &mut sr, &mut physical, b"\r");
+    assert!(app.has_overlay() && tick(&mut app, &mut sr, &mut physical).is_empty());
+
+    app.handle_pty(&mut sr, &pane_output_record(21, working), &mut physical)
+        .unwrap();
+    assert!(app.debug_active_view_contents().contains("@11"));
+    input(&mut app, &mut sr, &mut physical, b"\r");
+    assert!(app.has_overlay() && tick(&mut app, &mut sr, &mut physical).is_empty());
+
+    input(&mut app, &mut sr, &mut physical, b"\x1b[A\r");
+    assert!(!app.has_overlay());
+    assert_eq!(
+        tick(&mut app, &mut sr, &mut physical),
+        b"select-window -t @10\n"
+    );
+}
+
+#[test]
 fn discovered_choose_tree_waits_for_native_filtered_labels_and_selects_their_id() {
     let (mut app, mut sr, recorder, mut physical) = ready_app();
     input(&mut app, &mut sr, &mut physical, b"\x01c");
@@ -881,6 +925,9 @@ fn chooser_tracks_external_rename_and_destruction_without_losing_scope() {
     assert!(!contents.contains("@11"));
     assert!(!contents.contains("@12"));
     input(&mut app, &mut sr, &mut physical, b"\r");
+    assert!(app.has_overlay() && tick(&mut app, &mut sr, &mut physical).is_empty());
+    input(&mut app, &mut sr, &mut physical, b"left\r");
+    assert!(!app.has_overlay());
     assert_eq!(
         tick(&mut app, &mut sr, &mut physical),
         b"select-window -t @10\n"

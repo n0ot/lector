@@ -159,9 +159,7 @@ impl TmuxChooserView {
         topology: &TmuxTopology,
     ) -> Self {
         let mut chooser = Self::empty(rows, cols, Some(connection_id), title, scope, selected);
-        if !chooser.sync_connection(topology, None) {
-            chooser.render();
-        }
+        chooser.sync_rows(topology, None, true);
         chooser
     }
 
@@ -201,7 +199,7 @@ impl TmuxChooserView {
             None,
         );
         chooser.sync_pending_panes(items);
-        chooser.reconcile_selection();
+        chooser.reconcile_selection(true);
         chooser.render();
         chooser
     }
@@ -222,15 +220,7 @@ impl TmuxChooserView {
             return false;
         }
         self.items = items;
-        let matching = self.matching_items();
-        // If a row disappears while the user is about to press Enter, keep
-        // the selection empty until the user actively chooses another row.
-        if self
-            .selected
-            .is_some_and(|selected| !matching.iter().any(|item| item.target == selected))
-        {
-            self.selected = None;
-        }
+        self.reconcile_selection(false);
         self.render();
         true
     }
@@ -359,10 +349,7 @@ impl TmuxChooserView {
         if rows.error.is_none() && rows.pending != 0 {
             return None;
         }
-        if !self.sync_connection(topology, Some(connection)) {
-            self.reconcile_selection();
-            self.render();
-        }
+        self.sync_rows(topology, Some(connection), true);
         Some(
             self.selected_label()
                 .unwrap_or_else(|| self.empty_text())
@@ -378,6 +365,15 @@ impl TmuxChooserView {
         &mut self,
         topology: &TmuxTopology,
         connection: Option<&TmuxConnectionView>,
+    ) -> bool {
+        self.sync_rows(topology, connection, false)
+    }
+
+    fn sync_rows(
+        &mut self,
+        topology: &TmuxTopology,
+        connection: Option<&TmuxConnectionView>,
+        select_first: bool,
     ) -> bool {
         if self.is_pending_panes() {
             return false;
@@ -509,11 +505,11 @@ impl TmuxChooserView {
                 true
             });
         }
-        if self.items == items {
+        if self.items == items && !select_first {
             return false;
         }
         self.items = items;
-        self.reconcile_selection();
+        self.reconcile_selection(select_first);
         self.render();
         true
     }
@@ -535,7 +531,7 @@ impl TmuxChooserView {
         } else {
             self.expanded_windows.insert(window_id);
         }
-        self.reconcile_selection();
+        self.reconcile_selection(true);
         self.render();
         sr.speak(
             if self.expanded_windows.contains(&window_id) {
@@ -559,15 +555,18 @@ impl TmuxChooserView {
             .collect()
     }
 
-    fn reconcile_selection(&mut self) {
-        let selected = self.selected;
-        let next = {
-            let matching = self.matching_items();
-            selected
-                .filter(|target| matching.iter().any(|item| item.target == *target))
-                .or_else(|| matching.first().map(|item| item.target))
+    fn reconcile_selection(&mut self, select_first: bool) {
+        let matching = self.matching_items();
+        let existing = self
+            .selected
+            .filter(|target| matching.iter().any(|item| item.target == *target));
+        // Initial display or user input can select the first match. Passive
+        // updates must never retarget Enter when the selection disappears.
+        self.selected = if select_first {
+            existing.or_else(|| matching.first().map(|item| item.target))
+        } else {
+            existing
         };
-        self.selected = next;
     }
 
     fn move_selection(&mut self, delta: isize) -> bool {
@@ -627,7 +626,7 @@ impl TmuxChooserView {
                     .and_then(TmuxTreeRows::status)
                     .is_none()
                 {
-                    self.reconcile_selection();
+                    self.reconcile_selection(true);
                 }
                 self.render();
                 if let Some(label) = self.selected_label() {
