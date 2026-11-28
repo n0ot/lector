@@ -1,13 +1,14 @@
 use super::{Result, ViewAction, ViewController, ViewKind};
 use crate::{
     presentation::{
-        PresentedFrameIndex, PresentedLocation, PresentedViewFrame, Scene, SurfaceId, ViewId,
+        LocationProgram, PresentedFrameIndex, PresentedLocation, PresentedViewFrame, Scene,
+        SurfaceId, ViewId,
     },
     screen_reader::ScreenReader,
     terminal::{TerminalGeometry, UpdateSummary},
     terminal_input::KeyInput,
     tmux_control::CommandStatus,
-    tmux_model::{PaneCaptureMetadata, PaneId, TmuxPaneIdentity, TmuxTopology},
+    tmux_model::{Pane, PaneCaptureMetadata, PaneId, TmuxPaneIdentity, TmuxTopology},
     tmux_panes::{
         BootstrapRequest, LayoutError, LayoutPane, TmuxLayout, TmuxPaneError, TmuxPaneSet,
     },
@@ -36,6 +37,7 @@ pub(crate) struct PaneOutput {
     pub update: UpdateSummary,
     pub bells: usize,
     pub pending_changed: bool,
+    pub description_changed: bool,
     pub program_announcements: Vec<String>,
 }
 
@@ -233,6 +235,7 @@ impl TmuxConnectionView {
         pane_id: PaneId,
         bytes: &[u8],
         retain_for_accessibility: bool,
+        seen_on_arrival: bool,
     ) -> std::result::Result<Option<PaneOutput>, TmuxPaneError> {
         let update = self.panes.process_output_with_summary_retention(
             pane_id,
@@ -240,19 +243,21 @@ impl TmuxConnectionView {
             retain_for_accessibility,
         )?;
         Ok(update.map(|mut update| {
-            let pending_changed =
-                !update.program_status_updates.is_empty() || update.effects.bells > 0;
+            let status_reported = !update.program_status_updates.is_empty();
+            let pending_changed = status_reported || update.effects.bells > 0;
+            let description_changed = status_reported || update.effects.title_changed;
             let program_announcements = self
                 .panes
                 .pane_view_mut(pane_id)
                 .expect("only a known pane can produce an update")
-                .program_status_announcements(&mut update);
-            if update.effects.bells > 0 {
+                .program_status_announcements(&mut update, seen_on_arrival);
+            if update.effects.bells > 0 && !seen_on_arrival {
                 self.panes.record_bell(pane_id);
             }
             PaneOutput {
                 bells: update.effects.bells,
                 pending_changed,
+                description_changed,
                 update,
                 program_announcements,
             }
@@ -608,26 +613,36 @@ impl TmuxConnectionView {
         let Some(location) = self.topology.attached_location() else {
             return PresentedLocation::named(self.accessible_title());
         };
-        let view = self
-            .panes
-            .pane_view(pane_id)
-            .expect("active pane owns a view");
+        let pane = self
+            .topology
+            .pane(pane_id)
+            .expect("ready pane has topology");
+        let (title, program) = self.pane_location(pane, live);
+        PresentedLocation::Pane {
+            title: title.to_owned(),
+            location,
+            pane_number: pane.index,
+            program,
+        }
+    }
+
+    pub(crate) fn pane_location<'a>(
+        &'a self,
+        pane: &'a Pane,
+        live: bool,
+    ) -> (&'a str, LocationProgram) {
+        let Some(view) = self.panes.pane_view(pane.id) else {
+            return (&pane.title, LocationProgram::default());
+        };
         let screen = if live {
             view.live_screen()
         } else {
             view.screen()
         };
-        let pane = self
-            .topology
-            .pane(pane_id)
-            .expect("ready pane has topology");
-        let title = screen.title.as_deref().unwrap_or(&pane.title);
-        PresentedLocation::Pane {
-            title: title.to_owned(),
-            location,
-            pane_number: pane.index,
-            program: view.location_program(live),
-        }
+        (
+            screen.title.as_deref().unwrap_or(&pane.title),
+            view.location_program(live),
+        )
     }
 
     #[must_use]
@@ -989,7 +1004,7 @@ mod tests {
         let mut connection = ready_connection();
         connection.model().mark_accessible_document_context_active();
         connection
-            .process_output(PaneId(20), b"old", true)
+            .process_output(PaneId(20), b"old", true, true)
             .expect("old output");
         assert_eq!(
             connection
@@ -1013,7 +1028,7 @@ mod tests {
         );
 
         let fresh = connection
-            .process_output(PaneId(20), b"new", true)
+            .process_output(PaneId(20), b"new", true, true)
             .expect("fresh output")
             .expect("bootstrapped pane update");
         assert_eq!(fresh.update.printed_text(), "new");
@@ -1034,7 +1049,7 @@ mod tests {
         assert!(connection.model().activate_accessible_document_context());
 
         connection
-            .process_output(PaneId(20), b"\n\nwrapped\r\n", true)
+            .process_output(PaneId(20), b"\n\nwrapped\r\n", true, true)
             .expect("active pane output");
         let (_, frames) = connection.capture_live_presentation_frames();
         for frame in frames {
@@ -1220,7 +1235,7 @@ mod tests {
         connection.model().finalize_changes(1);
 
         connection
-            .process_output(PaneId(20), b" hidden", false)
+            .process_output(PaneId(20), b" hidden", false, false)
             .expect("update hidden first window");
         connection
             .panes
@@ -1256,7 +1271,7 @@ mod tests {
         );
         assert_ne!(old, new);
         replacement
-            .process_output(pane_id, b"\x1b]7501;state=done\x1b\\", false)
+            .process_output(pane_id, b"\x1b]7501;state=done\x1b\\", false, false)
             .unwrap();
         replacement.acknowledge_pending(old);
         assert!(replacement.pending_reason(pane_id).is_some());

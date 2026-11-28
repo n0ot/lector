@@ -55,7 +55,10 @@ Custom window and pane choosers require a single link per window within
 the listed scope.
 
 In the lists, type to filter, press Up and Down to move, `Enter` to select,
-and `Escape` to cancel.
+and `Escape` to cancel. The standard window list (prefix then `w`) describes
+each window's active pane using the same app, title, and status as `M-w`.
+Press `Tab` on a window to expand its panes or collapse them again. Each pane
+row describes that pane. Press `Enter` on a pane row to switch to it.
 
 In the command prompt, `Enter` runs the command, `Escape` cancels, and Up and
 Down recall earlier commands.
@@ -104,9 +107,10 @@ the reason, and its message.
 
 Use Up and Down to browse, type to filter, and press `Enter` to visit the
 selected pane. `Escape` returns to your previous view and reading position.
-Visiting a pane clears its pending status and bell. A new report or bell can
-bring it back. The chooser works with auto-read and automatic announcements
-turned off.
+Visiting a pane clears its pending status and bell. New reports and bells in
+the active pane count as seen when they arrive, even if your terminal is
+unfocused or minimized. A fresh event in a background pane can bring it back.
+The chooser works with auto-read and automatic announcements turned off.
 
 ## Managing connections
 

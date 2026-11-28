@@ -1,5 +1,5 @@
 use super::{
-    Result, ViewAction, ViewController, ViewKind,
+    Result, TmuxConnectionView, ViewAction, ViewController, ViewKind,
     text_input::{truncate_display_width, visible_input_window},
 };
 use crate::{
@@ -7,7 +7,7 @@ use crate::{
     screen_reader::ScreenReader,
     terminal_input::KeyInput,
     tmux_control::CommandStatus,
-    tmux_model::{PaneId, SessionId, TmuxPaneIdentity, TmuxTopology, WindowId},
+    tmux_model::{Pane, PaneId, SessionId, TmuxPaneIdentity, TmuxTopology, WindowId},
     tmux_prefix::ChooseTree,
     view::View,
 };
@@ -23,6 +23,7 @@ pub enum TmuxChooserTarget {
     Session(SessionId),
     Window(WindowId),
     Pane(PaneId),
+    WindowPane(WindowId, PaneId),
     PendingPane(TmuxPaneIdentity),
 }
 
@@ -87,6 +88,7 @@ pub struct TmuxChooserView {
     connection_id: Option<u64>,
     scope: TmuxChooserScope,
     items: Vec<ChooserItem>,
+    expanded_windows: BTreeSet<WindowId>,
     tree_rows: Option<TmuxTreeRows>,
     editor: LineEditor,
     selected: Option<TmuxChooserTarget>,
@@ -157,7 +159,7 @@ impl TmuxChooserView {
         topology: &TmuxTopology,
     ) -> Self {
         let mut chooser = Self::empty(rows, cols, Some(connection_id), title, scope, selected);
-        chooser.sync_topology(topology);
+        chooser.sync_rows(topology, None, true);
         chooser
     }
 
@@ -175,6 +177,7 @@ impl TmuxChooserView {
             connection_id,
             scope,
             items: Vec::new(),
+            expanded_windows: BTreeSet::new(),
             tree_rows: None,
             editor: LineEditor::new(),
             selected,
@@ -196,7 +199,7 @@ impl TmuxChooserView {
             None,
         );
         chooser.sync_pending_panes(items);
-        chooser.reconcile_selection();
+        chooser.reconcile_selection(true);
         chooser.render();
         chooser
     }
@@ -217,15 +220,7 @@ impl TmuxChooserView {
             return false;
         }
         self.items = items;
-        let matching = self.matching_items();
-        // If a row disappears while the user is about to press Enter, keep
-        // the selection empty until the user actively chooses another row.
-        if self
-            .selected
-            .is_some_and(|selected| !matching.iter().any(|item| item.target == selected))
-        {
-            self.selected = None;
-        }
+        self.reconcile_selection(false);
         self.render();
         true
     }
@@ -320,6 +315,7 @@ impl TmuxChooserView {
         status: CommandStatus,
         output: &[Vec<u8>],
         topology: &TmuxTopology,
+        connection: &TmuxConnectionView,
     ) -> Option<String> {
         let rows = self.tree_rows.as_mut()?;
         if rows.error.is_some() {
@@ -353,7 +349,7 @@ impl TmuxChooserView {
         if rows.error.is_none() && rows.pending != 0 {
             return None;
         }
-        self.sync_topology(topology);
+        self.sync_rows(topology, Some(connection), true);
         Some(
             self.selected_label()
                 .unwrap_or_else(|| self.empty_text())
@@ -362,8 +358,25 @@ impl TmuxChooserView {
     }
 
     pub fn sync_topology(&mut self, topology: &TmuxTopology) {
+        self.sync_connection(topology, None);
+    }
+
+    pub(crate) fn sync_connection(
+        &mut self,
+        topology: &TmuxTopology,
+        connection: Option<&TmuxConnectionView>,
+    ) -> bool {
+        self.sync_rows(topology, connection, false)
+    }
+
+    fn sync_rows(
+        &mut self,
+        topology: &TmuxTopology,
+        connection: Option<&TmuxConnectionView>,
+        select_first: bool,
+    ) -> bool {
         if self.is_pending_panes() {
-            return;
+            return false;
         }
         if self.tree_rows.is_some()
             && let Some(error) = self.tree_scope_error(topology)
@@ -379,9 +392,9 @@ impl TmuxChooserView {
         {
             self.items.clear();
             self.render();
-            return;
+            return true;
         }
-        self.items = match self.scope {
+        let mut items = match self.scope {
             TmuxChooserScope::Sessions => topology
                 .sessions()
                 .values()
@@ -390,43 +403,89 @@ impl TmuxChooserView {
                     label: format!("{}{} {}", '$', session.id.0, session.name),
                 })
                 .collect(),
-            TmuxChooserScope::Windows(session_id) => topology
-                .session(session_id)
-                .into_iter()
-                .flat_map(|session| &session.windows)
-                .filter(|(index, window_id)| {
-                    !topology.is_internal_window_link(session_id, **index, **window_id)
-                })
-                .filter_map(|(index, window_id)| {
-                    let window = topology.window(*window_id)?;
-                    Some(ChooserItem {
+            TmuxChooserScope::Windows(session_id) => {
+                let panes_by_window = if self.tree_rows.is_none() {
+                    let mut panes = BTreeMap::<WindowId, Vec<&Pane>>::new();
+                    for pane in topology.panes().values() {
+                        panes.entry(pane.window_id).or_default().push(pane);
+                    }
+                    for group in panes.values_mut() {
+                        group.sort_by_key(|pane| (pane.index, pane.id));
+                    }
+                    panes
+                } else {
+                    BTreeMap::new()
+                };
+                let mut items = Vec::new();
+                let windows = topology
+                    .session(session_id)
+                    .into_iter()
+                    .flat_map(|session| &session.windows);
+                for (index, window_id) in windows {
+                    if topology.is_internal_window_link(session_id, *index, *window_id) {
+                        continue;
+                    }
+                    let Some(window) = topology.window(*window_id) else {
+                        continue;
+                    };
+                    let mut label = format!("@{} {index}", window_id.0);
+                    // An explicit native row format retains its row identity and text.
+                    if self
+                        .tree_rows
+                        .as_ref()
+                        .is_some_and(|rows| rows.labels.is_some())
+                    {
+                        label.push(' ');
+                        label.push_str(&window.name);
+                    } else if let Some(pane) = window.active_pane.and_then(|id| topology.pane(id)) {
+                        let (title, program) = pane_location(pane, connection);
+                        if !window.name.is_empty()
+                            && !window.name.eq_ignore_ascii_case(title)
+                            && !program
+                                .name
+                                .as_ref()
+                                .is_some_and(|name| window.name.eq_ignore_ascii_case(name))
+                        {
+                            label.push(' ');
+                            label.push_str(&window.name);
+                        }
+                        label.push_str(", ");
+                        label.push_str(&program.describe(title, &format!("pane {}", pane.index)));
+                    } else if !window.name.is_empty() {
+                        label.push(' ');
+                        label.push_str(&window.name);
+                    }
+                    items.push(ChooserItem {
                         target: TmuxChooserTarget::Window(*window_id),
-                        label: format!("@{} {index} {}", window_id.0, window.name),
-                    })
+                        label: label.replace(char::is_control, " "),
+                    });
+                    items.extend(panes_by_window.get(window_id).into_iter().flatten().map(
+                        |pane| ChooserItem {
+                            target: TmuxChooserTarget::WindowPane(*window_id, pane.id),
+                            label: format!("  {}", pane_label(pane, connection)),
+                        },
+                    ));
+                }
+                items
+            }
+            TmuxChooserScope::Panes(_, window_id) => window_panes(topology, window_id)
+                .map(|pane| ChooserItem {
+                    target: TmuxChooserTarget::Pane(pane.id),
+                    label: if self
+                        .tree_rows
+                        .as_ref()
+                        .is_some_and(|rows| rows.labels.is_some())
+                    {
+                        format!("%{} {} {}", pane.id.0, pane.index, pane.title)
+                    } else {
+                        pane_label(pane, connection)
+                    },
                 })
                 .collect(),
-            TmuxChooserScope::Panes(_, window_id) => {
-                let mut panes = topology
-                    .panes()
-                    .values()
-                    .filter(|pane| pane.window_id == window_id)
-                    .map(|pane| ChooserItem {
-                        target: TmuxChooserTarget::Pane(pane.id),
-                        label: format!("%{} {} {}", pane.id.0, pane.index, pane.title),
-                    })
-                    .collect::<Vec<_>>();
-                panes.sort_by_key(|item| match item.target {
-                    TmuxChooserTarget::Pane(pane_id) => topology
-                        .pane(pane_id)
-                        .map_or((u32::MAX, u64::MAX), |pane| (pane.index, pane.id.0)),
-                    _ => (u32::MAX, u64::MAX),
-                });
-                panes
-            }
             TmuxChooserScope::PendingPanes => unreachable!("synchronized separately"),
         };
         if let Some(rows) = &self.tree_rows {
-            self.items.retain_mut(|item| {
+            items.retain_mut(|item| {
                 if let Some(matching) = &rows.matching
                     && !matching.contains(&item.target)
                 {
@@ -446,27 +505,68 @@ impl TmuxChooserView {
                 true
             });
         }
-        self.reconcile_selection();
+        if self.items == items && !select_first {
+            return false;
+        }
+        self.items = items;
+        self.reconcile_selection(select_first);
         self.render();
+        true
+    }
+
+    fn toggle_window(&mut self, sr: &mut ScreenReader) -> Result<ViewAction> {
+        let window_id = match self.selected {
+            Some(
+                TmuxChooserTarget::Window(window_id) | TmuxChooserTarget::WindowPane(window_id, _),
+            ) => window_id,
+            _ => return Ok(ViewAction::Bell),
+        };
+        if !self.items.iter().any(
+            |item| matches!(item.target, TmuxChooserTarget::WindowPane(id, _) if id == window_id),
+        ) {
+            return Ok(ViewAction::Bell);
+        }
+        if self.expanded_windows.remove(&window_id) {
+            self.selected = Some(TmuxChooserTarget::Window(window_id));
+        } else {
+            self.expanded_windows.insert(window_id);
+        }
+        self.reconcile_selection(true);
+        self.render();
+        sr.speak(
+            if self.expanded_windows.contains(&window_id) {
+                "Window expanded"
+            } else {
+                "Window collapsed"
+            },
+            false,
+        )?;
+        Ok(ViewAction::Redraw)
     }
 
     fn matching_items(&self) -> Vec<&ChooserItem> {
         let query = self.editor.input().to_lowercase();
         self.items
             .iter()
-            .filter(|item| query.is_empty() || item.label.to_lowercase().contains(&query))
+            .filter(|item| {
+                !matches!(item.target, TmuxChooserTarget::WindowPane(window, _) if !self.expanded_windows.contains(&window))
+                    && (query.is_empty() || item.label.to_lowercase().contains(&query))
+            })
             .collect()
     }
 
-    fn reconcile_selection(&mut self) {
-        let selected = self.selected;
-        let next = {
-            let matching = self.matching_items();
-            selected
-                .filter(|target| matching.iter().any(|item| item.target == *target))
-                .or_else(|| matching.first().map(|item| item.target))
+    fn reconcile_selection(&mut self, select_first: bool) {
+        let matching = self.matching_items();
+        let existing = self
+            .selected
+            .filter(|target| matching.iter().any(|item| item.target == *target));
+        // Initial display or user input can select the first match. Passive
+        // updates must never retarget Enter when the selection disappears.
+        self.selected = if select_first {
+            existing.or_else(|| matching.first().map(|item| item.target))
+        } else {
+            existing
         };
-        self.selected = next;
     }
 
     fn move_selection(&mut self, delta: isize) -> bool {
@@ -526,7 +626,7 @@ impl TmuxChooserView {
                     .and_then(TmuxTreeRows::status)
                     .is_none()
                 {
-                    self.reconcile_selection();
+                    self.reconcile_selection(true);
                 }
                 self.render();
                 if let Some(label) = self.selected_label() {
@@ -610,7 +710,13 @@ impl TmuxChooserView {
             }
         }
         if rows > 1 {
-            lines.push("Up/Down select, Enter choose, Escape cancel".to_owned());
+            let help =
+                if matches!(self.scope, TmuxChooserScope::Windows(_)) && self.tree_rows.is_none() {
+                    "Up/Down select, Tab expand/collapse, Enter choose, Escape cancel"
+                } else {
+                    "Up/Down select, Enter choose, Escape cancel"
+                };
+            lines.push(help.to_owned());
         }
         let mut bytes = b"\x1b[2J\x1b[H".to_vec();
         for (index, line) in lines.into_iter().take(usize::from(rows)).enumerate() {
@@ -642,6 +748,38 @@ impl TmuxChooserView {
         self.view.process_changes(&bytes);
         self.view.clear_update_summary();
     }
+}
+
+fn window_panes(topology: &TmuxTopology, window_id: WindowId) -> impl Iterator<Item = &Pane> {
+    let mut panes: Vec<_> = topology
+        .panes()
+        .values()
+        .filter(|pane| pane.window_id == window_id)
+        .collect();
+    panes.sort_by_key(|pane| (pane.index, pane.id));
+    panes.into_iter()
+}
+
+fn pane_location<'a>(
+    pane: &'a Pane,
+    connection: Option<&'a TmuxConnectionView>,
+) -> (&'a str, crate::presentation::LocationProgram) {
+    connection.map_or_else(
+        || (pane.title.as_str(), Default::default()),
+        |view| view.pane_location(pane, true),
+    )
+}
+
+fn pane_label(pane: &Pane, connection: Option<&TmuxConnectionView>) -> String {
+    let (title, program) = pane_location(pane, connection);
+    let number = format!("pane {}", pane.index);
+    let description = program.describe(title, &number);
+    if program.name.is_some() {
+        format!("%{} {number}, {description}", pane.id.0)
+    } else {
+        format!("%{} {description}", pane.id.0)
+    }
+    .replace(char::is_control, " ")
 }
 
 fn parse_tree_label(line: &[u8]) -> Option<(TmuxChooserTarget, String)> {
@@ -715,6 +853,7 @@ impl ViewController for TmuxChooserView {
             b"\r" | b"\n" => Ok(self.choose()),
             b"\x1b[A" => self.move_and_announce(sr, -1),
             b"\x1b[B" => self.move_and_announce(sr, 1),
+            b"\t" if matches!(self.scope, TmuxChooserScope::Windows(_)) => self.toggle_window(sr),
             _ => {
                 let action = self.editor.handle_bytes(input);
                 self.apply_editor_action(sr, action)
@@ -737,6 +876,9 @@ impl ViewController for TmuxChooserView {
             KeyCode::Enter => Ok(self.choose()),
             KeyCode::Up => self.move_and_announce(sr, -1),
             KeyCode::Down => self.move_and_announce(sr, 1),
+            KeyCode::Tab if matches!(self.scope, TmuxChooserScope::Windows(_)) => {
+                self.toggle_window(sr)
+            }
             _ => {
                 let action = self.editor.handle_key_input(key);
                 self.apply_editor_action(sr, action)

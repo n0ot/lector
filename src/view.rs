@@ -1608,10 +1608,11 @@ impl View {
     pub(crate) fn program_status_announcements(
         &mut self,
         update: &mut UpdateSummary,
+        seen_on_arrival: bool,
     ) -> Vec<String> {
         std::mem::take(&mut update.program_status_updates)
             .into_iter()
-            .filter_map(|update| self.program_status.observe(update))
+            .filter_map(|update| self.program_status.observe(update, seen_on_arrival))
             .collect()
     }
 

@@ -519,13 +519,13 @@ impl BootstrapOutput<'_> {
         let mut before =
             view.process_changes_with_batch(self.before_sample, retain_for_accessibility);
         for report in std::mem::take(&mut before.program_status_updates) {
-            view.program_status_mut().observe(report);
+            view.program_status_mut().observe(report, false);
         }
         view.program_status_mut()
             .restore_bootstrap_sample(self.sample);
         let after = view.process_changes_with_batch(self.after_sample, retain_for_accessibility);
         for report in after.program_status_updates {
-            view.program_status_mut().observe(report);
+            view.program_status_mut().observe(report, false);
         }
         before.pty_replies.extend(after.pty_replies);
         (

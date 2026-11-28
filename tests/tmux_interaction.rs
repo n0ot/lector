@@ -344,8 +344,8 @@ fn window_and_pane_choosers_never_flatten_other_scopes() {
 
     let mut panes = TmuxChooserView::panes(8, 60, 1, &topology);
     let pane_text = panes.model().contents_full();
-    assert!(pane_text.contains("%20 1 left"));
-    assert!(pane_text.contains("%23 2 right"));
+    assert!(pane_text.contains("%20 pane 1 - left"));
+    assert!(pane_text.contains("%23 pane 2 - right"));
     assert!(!pane_text.contains("%21"));
     assert!(!pane_text.contains("%22"));
     assert_eq!(
@@ -505,6 +505,128 @@ fn discovered_and_explicit_chooser_actions_execute_stable_scoped_ids() {
             .borrow()
             .iter()
             .any(|message| message == "tmux command")
+    );
+}
+
+#[test]
+fn prefix_window_chooser_describes_active_and_expanded_panes() {
+    let (mut app, mut sr, recorder, mut physical) = ready_app();
+    sr.set_program_status_announcements(false);
+    for (pane, bytes) in [
+        (
+            20,
+            b"\x1b]2;Plan - Project North (sAmPlE)\x1b\\\x1b]7501;state=working:app=Sample\x1b\\"
+                .as_slice(),
+        ),
+        (
+            23,
+            b"\x1b]2;Review - Project South\x1b\\\x1b]7501;state=blocked:app=Reader\x1b\\",
+        ),
+        (21, b"\x1b]2;\x1b\\\x1b]7501;state=done\x1b\\"),
+    ] {
+        app.handle_pty(&mut sr, &pane_output_record(pane, bytes), &mut physical)
+            .unwrap();
+    }
+    input(&mut app, &mut sr, &mut physical, b"\x01w");
+    let rows = app.debug_active_view_contents();
+    assert!(
+        rows.contains("@10 1 duplicate, Plan - Project North (sAmPlE) (working)"),
+        "{rows}"
+    );
+    assert!(rows.contains("@11 2 duplicate, pane 1"), "{rows}");
+    assert!(
+        !rows.contains("Project South") && !rows.contains("(done)"),
+        "{rows}"
+    );
+
+    input(&mut app, &mut sr, &mut physical, b"\t");
+    let rows = app.debug_active_view_contents();
+    assert!(
+        rows.contains("%20 pane 1, Plan - Project North (sAmPlE) (working)"),
+        "{rows}"
+    );
+    assert!(
+        rows.contains("%23 pane 2, Reader - Review - Project South (blocked)"),
+        "{rows}"
+    );
+    assert!(!rows.contains("%21"), "{rows}");
+    input(&mut app, &mut sr, &mut physical, b"\x1b[B\x1b[B");
+    assert!(
+        recorder
+            .0
+            .borrow()
+            .last()
+            .unwrap()
+            .contains("Reader - Review - Project South (blocked)")
+    );
+
+    // Keep selection on the same pane while its status changes in the overlay.
+    app.handle_pty(
+        &mut sr,
+        &pane_output_record(23, b"\x1b]7501;state=error:app=Reader\x1b\\"),
+        &mut physical,
+    )
+    .unwrap();
+    let rows = app.debug_active_view_contents();
+    assert!(
+        rows.contains("%23 pane 2, Reader - Review - Project South"),
+        "{rows}"
+    );
+    assert!(
+        !rows.contains("(blocked)") && !rows.contains("(error)"),
+        "{rows}"
+    );
+    input(&mut app, &mut sr, &mut physical, b"\t");
+    assert!(!app.debug_active_view_contents().contains("%23"));
+    input(&mut app, &mut sr, &mut physical, b"\x1b[B\t\x1b[B\r");
+    assert_eq!(
+        tick(&mut app, &mut sr, &mut physical),
+        b"switch-client -E -t '$1:@11.%21'\n",
+    );
+    assert!(!app.has_overlay());
+}
+
+#[test]
+fn window_chooser_clears_selection_when_a_passive_update_removes_its_match() {
+    let working = b"\x1b]7501;state=working\x1b\\";
+    let (mut app, mut sr, recorder, mut physical) = ready_app();
+    sr.set_program_status_announcements(false);
+    for pane in [20, 21] {
+        app.handle_pty(&mut sr, &pane_output_record(pane, working), &mut physical)
+            .unwrap();
+    }
+    input(&mut app, &mut sr, &mut physical, b"\x01w(working)\x1b[B");
+    assert!(
+        recorder
+            .0
+            .borrow()
+            .last()
+            .unwrap()
+            .contains("second-window")
+    );
+
+    app.handle_pty(
+        &mut sr,
+        &pane_output_record(21, b"\x1b]7501;state=blocked\x1b\\"),
+        &mut physical,
+    )
+    .unwrap();
+    let rows = app.debug_active_view_contents();
+    assert!(rows.contains("@10") && !rows.contains("@11"), "{rows}");
+    input(&mut app, &mut sr, &mut physical, b"\r");
+    assert!(app.has_overlay() && tick(&mut app, &mut sr, &mut physical).is_empty());
+
+    app.handle_pty(&mut sr, &pane_output_record(21, working), &mut physical)
+        .unwrap();
+    assert!(app.debug_active_view_contents().contains("@11"));
+    input(&mut app, &mut sr, &mut physical, b"\r");
+    assert!(app.has_overlay() && tick(&mut app, &mut sr, &mut physical).is_empty());
+
+    input(&mut app, &mut sr, &mut physical, b"\x1b[A\r");
+    assert!(!app.has_overlay());
+    assert_eq!(
+        tick(&mut app, &mut sr, &mut physical),
+        b"select-window -t @10\n"
     );
 }
 
@@ -803,6 +925,9 @@ fn chooser_tracks_external_rename_and_destruction_without_losing_scope() {
     assert!(!contents.contains("@11"));
     assert!(!contents.contains("@12"));
     input(&mut app, &mut sr, &mut physical, b"\r");
+    assert!(app.has_overlay() && tick(&mut app, &mut sr, &mut physical).is_empty());
+    input(&mut app, &mut sr, &mut physical, b"left\r");
+    assert!(!app.has_overlay());
     assert_eq!(
         tick(&mut app, &mut sr, &mut physical),
         b"select-window -t @10\n"
