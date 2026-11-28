@@ -70,7 +70,8 @@ any other screen. `Enter` or `Escape` closes it.
 
 Press `M-w` to hear the reported app name followed by the full pane title. If
 the title already contains the app name (ignoring case), Lector reads the title
-once. When there is no app name, Lector uses the pane number. An empty title
+once. When there is no app name, Lector says the window and pane indices together, such as
+"pane 3.1", even in an unsplit window. An empty title
 is omitted. Press `M-W` (Meta-Shift-w) to also hear the session and window
 position, including the pane position in a split window. Both keys add "(working)"
 or "(blocked)" when the pane's program reports that status. When Review or a
