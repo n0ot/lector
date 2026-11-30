@@ -4,7 +4,7 @@ This is the protocol between Lector and a speech server, called a *host*
 here. Implement it to make Lector speak through any speech engine, on any
 machine.
 
-- **Version** 2.7 adds the `programStatus` speech overlay. Hosts stay backward compatible with 2.0 through 2.6.
+- **Version** 2.8 adds `speech.playStatusCue`. Hosts stay backward compatible with 2.0 through 2.7.
 - **Schema:** [`crates/lector-tts/openrpc.json`](../../crates/lector-tts/openrpc.json)
   defines the JSON shape of every method and message.
 - **This document** defines transport, capabilities, and behavior. If the two
@@ -427,6 +427,14 @@ A voice looks like this:
 actually report that it is using an unnamed default. The three operations are
 independent: selecting a voice does not require being able to report the
 current one.
+
+### 7.8 `speech.playStatusCue`
+
+Starting in 2.8, hosts advertising `soundCues` accept this parameterless
+request while idle or speaking. It starts a program status tone independently
+of speech and returns `{"played":true}` when playback starts or
+`{"played":false}` when playback is unavailable. The tone produces no
+utterance events and continues through speech interruption.
 
 ## 8. Events
 

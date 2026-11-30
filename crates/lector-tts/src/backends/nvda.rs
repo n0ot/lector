@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod audio;
+pub(crate) use audio::Audio as NotificationAudio;
 mod marked;
 use marked::{Marked, ProcessIdFn, SetMarkFn, SpeakSsmlFn};
 

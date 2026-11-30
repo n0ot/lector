@@ -36,6 +36,7 @@ enum Request {
         boundary: UtteranceBoundary,
         cues: SpeechCues,
     },
+    StatusCue,
     Cancel,
     Pause,
     Resume,
@@ -59,6 +60,7 @@ impl Request {
                 .saturating_add(id.as_str().len())
                 .saturating_add(text.len())
                 .saturating_add(cues.queue_bytes()),
+            Self::StatusCue => std::mem::size_of::<Self>(),
             Self::Cancel
             | Self::Pause
             | Self::Resume
@@ -74,7 +76,7 @@ impl Request {
     }
 
     fn is_speech(&self) -> bool {
-        matches!(self, Self::Speak { .. })
+        matches!(self, Self::Speak { .. } | Self::StatusCue)
     }
 }
 
@@ -123,8 +125,20 @@ impl Mailbox {
     fn discard_speech(state: &mut MailboxState) -> usize {
         let mut discarded = 0usize;
         let mut discarded_bytes = 0usize;
-        state.requests.retain(|request| {
-            if request.is_speech() {
+        state.requests.retain_mut(|request| {
+            if matches!(
+                request,
+                Request::Speak {
+                    cues: SpeechCues::ProgramStatus,
+                    ..
+                }
+            ) {
+                // Navigation can supersede the words before the worker reaches them.
+                let before = request.speech_bytes();
+                *request = Request::StatusCue;
+                discarded_bytes += before - request.speech_bytes();
+                true
+            } else if matches!(request, Request::Speak { .. }) {
                 discarded += 1;
                 discarded_bytes += request.speech_bytes();
                 false
@@ -790,6 +804,7 @@ fn run_worker(
                 boundary,
                 cues,
             }) => driver.speak_utterance_with_cues(&id, &text, interrupt, boundary, cues),
+            NextRequest::Request(Request::StatusCue) => driver.play_status_cue(),
             NextRequest::Request(Request::Cancel) => driver.stop(),
             NextRequest::Request(Request::Pause) => driver.pause(),
             NextRequest::Request(Request::Resume) => driver.resume(),
@@ -984,6 +999,35 @@ mod tests {
         assert_eq!(dropped, 0);
 
         release_tx.send(()).unwrap();
+    }
+
+    #[test]
+    fn cancellation_retains_a_bounded_status_cue_without_the_words() {
+        use crate::speech::{SpeechCues, UtteranceBoundary};
+        let mailbox = Mailbox::new();
+        mailbox
+            .enqueue_speech_with_cues(
+                &UtteranceId::new("status"),
+                "finished",
+                false,
+                UtteranceBoundary::Immediate,
+                SpeechCues::ProgramStatus,
+            )
+            .unwrap();
+        mailbox.enqueue_cancel().unwrap();
+        mailbox
+            .enqueue_speech(&UtteranceId::new("next"), "line", true)
+            .unwrap();
+        assert!(matches!(
+            mailbox.next_request(Duration::ZERO),
+            NextRequest::Request(Request::StatusCue)
+        ));
+        assert!(matches!(
+            mailbox.next_request(Duration::ZERO),
+            NextRequest::Request(Request::Speak { .. })
+        ));
+        let state = mailbox.lock().unwrap();
+        assert_eq!((state.speech_items, state.speech_bytes), (0, 0));
     }
 
     #[test]

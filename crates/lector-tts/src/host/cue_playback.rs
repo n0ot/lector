@@ -116,6 +116,7 @@ impl CuePlayer {
 #[derive(Default)]
 pub(super) struct PreparedCues {
     players: Vec<CuePlayer>,
+    notifications: Vec<Retained<AVAudioPlayer>>,
     engine: RefCell<Option<CueEngine>>,
     clips: RefCell<Vec<(SoundCue, Clip)>>,
     blank_pairs: Vec<(SoundCue, Clip)>,
@@ -227,6 +228,20 @@ impl PreparedCues {
 
     pub(super) fn play(&self, cue: SoundCue) -> Result<(), Error> {
         self.player(cue)?.play()
+    }
+
+    pub(super) fn play_status_notification(&mut self, volume: f32) -> Result<(), Error> {
+        self.notifications
+            .retain(|player| unsafe { player.isPlaying() });
+        if self.notifications.len() >= 4 {
+            return Err(Error::OperationFailed("all notification players are busy"));
+        }
+        let player = new_player(SoundCue::ProgramStatus.wav(), volume)?;
+        if !unsafe { player.play() } {
+            return Err(Error::OperationFailed("play status notification"));
+        }
+        self.notifications.push(player);
+        Ok(())
     }
 
     pub(super) fn play_link(&self, volume: f32) -> Result<(), Error> {

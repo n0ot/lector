@@ -487,6 +487,40 @@ mod native_speech {
 
     #[test]
     #[ignore = "requires native audio; run scripts/test-native-speech"]
+    fn independent_status_tone_is_accepted_during_speech() {
+        let mut host = NativeTestHost::spawn(
+            Command::new(env!("CARGO_BIN_EXE_lector"))
+                .arg("tts")
+                .env("LECTOR_SPEECH_TEST_MUTE", "1"),
+        );
+        let initialized = host.rpc(
+            1,
+            "initialize",
+            serde_json::json!({
+                "protocol": {"major": 2, "minimumMinor": 8, "maximumMinor": 8},
+                "client": {"name": "lector-test", "version": "1"},
+                "clientCapabilities": {"speechEvents": true}
+            }),
+        );
+        assert_eq!(initialized["result"]["capabilities"]["soundCues"], true);
+        let accepted = host.rpc(
+            2,
+            "speech.speak",
+            serde_json::json!({
+                "utteranceId": "reading", "text": "one two three four five six seven eight nine ten"
+            }),
+        );
+        assert_eq!(accepted["result"]["accepted"], true);
+        assert_eq!(
+            host.rpc(3, "speech.playStatusCue", serde_json::json!({}))["result"]["played"],
+            true
+        );
+        host.wait_for_completion("reading");
+        host.finish();
+    }
+
+    #[test]
+    #[ignore = "requires native audio; run scripts/test-native-speech"]
     fn program_status_overlay_plays_with_the_announcement() {
         let directory = tempfile::tempdir().expect("speech test directory");
         let event_log = directory.path().join("events.jsonl");
