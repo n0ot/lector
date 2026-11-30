@@ -296,6 +296,7 @@ impl ProgramStatusTracker {
             match update {
                 ProgramStatusUpdate::Report(body) => parse_report(&body)?,
                 ProgramStatusUpdate::Reset => None,
+                ProgramStatusUpdate::ShellReady => return Some("ready".to_owned()),
                 ProgramStatusUpdate::PromptStart => {
                     if self.current.as_ref().is_some_and(|status| {
                         matches!(status.state, State::Working | State::Blocked)

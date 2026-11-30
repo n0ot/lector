@@ -561,6 +561,7 @@ impl RenderDamageSnapshot {
 pub enum ProgramStatusUpdate {
     Report(Vec<u8>),
     PromptStart,
+    ShellReady,
     Reset,
 }
 
@@ -1574,6 +1575,21 @@ const UNBROKERED_MODE_SGR_PIXEL_MOUSE: u8 = 1 << 1;
 const UNBROKERED_MODE_COLOR_SCHEME_UPDATES: u8 = 1 << 2;
 const UNBROKERED_MODE_IN_BAND_RESIZE: u8 = 1 << 3;
 
+enum PendingOsc {
+    ProgramStatus(Vec<u8>),
+    Semantic(SemanticKindSnapshot),
+}
+
+#[derive(Default)]
+enum ShellPhase {
+    #[default]
+    Unknown,
+    Editing(TrackedGridRef),
+    Running,
+    Finished,
+    ReturningPrompt,
+}
+
 #[derive(Default)]
 struct StreamObserver {
     events: Vec<SemanticKindSnapshot>,
@@ -1608,7 +1624,8 @@ struct StreamObserver {
     clipboard_read_queries: Vec<Vec<u8>>,
     default_color_queries: Vec<u8>,
     program_status_query: bool,
-    program_status_pending_st: Option<Vec<u8>>,
+    pending_osc_st: Option<PendingOsc>,
+    shell_phase: ShellPhase,
     program_status_updates: Vec<ProgramStatusUpdate>,
     synchronized_output_boundary: Option<bool>,
     cursor_visibility_boundary: Option<bool>,
@@ -1858,6 +1875,15 @@ impl StreamObserver {
             || self.unbrokered_private_mode_boundary != 0
     }
 
+    fn complete_semantic_mark(&mut self, kind: SemanticKindSnapshot) {
+        if kind == SemanticKindSnapshot::PromptStart {
+            self.program_status_updates
+                .push(ProgramStatusUpdate::PromptStart);
+        }
+        self.semantic_input_boundary = matches!(kind, SemanticKindSnapshot::InputStart);
+        self.events.push(kind);
+    }
+
     fn complete_program_status(&mut self, body: Vec<u8>) {
         if body == b"?" {
             self.program_status_query = true;
@@ -2025,7 +2051,7 @@ struct StreamUpdate {
 
 impl vte::Perform for StreamObserver {
     fn terminated(&self) -> bool {
-        self.has_boundary_events() || self.program_status_pending_st.is_some()
+        self.has_boundary_events() || self.pending_osc_st.is_some()
     }
 
     fn print(&mut self, character: char) {
@@ -2072,7 +2098,7 @@ impl vte::Perform for StreamObserver {
             // ways this observer does not model conservatively.
             b'\0' | b'\x07' => {}
             b'\x18' | b'\x1a' => {
-                self.program_status_pending_st = None;
+                self.pending_osc_st = None;
                 self.mark_structural_output();
             }
             _ => {
@@ -2098,7 +2124,7 @@ impl vte::Perform for StreamObserver {
                     self.complete_program_status(body);
                 } else {
                     // VTE dispatches on ESC. The next byte must complete ST.
-                    self.program_status_pending_st = Some(body);
+                    self.pending_osc_st = Some(PendingOsc::ProgramStatus(body));
                 }
             }
             return;
@@ -2146,11 +2172,7 @@ impl vte::Perform for StreamObserver {
             return;
         };
         let kind = match *marker {
-            b"A" => {
-                self.program_status_updates
-                    .push(ProgramStatusUpdate::PromptStart);
-                SemanticKindSnapshot::PromptStart
-            }
+            b"A" => SemanticKindSnapshot::PromptStart,
             b"B" => SemanticKindSnapshot::InputStart,
             b"C" => SemanticKindSnapshot::CommandStart,
             b"D" => SemanticKindSnapshot::CommandFinished {
@@ -2164,8 +2186,11 @@ impl vte::Perform for StreamObserver {
                 return;
             }
         };
-        self.semantic_input_boundary = matches!(kind, SemanticKindSnapshot::InputStart);
-        self.events.push(kind);
+        if bell_terminated {
+            self.complete_semantic_mark(kind);
+        } else {
+            self.pending_osc_st = Some(PendingOsc::Semantic(kind));
+        }
     }
     fn csi_dispatch(
         &mut self,
@@ -2176,6 +2201,7 @@ impl vte::Perform for StreamObserver {
     ) {
         self.flush_print();
         if !ignore && intermediates == b"!" && action == 'p' {
+            self.shell_phase = ShellPhase::Unknown;
             self.terminal_reset = true;
         }
         let output_neutral_private_mode = !ignore
@@ -2443,9 +2469,12 @@ impl vte::Perform for StreamObserver {
     }
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
         if byte == b'\\'
-            && let Some(body) = self.program_status_pending_st.take()
+            && let Some(pending) = self.pending_osc_st.take()
         {
-            self.complete_program_status(body);
+            match pending {
+                PendingOsc::ProgramStatus(body) => self.complete_program_status(body),
+                PendingOsc::Semantic(kind) => self.complete_semantic_mark(kind),
+            }
             return;
         }
         self.flush_print();
@@ -2475,6 +2504,7 @@ impl vte::Perform for StreamObserver {
             b'c' => {
                 self.hard_reset_boundary = true;
                 self.program_status_updates.push(ProgramStatusUpdate::Reset);
+                self.shell_phase = ShellPhase::Unknown;
                 self.terminal_reset = true;
                 self.active_hyperlink = None;
                 self.scroll_region = None;
@@ -2686,13 +2716,12 @@ impl Terminal {
                 next_mark = None;
                 continue;
             }
-            let pending_program_status_st =
-                self.stream_observer.program_status_pending_st.is_some();
-            if pending_program_status_st && bytes[fed] != b'\\' {
-                self.stream_observer.program_status_pending_st = None;
+            let pending_osc_st = self.stream_observer.pending_osc_st.is_some();
+            if pending_osc_st && bytes[fed] != b'\\' {
+                self.stream_observer.pending_osc_st = None;
             }
             let consumed = if bytewise
-                || pending_program_status_st
+                || pending_osc_st
                 || self.stream_observer.has_boundary_events()
                 || self.stream_parser_after_non_ascii
                 || !bytes[fed].is_ascii()
@@ -3376,6 +3405,79 @@ impl Terminal {
         })
     }
 
+    /// Inspect the submitted B..C range at C, before command output can
+    /// overwrite it. The tracked start follows wraps, scrolling and reflow.
+    fn nonblank_submission(
+        &self,
+        start: &TrackedGridRef,
+        end: (usize, u16),
+        history: usize,
+    ) -> Result<bool, Error> {
+        let Some(start) = start.screen_position()? else {
+            return Ok(false);
+        };
+        if start >= end || start.0 < history.saturating_sub(self.scrollback_capacity) {
+            return Ok(false);
+        }
+        let (_, cols) = self.snapshot.size();
+        for row in start.0..=end.0 {
+            let first = if row == start.0 { start.1 } else { 0 };
+            let last = if row == end.0 { end.1 } else { cols };
+            for col in first..last {
+                let text = if row < history {
+                    let reference = terminal_grid_ref(
+                        &self.terminal,
+                        ffi::POINT_TAG_HISTORY,
+                        col,
+                        u32::try_from(row).map_err(|_| Error::LimitExceeded)?,
+                    )?;
+                    grid_ref_grapheme(&reference)?
+                } else {
+                    Cow::Borrowed(
+                        self.snapshot.rows[row - history].cells[usize::from(col)].contents(),
+                    )
+                };
+                if !text.trim().is_empty() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn observe_shell_phase(
+        &mut self,
+        kind: SemanticKindSnapshot,
+        position: (usize, u16),
+        history: usize,
+    ) -> Result<(), Error> {
+        use SemanticKindSnapshot as Mark;
+        use ShellPhase as Phase;
+        if self.snapshot.alternate_screen {
+            return Ok(());
+        }
+        let previous = std::mem::take(&mut self.stream_observer.shell_phase);
+        self.stream_observer.shell_phase = match (previous, kind) {
+            (Phase::Finished, Mark::PromptStart) => Phase::ReturningPrompt,
+            (phase, Mark::InputStart) => {
+                if matches!(phase, Phase::Finished | Phase::ReturningPrompt) {
+                    self.stream_observer
+                        .program_status_updates
+                        .push(ProgramStatusUpdate::ShellReady);
+                }
+                Phase::Editing(self.track_screen_position(position.0, position.1)?)
+            }
+            (Phase::Editing(start), Mark::CommandStart)
+                if self.nonblank_submission(&start, position, history)? =>
+            {
+                Phase::Running
+            }
+            (Phase::Running, Mark::CommandFinished { .. }) => Phase::Finished,
+            _ => Phase::Unknown,
+        };
+        Ok(())
+    }
+
     fn anchor_semantic_events(&mut self, previous_scrollback_extent: usize) -> Result<(), Error> {
         let events = self.stream_observer.take_semantic_events();
         if events.is_empty() {
@@ -3400,6 +3502,7 @@ impl Terminal {
         for &kind in &events {
             let actual_history = self.actual_scrollback_extent()?;
             let physical_anchor_row = actual_history.saturating_add(active_row);
+            self.observe_shell_phase(kind, (physical_anchor_row, col), actual_history)?;
             let reference = self.track_screen_position(physical_anchor_row, col)?;
             let (physical_row, _) = reference.screen_position()?.ok_or(Error::NoValue)?;
             let origin = actual_history.saturating_sub(self.scrollback_capacity);
@@ -5053,6 +5156,58 @@ mod tests {
                 [a.program_status_updates, b.program_status_updates].concat(),
                 [ProgramStatusUpdate::Report(b"state=blocked".to_vec())],
             );
+        }
+    }
+
+    #[test]
+    fn shell_ready_requires_a_nonblank_completed_submission_and_fresh_input() {
+        let a = "\x1b]133;A\x07";
+        let b = "\x1b]133;B\x07";
+        let c = "\x1b]133;C\x07";
+        let d = "\x1b]133;D;17\x07";
+        let prompt = format!("{a}> {b}");
+        let running = format!("{prompt}task\r\n{c}");
+        let finished = format!("{running}output\r\n{d}");
+        for (wire, expected) in [
+            (format!("{finished}{prompt}already typed"), 1),
+            (format!("{finished}{prompt}{prompt}"), 1),
+            (format!("{finished}{prompt}next\r\n{c}{d}{prompt}"), 2),
+            (
+                format!(
+                    "{running}\x1b[?1049h{prompt}inner\r\n{c}{d}{prompt}\x1b[?1049l{d}{prompt}"
+                ),
+                1,
+            ),
+            (
+                format!("{prompt}wide 界 and wrapped input\r\n{c}{d}{prompt}"),
+                1,
+            ),
+            (format!("{prompt}\r\n{prompt}"), 0),
+            (format!("{prompt}\r\n{c}{d}{prompt}"), 0),
+            (format!("{prompt}   \r\n{c}{d}{prompt}"), 0),
+            (format!("{prompt}x\x08\x1b[K\r\n{c}{d}{prompt}"), 0),
+            (format!("unmarked command\r\n{c}{d}{prompt}"), 0),
+            (format!("{prompt}aborted{d}{prompt}"), 0),
+            (format!("{running}{prompt}"), 0),
+            (format!("{finished}{a}> "), 0),
+            (format!("{finished}{a}> \x1b]133;B\x1b[0m"), 0),
+            (format!("{finished}{a}> \x1b]133;B\x18"), 0),
+            (format!("{finished}\x1bc{prompt}"), 0),
+            (format!("{finished}\x1b[!p{prompt}"), 0),
+            (format!("{finished}{a}{a}> {b}"), 0),
+        ] {
+            for wire in [wire.clone(), wire.replace('\x07', "\x1b\\")] {
+                for chunk in [1, wire.len()] {
+                    let mut terminal = Terminal::new(3, 10).unwrap();
+                    let count = wire
+                        .as_bytes()
+                        .chunks(chunk)
+                        .flat_map(|part| terminal.advance(part).unwrap().program_status_updates)
+                        .filter(|event| *event == super::ProgramStatusUpdate::ShellReady)
+                        .count();
+                    assert_eq!(count, expected, "{wire:?}, chunk={chunk}");
+                }
+            }
         }
     }
 

@@ -918,6 +918,33 @@ fn real_tmux_ignores_background_activity_and_reports_pane_bells() {
 }
 
 #[test]
+fn shell_ready_tracks_commands_independently_in_each_pane() {
+    let (mut app, mut sr, recorder, _, mut physical) = make_app(false);
+    let mut router = add_ready_connection(&mut app, &mut sr, &mut physical, 1);
+    let run = r"\033]133;A\007> \033]133;B\007task\015\012\033]133;C\007";
+    let returned = r"\033]133;D;0\007\033]133;A\007> \033]133;B\007";
+    recorder.clear();
+    for (pane, bytes, count) in [
+        (20, run, 0),
+        (21, returned, 0),
+        (20, returned, 0),
+        (21, run, 0),
+        (20, returned, 0),
+        (21, returned, 1),
+        (21, returned, 1),
+    ] {
+        feed(
+            &mut app,
+            &mut sr,
+            &mut router,
+            &pane_output(pane, bytes),
+            &mut physical,
+        );
+        assert_eq!(recorder.messages(), vec!["ready"; count]);
+    }
+}
+
+#[test]
 fn tmux_program_status_observes_each_pane_and_respects_accessibility_settings() {
     let (mut app, mut sr, recorder, _clock, mut physical) = make_app(false);
     let mut router = add_ready_connection(&mut app, &mut sr, &mut physical, 1);
