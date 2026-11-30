@@ -26,12 +26,10 @@ use std::time::{Duration, Instant};
 const CHILD_TERMINATION_REAP_TIMEOUT: Duration = Duration::from_millis(250);
 const CHILD_TERMINATION_REAP_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const VIRTUAL_TERM: &str = "xterm-256color";
-const SYNC_TERMINFO_CAPABILITY: &str = "\tSync=\\E[?2026%?%p1%{1}%-%tl%eh%;,\n";
-const COMPILED_SYNC_NAME: &[u8] = b"Sync\0";
-const COMPILED_SYNC_VALUE: &[u8] = b"\x1b[?2026%?%p1%{1}%-%tl%eh%;\0";
-const SYNC_TERMINFO_CACHE_VERSION: &str = "sync-v3";
-const SYNC_TERMINFO_MARKER: &str = "lector-xterm-256color-sync-v3\n";
-const BUNDLED_SYNC_TERMINFO: &[u8] = include_bytes!("../assets/terminfo/xterm-256color-sync.b64");
+const TERMINFO_CAPABILITIES: &str = include_str!("../assets/terminfo/lector-capabilities.ti");
+const TERMINFO_CACHE_VERSION: &str = "caps-v4";
+const TERMINFO_MARKER: &str = "lector-xterm-256color-caps-v4\n";
+const BUNDLED_TERMINFO: &[u8] = include_bytes!("../assets/terminfo/xterm-256color.b64");
 const TERMINFO_CACHE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const TERMINFO_CACHE_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const UNIQUE_DIRECTORY_ATTEMPTS: usize = 128;
@@ -39,7 +37,7 @@ const UNIQUE_DIRECTORY_ATTEMPTS: usize = 128;
 static NEXT_TERMINFO_DIRECTORY_ID: AtomicU64 = AtomicU64::new(1);
 static TERMINFO_CACHE_PROCESS_LOCK: Mutex<()> = Mutex::new(());
 static TERMINFO_CACHE_COMPONENT: OnceLock<String> = OnceLock::new();
-static DECODED_BUNDLED_SYNC_TERMINFO: OnceLock<Vec<u8>> = OnceLock::new();
+static DECODED_BUNDLED_TERMINFO: OnceLock<Vec<u8>> = OnceLock::new();
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TerminfoDirectory {
@@ -132,11 +130,11 @@ impl VirtualTerminalEnvironment {
 pub fn compatible_terminal_environment() -> VirtualTerminalEnvironment {
     VirtualTerminalEnvironment {
         term: VIRTUAL_TERM.to_owned(),
-        terminfo: synchronized_output_terminfo().ok(),
+        terminfo: private_terminfo().ok(),
     }
 }
 
-fn synchronized_output_terminfo() -> io::Result<TerminfoDirectory> {
+fn private_terminfo() -> io::Result<TerminfoDirectory> {
     let cache = dirs::cache_dir().map(|cache| {
         cache
             .join("lector")
@@ -144,22 +142,22 @@ fn synchronized_output_terminfo() -> io::Result<TerminfoDirectory> {
             .join(terminfo_cache_component())
     });
     match cache {
-        Some(cache) => synchronized_output_terminfo_with_cache(&cache),
-        None => temporary_synchronized_output_terminfo(),
+        Some(cache) => private_terminfo_with_cache(&cache),
+        None => temporary_private_terminfo(),
     }
 }
 
-fn synchronized_output_terminfo_with_cache(cache: &Path) -> io::Result<TerminfoDirectory> {
-    finish_terminfo_installation(install_synchronized_output_terminfo_with(cache, true))
+fn private_terminfo_with_cache(cache: &Path) -> io::Result<TerminfoDirectory> {
+    finish_terminfo_installation(install_private_terminfo_with(cache, true))
 }
 
 #[cfg(test)]
-fn synchronized_output_terminfo_with_cache_options(
+fn private_terminfo_with_cache_options(
     cache: &Path,
     use_host_tools: bool,
     lock_timeout: Duration,
 ) -> io::Result<TerminfoDirectory> {
-    finish_terminfo_installation(install_synchronized_output_terminfo_with_timeout(
+    finish_terminfo_installation(install_private_terminfo_with_timeout(
         cache,
         use_host_tools,
         lock_timeout,
@@ -169,7 +167,7 @@ fn synchronized_output_terminfo_with_cache_options(
 fn finish_terminfo_installation(installed: io::Result<PathBuf>) -> io::Result<TerminfoDirectory> {
     match installed {
         Ok(path) => Ok(TerminfoDirectory::Persistent(path)),
-        Err(cache_error) => temporary_synchronized_output_terminfo().map_err(|temporary_error| {
+        Err(cache_error) => temporary_private_terminfo().map_err(|temporary_error| {
             io::Error::other(format!(
                 "private terminfo cache failed ({cache_error}); temporary fallback failed ({temporary_error})"
             ))
@@ -177,31 +175,24 @@ fn finish_terminfo_installation(installed: io::Result<PathBuf>) -> io::Result<Te
     }
 }
 
-fn temporary_synchronized_output_terminfo() -> io::Result<TerminfoDirectory> {
+fn temporary_private_terminfo() -> io::Result<TerminfoDirectory> {
     let prefix = format!("lector-terminfo-{}", terminfo_cache_component());
     let directory = TemporaryDirectory::create(&std::env::temp_dir(), &prefix)?;
     write_bundled_terminfo(&directory.path)?;
     write_terminfo_marker(&directory.path)?;
     if !installed_terminfo_ready(&directory.path) {
         return Err(io::Error::other(
-            "temporary synchronized-output terminfo entry is incomplete",
+            "temporary private terminfo entry is incomplete",
         ));
     }
     Ok(TerminfoDirectory::Temporary(Arc::new(directory)))
 }
 
-fn install_synchronized_output_terminfo_with(
-    cache: &Path,
-    use_host_tools: bool,
-) -> io::Result<PathBuf> {
-    install_synchronized_output_terminfo_with_timeout(
-        cache,
-        use_host_tools,
-        TERMINFO_CACHE_LOCK_TIMEOUT,
-    )
+fn install_private_terminfo_with(cache: &Path, use_host_tools: bool) -> io::Result<PathBuf> {
+    install_private_terminfo_with_timeout(cache, use_host_tools, TERMINFO_CACHE_LOCK_TIMEOUT)
 }
 
-fn install_synchronized_output_terminfo_with_timeout(
+fn install_private_terminfo_with_timeout(
     cache: &Path,
     use_host_tools: bool,
     lock_timeout: Duration,
@@ -239,9 +230,7 @@ fn install_synchronized_output_terminfo_with_timeout(
         Ok(installed)
     } else {
         let _ = remove_path(&installed);
-        Err(io::Error::other(
-            "private synchronized-output terminfo entry is incomplete",
-        ))
+        Err(io::Error::other("private terminfo entry is incomplete"))
     }
 }
 
@@ -324,13 +313,13 @@ fn reset_private_directory(path: &Path) -> io::Result<()> {
 }
 
 fn write_terminfo_marker(directory: &Path) -> io::Result<()> {
-    std::fs::write(directory.join(".lector-sync"), SYNC_TERMINFO_MARKER)
+    std::fs::write(directory.join(".lector-terminfo"), TERMINFO_MARKER)
 }
 
 fn terminfo_cache_component() -> &'static str {
     TERMINFO_CACHE_COMPONENT.get_or_init(|| {
         format!(
-            "{}-{SYNC_TERMINFO_CACHE_VERSION}-{}-{}-{}-{}-{:016x}",
+            "{}-{TERMINFO_CACHE_VERSION}-{}-{}-{}-{}-{:016x}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -361,10 +350,10 @@ fn terminfo_content_digest() -> u64 {
 
     let mut hash = FNV_OFFSET_BASIS;
     for bytes in [
-        SYNC_TERMINFO_CACHE_VERSION.as_bytes(),
-        SYNC_TERMINFO_CAPABILITY.as_bytes(),
-        SYNC_TERMINFO_MARKER.as_bytes(),
-        BUNDLED_SYNC_TERMINFO,
+        TERMINFO_CACHE_VERSION.as_bytes(),
+        TERMINFO_CAPABILITIES.as_bytes(),
+        TERMINFO_MARKER.as_bytes(),
+        BUNDLED_TERMINFO,
     ] {
         for byte in bytes {
             hash ^= u64::from(*byte);
@@ -376,24 +365,40 @@ fn terminfo_content_digest() -> u64 {
     hash
 }
 
+fn capability_name(line: &[u8]) -> &[u8] {
+    let field = line.trim_ascii();
+    let end = field
+        .iter()
+        .position(|byte| b"=,@#".contains(byte))
+        .unwrap_or(field.len());
+    &field[..end]
+}
+
 fn build_host_terminfo(staging: &Path) -> io::Result<()> {
     let source_path = staging.join("lector-xterm-256color.ti");
     let mut infocmp = Command::new("infocmp");
     infocmp
         .env_remove("TERMINFO")
         .env_remove("TERMINFO_DIRS")
-        .args(["-x", VIRTUAL_TERM]);
+        .args(["-1", "-x", VIRTUAL_TERM]);
     let infocmp_output = run_bounded_output(&mut infocmp, staging, "infocmp")?;
     if !infocmp_output.status.success() {
         return Err(host_terminfo_tool_failure("infocmp", &infocmp_output));
     }
-    let mut source = infocmp_output.stdout;
-    if !String::from_utf8_lossy(&source)
-        .lines()
-        .any(|line| line.trim_start().starts_with("Sync="))
-    {
-        source.extend_from_slice(SYNC_TERMINFO_CAPABILITY.as_bytes());
+    // infocmp -1 puts each capability on its own line. Replace our entries,
+    // including any host cancellation, and preserve all other host capabilities.
+    let mut source = Vec::new();
+    for line in infocmp_output.stdout.split_inclusive(|&byte| byte == b'\n') {
+        let name = capability_name(line);
+        if !TERMINFO_CAPABILITIES
+            .lines()
+            .any(|cap| capability_name(cap.as_bytes()) == name)
+        {
+            source.extend_from_slice(line);
+        }
     }
+    source.push(b'\n');
+    source.extend_from_slice(TERMINFO_CAPABILITIES.as_bytes());
     std::fs::write(&source_path, source)?;
     let mut tic = Command::new("tic");
     tic.env_remove("TERMINFO")
@@ -407,16 +412,16 @@ fn build_host_terminfo(staging: &Path) -> io::Result<()> {
         return Err(host_terminfo_tool_failure("tic", &tic_output));
     }
     let _ = std::fs::remove_file(&source_path);
-    if !compiled_terminfo_advertises_sync(staging) {
+    if !compiled_terminfo_has_capabilities(staging) {
         return Err(io::Error::other(
-            "host tic output does not advertise synchronized output",
+            "host tic output is missing required terminal capabilities",
         ));
     }
     Ok(())
 }
 
 fn write_bundled_terminfo(staging: &Path) -> io::Result<()> {
-    let entry = decoded_bundled_sync_terminfo()?;
+    let entry = decoded_bundled_terminfo()?;
     // ncurses installations use either the initial character or its two-digit
     // hexadecimal value as the first directory component. Supplying both
     // layouts makes the same private entry work on macOS, glibc Linux, and
@@ -429,37 +434,40 @@ fn write_bundled_terminfo(staging: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn decoded_bundled_sync_terminfo() -> io::Result<&'static [u8]> {
-    if let Some(entry) = DECODED_BUNDLED_SYNC_TERMINFO.get() {
+fn decoded_bundled_terminfo() -> io::Result<&'static [u8]> {
+    if let Some(entry) = DECODED_BUNDLED_TERMINFO.get() {
         return Ok(entry);
     }
-    let decoded = crate::base64::decode_unpadded(BUNDLED_SYNC_TERMINFO)
+    let decoded = crate::base64::decode_unpadded(BUNDLED_TERMINFO)
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "invalid bundled terminfo base64"))?;
-    let _ = DECODED_BUNDLED_SYNC_TERMINFO.set(decoded);
-    Ok(DECODED_BUNDLED_SYNC_TERMINFO
+    let _ = DECODED_BUNDLED_TERMINFO.set(decoded);
+    Ok(DECODED_BUNDLED_TERMINFO
         .get()
         .expect("decoded bundled terminfo was initialized"))
 }
 
 fn installed_terminfo_ready(terminfo: &Path) -> bool {
-    std::fs::read_to_string(terminfo.join(".lector-sync"))
-        .is_ok_and(|marker| marker == SYNC_TERMINFO_MARKER)
-        && compiled_terminfo_advertises_sync(terminfo)
+    std::fs::read_to_string(terminfo.join(".lector-terminfo"))
+        .is_ok_and(|marker| marker == TERMINFO_MARKER)
+        && compiled_terminfo_has_capabilities(terminfo)
 }
 
-fn compiled_terminfo_advertises_sync(terminfo: &Path) -> bool {
+fn compiled_terminfo_has_capabilities(terminfo: &Path) -> bool {
     ["x", "78"].iter().any(|directory| {
         read_bounded_file(
             &terminfo.join(directory).join(VIRTUAL_TERM),
             HOST_TOOL_STDOUT_LIMIT,
         )
         .is_ok_and(|entry| {
-            entry
-                .windows(COMPILED_SYNC_NAME.len())
-                .any(|window| window == COMPILED_SYNC_NAME)
-                && entry
-                    .windows(COMPILED_SYNC_VALUE.len())
-                    .any(|window| window == COMPILED_SYNC_VALUE)
+            [
+                b"Sync\0".as_slice(),
+                b"\x1b[?2026%?%p1%{1}%-%tl%eh%;\0",
+                b"Spb\0",
+                b"Hls\0",
+                b"Tc\0",
+            ]
+            .iter()
+            .all(|needle| entry.windows(needle.len()).any(|window| window == *needle))
         })
     })
 }
@@ -880,10 +888,9 @@ mod tests {
     use super::{
         PTY_WRITE_BUFFER_LIMIT, Process, PtyStream, TerminfoDirectory, VIRTUAL_TERM,
         VirtualTerminalEnvironment, acquire_terminfo_cache_lock, compatible_terminal_environment,
-        compiled_terminfo_advertises_sync, install_synchronized_output_terminfo_with, set_raw,
-        synchronized_output_terminfo_with_cache, synchronized_output_terminfo_with_cache_options,
-        target_abi, terminal_geometry, terminate_child, terminfo_cache_component,
-        terminfo_content_digest,
+        compiled_terminfo_has_capabilities, install_private_terminfo_with,
+        private_terminfo_with_cache, private_terminfo_with_cache_options, set_raw, target_abi,
+        terminal_geometry, terminate_child, terminfo_cache_component, terminfo_content_digest,
     };
     use crate::terminal::TerminalGeometry;
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
@@ -1028,27 +1035,38 @@ mod tests {
 
     #[test]
     #[ignore = "run through scripts/test-real-tmux-docker"]
-    fn private_terminfo_overlay_advertises_synchronized_output() {
+    fn private_terminfo_capability_expansions() {
         assert_eq!(
             std::env::var_os("LECTOR_REAL_TMUX_CONTAINER").as_deref(),
             Some(OsStr::new("1")),
             "host terminfo tools must run through scripts/test-real-tmux-docker"
         );
-        let cache = tempfile::tempdir().expect("create terminfo test cache");
-        let terminfo = install_synchronized_output_terminfo_with(cache.path(), true)
-            .expect("compile synchronized-output terminfo");
-        assert!(compiled_terminfo_advertises_sync(&terminfo));
+        let compiled = tempfile::tempdir().unwrap();
+        super::build_host_terminfo(compiled.path()).expect("compile the host-derived entry");
+        let bundled = tempfile::tempdir().unwrap();
+        super::write_bundled_terminfo(bundled.path()).expect("extract the bundled entry");
+        for db in [compiled.path(), bundled.path()] {
+            let status = std::process::Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/docker/check-terminfo.py"
+                ))
+                .env("TERMINFO", db)
+                .status()
+                .expect("run ncurses capability checks");
+            assert!(status.success(), "failed terminfo checks for {db:?}");
+        }
     }
 
     #[test]
     fn bundled_terminfo_needs_no_host_compiler_or_system_entry() {
         let cache = tempfile::tempdir().expect("create bundled terminfo test cache");
-        let terminfo = install_synchronized_output_terminfo_with(cache.path(), false)
-            .expect("extract bundled synchronized-output terminfo");
+        let terminfo = install_private_terminfo_with(cache.path(), false)
+            .expect("extract bundled private terminfo");
 
         assert!(terminfo.join("x/xterm-256color").is_file());
         assert!(terminfo.join("78/xterm-256color").is_file());
-        assert!(compiled_terminfo_advertises_sync(&terminfo));
+        assert!(compiled_terminfo_has_capabilities(&terminfo));
     }
 
     #[test]
@@ -1067,7 +1085,7 @@ mod tests {
         let cache = Arc::new(root.path().join("cache"));
         let incomplete = cache.join("db");
         std::fs::create_dir_all(incomplete.join("x")).expect("create incomplete cache entry");
-        std::fs::write(incomplete.join(".lector-sync"), super::SYNC_TERMINFO_MARKER)
+        std::fs::write(incomplete.join(".lector-terminfo"), super::TERMINFO_MARKER)
             .expect("write premature cache marker");
         std::fs::write(incomplete.join("x/xterm-256color"), b"incomplete")
             .expect("write incomplete terminfo entry");
@@ -1080,7 +1098,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 thread::spawn(move || {
                     barrier.wait();
-                    install_synchronized_output_terminfo_with(&cache, false)
+                    install_private_terminfo_with(&cache, false)
                 })
             })
             .collect::<Vec<_>>();
@@ -1091,7 +1109,7 @@ mod tests {
                 .expect("terminfo installer thread panicked")
                 .expect("concurrent terminfo installation failed");
             assert_eq!(installed, cache.join("db"));
-            assert!(compiled_terminfo_advertises_sync(&installed));
+            assert!(compiled_terminfo_has_capabilities(&installed));
         }
         assert!(
             std::fs::read_dir(&*cache)
@@ -1141,16 +1159,13 @@ mod tests {
             acquire_terminfo_cache_lock(&cache, Duration::from_secs(2)).expect("hold cache lock");
         let started = Instant::now();
 
-        let terminfo = synchronized_output_terminfo_with_cache_options(
-            &cache,
-            false,
-            Duration::from_millis(20),
-        )
-        .expect("fall back from a contended cache lock");
+        let terminfo =
+            private_terminfo_with_cache_options(&cache, false, Duration::from_millis(20))
+                .expect("fall back from a contended cache lock");
 
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(matches!(&terminfo, TerminfoDirectory::Temporary(_)));
-        assert!(compiled_terminfo_advertises_sync(terminfo.path()));
+        assert!(compiled_terminfo_has_capabilities(terminfo.path()));
         drop(held);
     }
 
@@ -1160,11 +1175,11 @@ mod tests {
         let blocker = root.path().join("not-a-directory");
         std::fs::write(&blocker, b"block cache creation").expect("write cache blocker");
 
-        let terminfo = synchronized_output_terminfo_with_cache(&blocker.join("cache"))
+        let terminfo = private_terminfo_with_cache(&blocker.join("cache"))
             .expect("fall back from unusable cache path");
 
         assert!(matches!(&terminfo, TerminfoDirectory::Temporary(_)));
-        assert!(compiled_terminfo_advertises_sync(terminfo.path()));
+        assert!(compiled_terminfo_has_capabilities(terminfo.path()));
     }
 
     #[test]
@@ -1391,8 +1406,8 @@ mod tests {
         let _guard = serialize_real_pty_test();
         let attrs = terminal_attrs();
         let cache = tempfile::tempdir().expect("create terminfo test cache");
-        let terminfo = install_synchronized_output_terminfo_with(cache.path(), false)
-            .expect("install synchronized-output terminfo");
+        let terminfo =
+            install_private_terminfo_with(cache.path(), false).expect("install private terminfo");
         let environment = VirtualTerminalEnvironment {
             term: VIRTUAL_TERM.to_owned(),
             terminfo: Some(TerminfoDirectory::Persistent(terminfo)),
@@ -1438,7 +1453,7 @@ mod tests {
         let root = tempfile::tempdir().expect("create blocked terminfo cache");
         let blocker = root.path().join("not-a-directory");
         std::fs::write(&blocker, b"block cache creation").expect("write cache blocker");
-        let terminfo = synchronized_output_terminfo_with_cache(&blocker.join("cache"))
+        let terminfo = private_terminfo_with_cache(&blocker.join("cache"))
             .expect("create temporary terminfo fallback");
         let temporary_path = terminfo.path().to_owned();
         assert!(matches!(&terminfo, TerminfoDirectory::Temporary(_)));

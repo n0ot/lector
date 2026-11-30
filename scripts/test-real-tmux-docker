@@ -96,14 +96,14 @@ if [[ "${LECTOR_REAL_TMUX_PREPARE_ONLY:-0}" == 1 ]]; then
     docker run "${run_args[@]}" "$image" bash scripts/bootstrap_zig.sh
     docker run "${run_args[@]}" "$image" "${cargo_command[@]}" ghostty-bootstrap --optimize ReleaseFast
     docker run "${run_args[@]}" "$image" "${cargo_command[@]}" nextest list --locked --lib \
-        -E 'test(private_terminfo_overlay_advertises_synchronized_output)' >/dev/null
+        -E 'test(private_terminfo_capability_expansions)' >/dev/null
     docker run "${run_args[@]}" "$image" "${cargo_command[@]}" nextest list --locked --test tmux \
         -E "$test_filter" >/dev/null
     exit 0
 fi
 docker run "${run_args[@]}" "$image" \
     "${cargo_command[@]}" nextest run --locked --lib --run-ignored only \
-    -E 'test(private_terminfo_overlay_advertises_synchronized_output)'
+    -E 'test(private_terminfo_capability_expansions)'
 docker run "${run_args[@]}" "$image" \
     "${cargo_command[@]}" nextest run --locked --test tmux --no-fail-fast --run-ignored only \
     -E "$test_filter" "$@"
