@@ -11,7 +11,7 @@ pub use lector_ghostty::{
     CellSnapshot as Cell, ClipboardContentSnapshot as ClipboardContent,
     ClipboardLocationSnapshot as ClipboardLocation, ColorSnapshot as Color,
     CursorShapeSnapshot as CursorShape, CursorSnapshot as Cursor, EffectSnapshot as TerminalEvent,
-    ModesSnapshot as TerminalModes, MouseEncoding, MouseProtocol,
+    ModesSnapshot as TerminalModes, MouseEncoding, MouseProtocol, ProgressSnapshot,
     ProgressStateSnapshot as ProgressState, QuerySnapshot as TerminalQuery, RowSnapshot as Row,
     SemanticKindSnapshot as SemanticKind, StyleSnapshot as Style,
     UnderlineSnapshot as UnderlineStyle,
@@ -915,6 +915,7 @@ pub struct TerminalSnapshot {
     pub modes: TerminalModes,
     pub title: Option<String>,
     pub working_directory: Option<String>,
+    pub progress: ProgressSnapshot,
     pub semantic_marks: Vec<SemanticMark>,
     /// Monotonic lineage coordinate of the bounded primary-history window.
     /// This is stable across Ghostty's internal whole-page coordinate rebases.
@@ -1847,6 +1848,7 @@ fn refresh_normalized_ghostty_metadata(
         TerminalGeometry::from_grid_pixels(rows, cols, snapshot.width_px, snapshot.height_px);
     normalized.screen = ghostty_screen_identity(snapshot.alternate_screen);
     normalized.modes = snapshot.modes;
+    normalized.progress = snapshot.progress;
     normalized.title.clone_from(&snapshot.title);
     normalized
         .working_directory

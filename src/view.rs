@@ -3684,6 +3684,7 @@ fn snapshot_at_scrollback(snapshot: &TerminalSnapshot, scrollback: usize) -> Ter
         modes: snapshot.modes,
         title: snapshot.title.clone(),
         working_directory: snapshot.working_directory.clone(),
+        progress: snapshot.progress,
         semantic_marks: snapshot.semantic_marks.clone(),
         history_origin: snapshot.history_origin,
         scrollback_extent: snapshot.scrollback_extent,

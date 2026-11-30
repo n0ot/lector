@@ -404,6 +404,12 @@ impl App {
         let binding = binding_name.as_ref().and_then(|name| {
             sr.key_bindings()
                 .binding_for_mode(sr.input_mode(), name.as_str())
+                .filter(|binding| {
+                    // Pane progress has no meaning in an overlay. Let its editor
+                    // handle the configured progress shortcut.
+                    !matches!(binding, Binding::Builtin(commands::Action::SayProgress))
+                        || !self.view_stack.has_overlay()
+                })
         });
         if self.log_enabled && binding.is_some() {
             self.log_event(&format!(

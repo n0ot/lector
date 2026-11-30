@@ -406,6 +406,15 @@ pub enum ProgressStateSnapshot {
     Pause,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProgressSnapshot {
+    #[default]
+    None,
+    Working(Option<u8>),
+    Error(Option<u8>),
+    Paused(Option<u8>),
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum QuerySnapshot {
     Enquiry,
@@ -644,6 +653,7 @@ pub struct TerminalSnapshot {
     pub modes: ModesSnapshot,
     pub title: Option<String>,
     pub working_directory: Option<String>,
+    pub progress: ProgressSnapshot,
     /// Monotonic lineage coordinate of the first row in Lector's bounded
     /// primary-screen history window. This advances when the oldest logical
     /// row is evicted even though `scrollback_extent` remains at its cap.
@@ -661,6 +671,7 @@ pub struct TerminalSnapshot {
 /// promise. Ghostty snapshot format version 1 is unstable, and Lector does not
 /// use this path for live runtime correctness.
 pub struct DiagnosticSnapshot {
+    progress: ProgressSnapshot,
     bytes: Vec<u8>,
     observer_continuation: Vec<u8>,
     active_hyperlink: Option<String>,
@@ -920,6 +931,7 @@ fn stable_digest(bytes: &[u8]) -> u64 {
 
 #[derive(Default)]
 struct EffectSink {
+    progress: ProgressSnapshot,
     events: Vec<EffectSnapshot>,
     pty_replies: Vec<u8>,
     error: Option<Error>,
@@ -1294,6 +1306,13 @@ extern "C" fn effect_progress_report(
     } else {
         Some(report.progress as u8)
     };
+    sink.progress = match state {
+        ProgressStateSnapshot::Remove => ProgressSnapshot::None,
+        ProgressStateSnapshot::Set => ProgressSnapshot::Working(progress),
+        ProgressStateSnapshot::Indeterminate => ProgressSnapshot::Working(None),
+        ProgressStateSnapshot::Error => ProgressSnapshot::Error(progress),
+        ProgressStateSnapshot::Pause => ProgressSnapshot::Paused(progress),
+    };
     sink.events
         .push(EffectSnapshot::ProgressReport { state, progress });
 }
@@ -1611,6 +1630,7 @@ struct StreamObserver {
     synchronized_output_boundary: Option<bool>,
     cursor_visibility_boundary: Option<bool>,
     semantic_input_boundary: bool,
+    hard_reset_boundary: bool,
     terminal_reset: bool,
     unbrokered_private_mode_boundary: u8,
 }
@@ -1845,7 +1865,8 @@ impl StreamObserver {
     }
 
     fn has_boundary_events(&self) -> bool {
-        !self.events.is_empty()
+        self.hard_reset_boundary
+            || !self.events.is_empty()
             || !self.clipboard_read_queries.is_empty()
             || !self.default_color_queries.is_empty()
             || self.program_status_query
@@ -2481,6 +2502,7 @@ impl vte::Perform for StreamObserver {
                 }
             }
             b'c' => {
+                self.hard_reset_boundary = true;
                 self.program_status_updates.push(ProgramStatusUpdate::Reset);
                 self.shell_phase = ShellPhase::Unknown;
                 self.terminal_reset = true;
@@ -2730,6 +2752,9 @@ impl Terminal {
             let synchronized_before = self.snapshot.modes.synchronized_output;
             let cursor_visible_before = self.snapshot.cursor.visible;
             self.write_vt(&bytes[segment_start..=index]);
+            if std::mem::take(&mut self.stream_observer.hard_reset_boundary) {
+                self.effect_sink.progress = ProgressSnapshot::None;
+            }
             let enforce_unbrokered_modes =
                 self.stream_observer.take_unbrokered_private_mode_boundary();
             if enforce_unbrokered_modes != 0 {
@@ -2997,6 +3022,7 @@ impl Terminal {
     /// persistence experiments. Live Lector behavior never depends on this.
     pub fn diagnostic_snapshot(&self) -> Result<DiagnosticSnapshot, Error> {
         Ok(DiagnosticSnapshot {
+            progress: self.effect_sink.progress,
             bytes: snapshot_bytes(&self.terminal)?,
             observer_continuation: continuation_bytes(&self.terminal)?,
             active_hyperlink: self.stream_observer.active_hyperlink.clone(),
@@ -3012,6 +3038,7 @@ impl Terminal {
     /// and pinned Ghostty build.
     pub fn restore_diagnostic_snapshot(snapshot: DiagnosticSnapshot) -> Result<Self, Error> {
         let DiagnosticSnapshot {
+            progress,
             bytes,
             observer_continuation,
             active_hyperlink,
@@ -3025,6 +3052,7 @@ impl Terminal {
         // constructor unwinding always frees the terminal first.
         let mut effect_sink = Box::new(EffectSink {
             terminal_profile,
+            progress,
             ..EffectSink::default()
         });
         let decoder = SnapshotDecoderHandle::new(&bytes)?;
@@ -3108,6 +3136,7 @@ impl Terminal {
         self.history_changed_since_open_checkpoint = true;
         let _ = self.effect_sink.take()?;
         self.semantic_marks.clear();
+        self.effect_sink.progress = ProgressSnapshot::None;
         self.snapshot.title = None;
         self.refresh_snapshot().map(|_| ())
     }
@@ -3731,6 +3760,7 @@ impl Terminal {
             modes: read_modes(&self.terminal)?,
             title,
             working_directory,
+            progress: self.effect_sink.progress,
             history_origin: self.primary_history_origin,
             scrollback_extent,
             semantic_marks: Vec::new(),

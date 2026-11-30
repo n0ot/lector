@@ -59,6 +59,7 @@ macro_rules! define_actions {
                     self,
                     Action::SayOverlay
                         | Action::SayLocation
+                        | Action::SayProgress
                         | Action::ToggleReviewCursorFollowsScreenCursor
                         | Action::OpenReview
                         | Action::OpenBindings
@@ -121,6 +122,7 @@ define_actions! {
     ToggleHelp => ("toggle help mode", "toggle_help"),
     OpenBindings => ("open bindings viewer", "open_bindings"),
     OpenReview => ("open Review", "open_review"),
+    SayProgress => ("say current progress", "say_progress"),
     SayLocation => ("say current title", "say_location"),
     SayOverlay => ("say detailed location", "say_overlay"),
     SayTime => ("say time", "say_time"),
@@ -258,6 +260,7 @@ pub fn handle(
             system::toggle_review_follows_screen_cursor(sr, view)
         }
         Action::ToggleSymbolLevel => system::toggle_symbol_level(sr),
+        Action::SayProgress => system::say_progress(sr, view),
         Action::SayLocation | Action::SayOverlay => system::say_overlay(sr, title),
         Action::PassNextKey => system::pass_next_key(sr),
         Action::PauseSpeaking => system::pause(sr),

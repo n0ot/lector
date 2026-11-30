@@ -14,9 +14,14 @@ every Ghostty extension.
 
 ### Private terminfo entry
 
-Lector supports synchronized output (DEC mode 2026) and wants programs such
-as tmux to use it. The stock `xterm-256color` entry does not advertise it, so
-Lector gives the child a private copy that adds the `Sync` capability:
+Lector gives the child a private `xterm-256color` entry that advertises these four capabilities.
+
+| Capability | What an application can do |
+| --- | --- |
+| `Sync` | Group output into synchronized updates (DEC mode 2026). |
+| `Spb` | Report progress with OSC 9;4 for Lector’s `M-B` command. |
+| `Hls` | Open and close OSC 8 hyperlinks, optionally with a link ID. |
+| `Tc` | Use 24-bit foreground and background colors alongside the indexed palette. |
 
 - Lector removes any inherited `TERMINFO` and points the child at a private
   cache entry, keyed by target and content.
@@ -30,17 +35,18 @@ Lector gives the child a private copy that adds the `Sync` capability:
 Lector never writes to the system or user terminfo database, and needs no
 setup command.
 
-This is local state. SSH sends only the `TERM` name, so a remote tmux uses
-the remote terminfo database and will not see `Sync` unless that host
-advertises it too. Direct `DECRQM 2026` queries still travel over SSH and are
-answered by Lector.
+SSH sends the `TERM` name. A remote tmux looks up that name in the remote
+terminfo database. Direct `DECRQM 2026` queries still travel over SSH and
+are answered by Lector.
 
-To check from inside Lector, after attaching an ordinary tmux client:
+To inspect the private entry, run this in the shell started by standalone Lector.
 
 ```sh
-infocmp -1 -x xterm-256color | grep Sync
-tmux info | grep Sync
+infocmp -1 -x xterm-256color | grep -E '^[[:space:]]*(Sync|Spb|Hls|Tc)[=,]'
 ```
+
+After attaching an ordinary tmux client, `tmux info` shows the capabilities
+that version of tmux recognizes for its outer terminal.
 
 A `tmux -CC` client has no rendering terminal, so `tmux info` shows nothing
 there. Lector stabilizes control-mode output itself.
