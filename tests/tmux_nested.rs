@@ -1154,7 +1154,7 @@ fn parent_session_switch_links_the_nested_carrier_before_switching() {
             .unwrap()
     );
     let chooser = app.debug_active_view_contents();
-    assert!(chooser.contains("@11 1 foo"), "{chooser:?}");
+    assert!(chooser.contains("@11 foo 1.2: remembered"), "{chooser:?}");
     assert!(chooser.contains("@12 2: other"), "{chooser:?}");
     assert!(
         !chooser.contains("1000000") && !chooser.contains("@10"),

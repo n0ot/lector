@@ -533,7 +533,11 @@ fn prefix_window_chooser_describes_active_and_expanded_panes() {
         rows.contains("@10 duplicate 1.1: Plan - Project North (sAmPlE) (working)"),
         "{rows}"
     );
-    assert!(rows.contains("@11 duplicate 2"), "{rows}");
+    assert!(
+        rows.lines()
+            .any(|line| line.trim_end().ends_with("@11 duplicate 2")),
+        "{rows}"
+    );
     assert!(
         !rows.contains("Project South") && !rows.contains("(done)"),
         "{rows}"
