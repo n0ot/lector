@@ -180,6 +180,12 @@ auto-read on or off. While the terminal has focus, the current pane announces
 these updates only with auto-read off. Background panes in a supported tmux
 session can announce them either way.
 
+With OSC 133 shell integration, Lector also says “ready” when a nonblank
+command finishes and the shell marks the next prompt ready for input. This
+uses the same focus rules and tone as program status. An initial prompt,
+a redraw, or pressing Enter on an empty line stays quiet. Shells must mark
+editable input (B), command execution (C), and completion (D) for this cue.
+
 Set `lector.o.program_status_announcements = false` to silence both the
 announcement and its tone. The tone plays through a compatible speech host.
 Set `lector.o.tones = false` for speech alone. Hosts without program status

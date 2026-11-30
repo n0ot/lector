@@ -7173,6 +7173,89 @@ fn focus_return_with_auto_read_disabled_consumes_background_changes_silently() {
 }
 
 #[test]
+fn shell_ready_submits_the_program_status_tone_with_speech() {
+    #[derive(Default, Clone)]
+    struct CueRecorder(Rc<RefCell<Vec<(String, bool)>>>);
+    impl speech::Driver for CueRecorder {
+        fn speak_utterance_with_cues(
+            &mut self,
+            _: &speech::protocol::UtteranceId,
+            text: &str,
+            _: bool,
+            _: speech::UtteranceBoundary,
+            cues: speech::SpeechCues,
+        ) -> anyhow::Result<()> {
+            self.0
+                .borrow_mut()
+                .push((text.to_owned(), cues == speech::SpeechCues::ProgramStatus));
+            Ok(())
+        }
+        fn speak(&mut self, _: &str, _: bool) -> anyhow::Result<()> {
+            panic!("expected structured speech")
+        }
+        fn stop(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn get_rate(&self) -> f32 {
+            1.0
+        }
+        fn set_rate(&mut self, _: f32) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    for tones in [true, false] {
+        let (mut app, _, _, _) = make_app();
+        let recorder = CueRecorder::default();
+        let mut speech = speech::Speech::new(Box::new(recorder.clone()));
+        speech.set_tones(tones);
+        let mut sr = ScreenReader::new(speech);
+        sr.set_auto_read_enabled(false);
+        app.handle_pty(
+            &mut sr,
+            b"\x1b]133;B\x07task\r\n\x1b]133;C\x07\x1b]133;D\x07\x1b]133;B\x07",
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(*recorder.0.borrow(), [("ready".to_owned(), tones)]);
+    }
+}
+
+#[test]
+fn shell_ready_uses_program_status_focus_and_auto_read_policy() {
+    for focused in [false, true] {
+        for auto_read in [false, true] {
+            for enabled in [false, true] {
+                let (mut app, mut sr, recorder, _) = make_app();
+                let mut term_out = Vec::new();
+                sr.set_auto_read_enabled(auto_read);
+                sr.set_program_status_announcements(enabled);
+                if !focused {
+                    app.handle_stdin(&mut sr, b"\x1b[O", &mut Vec::new(), &mut term_out)
+                        .unwrap();
+                }
+                app.handle_pty(&mut sr, b"\x1b]133;A\x07> \x1b]133;B\x07task\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07> ", &mut term_out).unwrap();
+                assert!(recorder.inner.borrow().speaks.is_empty());
+                app.handle_pty(&mut sr, b"\x1b]133;B\x07", &mut term_out)
+                    .unwrap();
+                let expected = usize::from(enabled && (!focused || !auto_read));
+                sr.set_program_status_announcements(true);
+                sr.set_auto_read_enabled(false);
+                app.handle_pty(
+                    &mut sr,
+                    b"\r\n\x1b]133;A\x07> \x1b]133;B\x07",
+                    &mut term_out,
+                )
+                .unwrap();
+                let state = recorder.inner.borrow();
+                assert_eq!(state.speaks.len(), expected);
+                assert!(state.speaks.iter().all(|(text, _)| text == "ready"));
+            }
+        }
+    }
+}
+
+#[test]
 fn focus_out_does_not_stop_when_option_disabled() {
     let (mut app, mut sr, recorder, _clock) = make_app();
     let mut pty_out = Vec::new();
