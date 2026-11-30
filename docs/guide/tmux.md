@@ -56,7 +56,8 @@ the listed scope.
 
 In the lists, type to filter, press Up and Down to move, `Enter` to select,
 and `Escape` to cancel. The standard window list (prefix then `w`) describes
-each window's active pane using the same app, title, and status as `M-w`.
+each window's active pane with its position, app, title, and status. A position
+is the window number alone, or window.pane when split.
 Press `Tab` on a window to expand its panes or collapse them again. Each pane
 row describes that pane. Press `Enter` on a pane row to switch to it.
 
@@ -70,10 +71,10 @@ any other screen. `Enter` or `Escape` closes it.
 
 Press `M-w` to hear the reported app name followed by the full pane title. If
 the title already contains the app name (ignoring case), Lector reads the title
-once. When there is no app name, Lector says the window and pane indices together, such as
-"pane 3.1", even in an unsplit window. An empty title
-is omitted. Press `M-W` (Meta-Shift-w) to also hear the session and window
-position, including the pane position in a split window. Both keys add "(working)"
+once. When there is no app name, Lector starts with the position, such as
+"3: ~" in an unsplit window or "3.1: ~" in a split window. An empty title
+is omitted. Press `M-W` (Meta-Shift-w) to always hear the session and position,
+such as "tmux, dev, 3: ~". Both keys add "(working)"
 or "(blocked)" when the pane's program reports that status. When Review or a
 chooser is visible, both keys say its name.
 

@@ -628,8 +628,8 @@ fn current_location_keeps_matching_pane_ids_in_nested_connections_separate() {
     assert_eq!(
         &*recorder.0.borrow(),
         &[
-            "pane 1.1 - Outer task (working)",
-            "tmux, outer, 1.1: pane 1.1 - Outer task (working)"
+            "1.1: Outer task (working)",
+            "tmux, outer, 1.1: Outer task (working)"
         ]
     );
 
@@ -655,8 +655,8 @@ fn current_location_keeps_matching_pane_ids_in_nested_connections_separate() {
     assert_eq!(
         &*recorder.0.borrow(),
         &[
-            "pane 1.1 - Inner task (blocked)",
-            "tmux, inner, 1: pane 1.1 - Inner task (blocked)"
+            "1: Inner task (blocked)",
+            "tmux, inner, 1: Inner task (blocked)"
         ]
     );
 
@@ -1155,7 +1155,7 @@ fn parent_session_switch_links_the_nested_carrier_before_switching() {
     );
     let chooser = app.debug_active_view_contents();
     assert!(chooser.contains("@11 1 foo"), "{chooser:?}");
-    assert!(chooser.contains("@12 2, pane 2.1 - other"), "{chooser:?}");
+    assert!(chooser.contains("@12 2: other"), "{chooser:?}");
     assert!(
         !chooser.contains("1000000") && !chooser.contains("@10"),
         "Lector's carrier alias leaked into its window chooser: {chooser:?}"

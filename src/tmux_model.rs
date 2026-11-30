@@ -159,16 +159,20 @@ pub struct TmuxLocation {
     pub pane_count: usize,
 }
 
+pub(crate) fn pane_position(window: u32, pane: Option<u32>, pane_count: usize) -> String {
+    if pane_count > 1
+        && let Some(pane) = pane
+    {
+        format!("{window}.{pane}")
+    } else {
+        window.to_string()
+    }
+}
+
 impl TmuxLocation {
     #[must_use]
     pub(crate) fn window_position(&self) -> String {
-        if self.pane_count > 1
-            && let Some(pane_index) = self.pane_index
-        {
-            format!("{}.{}", self.window_index, pane_index)
-        } else {
-            self.window_index.to_string()
-        }
+        pane_position(self.window_index, self.pane_index, self.pane_count)
     }
 
     #[must_use]

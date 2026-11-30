@@ -57,25 +57,47 @@ pub struct LocationProgram {
 }
 
 impl LocationProgram {
-    pub(crate) fn describe_pane(&self, title: &str, window: u32, pane: u32) -> String {
-        self.describe(title, &format!("pane {window}.{pane}"))
-    }
-
-    pub(crate) fn describe(&self, title: &str, fallback: &str) -> String {
+    fn app_title(&self, title: &str, fallback: &str) -> String {
         let name = self.name.as_deref().filter(|name| !name.is_empty());
         let subject = name.unwrap_or(fallback);
-        let mut label = if title.is_empty() {
+        if title.is_empty() {
             subject.to_owned()
-        } else if name.is_some_and(|name| {
-            title
-                .as_bytes()
-                .windows(name.len())
-                .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
-        }) {
+        } else if subject.is_empty()
+            || name.is_some_and(|name| {
+                title
+                    .as_bytes()
+                    .windows(name.len())
+                    .any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
+            })
+        {
             title.to_owned()
         } else {
             format!("{subject} - {title}")
+        }
+    }
+
+    fn describe(&self, title: &str, fallback: &str) -> String {
+        self.with_activity(self.app_title(title, fallback))
+    }
+
+    pub(crate) fn describe_pane(
+        &self,
+        title: &str,
+        position: &str,
+        include_position: bool,
+    ) -> String {
+        let label = self.app_title(title, "");
+        let label = if label.is_empty() {
+            position.to_owned()
+        } else if include_position || self.name.as_deref().unwrap_or_default().is_empty() {
+            format!("{position}: {label}")
+        } else {
+            label
         };
+        self.with_activity(label)
+    }
+
+    fn with_activity(&self, mut label: String) -> String {
         match self.activity {
             Some(ProgramActivity::Working) => label.push_str(" (working)"),
             Some(ProgramActivity::Blocked) => label.push_str(" (blocked)"),
@@ -95,7 +117,6 @@ pub(crate) enum PresentedLocation {
     Pane {
         title: String,
         location: crate::tmux_model::TmuxLocation,
-        pane_number: u32,
         program: LocationProgram,
     },
     TmuxPlaceholder(String),
@@ -129,16 +150,11 @@ impl PresentedLocation {
             Self::Pane {
                 title,
                 location,
-                pane_number,
                 program,
             } => {
-                let label = program.describe_pane(title, location.window_index, *pane_number);
+                let label = program.describe_pane(title, &location.window_position(), detailed);
                 if detailed {
-                    format!(
-                        "tmux, {}, {}: {label}",
-                        location.session_name,
-                        location.window_position()
-                    )
+                    format!("tmux, {}, {label}", location.session_name)
                 } else {
                     label
                 }
