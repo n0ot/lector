@@ -404,18 +404,16 @@ impl TmuxChooserView {
                 })
                 .collect(),
             TmuxChooserScope::Windows(session_id) => {
-                let panes_by_window = if self.tree_rows.is_none() {
-                    let mut panes = BTreeMap::<WindowId, Vec<&Pane>>::new();
-                    for pane in topology.panes().values() {
-                        panes.entry(pane.window_id).or_default().push(pane);
-                    }
-                    for group in panes.values_mut() {
-                        group.sort_by_key(|pane| (pane.index, pane.id));
-                    }
-                    panes
-                } else {
-                    BTreeMap::new()
-                };
+                let mut panes_by_window = BTreeMap::<WindowId, Vec<&Pane>>::new();
+                for pane in topology.panes().values() {
+                    panes_by_window
+                        .entry(pane.window_id)
+                        .or_default()
+                        .push(pane);
+                }
+                for panes in panes_by_window.values_mut() {
+                    panes.sort_by_key(|pane| (pane.index, pane.id));
+                }
                 let mut items = Vec::new();
                 let windows = topology
                     .session(session_id)
@@ -428,15 +426,18 @@ impl TmuxChooserView {
                     let Some(window) = topology.window(*window_id) else {
                         continue;
                     };
-                    let mut label = format!("@{} {index}", window_id.0);
+                    let panes = panes_by_window
+                        .get(window_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let mut label = format!("@{}", window_id.0);
                     // An explicit native row format retains its row identity and text.
                     if self
                         .tree_rows
                         .as_ref()
                         .is_some_and(|rows| rows.labels.is_some())
                     {
-                        label.push(' ');
-                        label.push_str(&window.name);
+                        label.push_str(&format!(" {index} {}", window.name));
                     } else if let Some(pane) = window.active_pane.and_then(|id| topology.pane(id)) {
                         let (title, program) = pane_location(pane, connection);
                         if !window.name.is_empty()
@@ -449,22 +450,27 @@ impl TmuxChooserView {
                             label.push(' ');
                             label.push_str(&window.name);
                         }
-                        label.push_str(", ");
-                        label.push_str(&program.describe_pane(title, *index, pane.index));
-                    } else if !window.name.is_empty() {
                         label.push(' ');
-                        label.push_str(&window.name);
+                        label.push_str(&describe_pane(&program, title, *index, pane, panes.len()));
+                    } else {
+                        label.push_str(&format!(" {index}"));
+                        if !window.name.is_empty() {
+                            label.push_str(&format!(": {}", window.name));
+                        }
                     }
                     items.push(ChooserItem {
                         target: TmuxChooserTarget::Window(*window_id),
                         label: label.replace(char::is_control, " "),
                     });
-                    items.extend(panes_by_window.get(window_id).into_iter().flatten().map(
-                        |pane| ChooserItem {
+                    if self.tree_rows.is_none() {
+                        items.extend(panes.iter().map(|pane| ChooserItem {
                             target: TmuxChooserTarget::WindowPane(*window_id, pane.id),
-                            label: format!("  {}", pane_label(pane, *index, connection)),
-                        },
-                    ));
+                            label: format!(
+                                "  {}",
+                                pane_label(pane, *index, panes.len(), connection)
+                            ),
+                        }));
+                    }
                 }
                 items
             }
@@ -472,8 +478,12 @@ impl TmuxChooserView {
                 .session(session_id)
                 .and_then(|session| session.window_index(window_id))
                 .into_iter()
-                .flat_map(|index| window_panes(topology, window_id).map(move |pane| (index, pane)))
-                .map(|(index, pane)| ChooserItem {
+                .flat_map(|index| {
+                    let panes = window_panes(topology, window_id);
+                    let count = panes.len();
+                    panes.map(move |pane| (index, count, pane))
+                })
+                .map(|(index, count, pane)| ChooserItem {
                     target: TmuxChooserTarget::Pane(pane.id),
                     label: if self
                         .tree_rows
@@ -482,7 +492,7 @@ impl TmuxChooserView {
                     {
                         format!("%{} {} {}", pane.id.0, pane.index, pane.title)
                     } else {
-                        pane_label(pane, index, connection)
+                        pane_label(pane, index, count, connection)
                     },
                 })
                 .collect(),
@@ -754,7 +764,10 @@ impl TmuxChooserView {
     }
 }
 
-fn window_panes(topology: &TmuxTopology, window_id: WindowId) -> impl Iterator<Item = &Pane> {
+fn window_panes(
+    topology: &TmuxTopology,
+    window_id: WindowId,
+) -> impl ExactSizeIterator<Item = &Pane> {
     let mut panes: Vec<_> = topology
         .panes()
         .values()
@@ -774,15 +787,26 @@ fn pane_location<'a>(
     )
 }
 
-fn pane_label(pane: &Pane, window_index: u32, connection: Option<&TmuxConnectionView>) -> String {
+fn describe_pane(
+    program: &crate::presentation::LocationProgram,
+    title: &str,
+    window: u32,
+    pane: &Pane,
+    count: usize,
+) -> String {
+    let position = crate::tmux_model::pane_position(window, Some(pane.index), count);
+    program.describe_pane(title, &position, true)
+}
+
+fn pane_label(
+    pane: &Pane,
+    window_index: u32,
+    count: usize,
+    connection: Option<&TmuxConnectionView>,
+) -> String {
     let (title, program) = pane_location(pane, connection);
-    let description = program.describe_pane(title, window_index, pane.index);
-    if program.name.is_some() {
-        format!("%{} pane {}, {description}", pane.id.0, pane.index)
-    } else {
-        format!("%{} {description}", pane.id.0)
-    }
-    .replace(char::is_control, " ")
+    let description = describe_pane(&program, title, window_index, pane, count);
+    format!("%{} {description}", pane.id.0).replace(char::is_control, " ")
 }
 
 fn parse_tree_label(line: &[u8]) -> Option<(TmuxChooserTarget, String)> {

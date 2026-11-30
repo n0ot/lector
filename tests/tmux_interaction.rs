@@ -334,8 +334,8 @@ fn window_and_pane_choosers_never_flatten_other_scopes() {
     let topology = topology("work");
     let mut windows = TmuxChooserView::windows(8, 60, 1, &topology);
     let window_text = windows.model().contents_full();
-    assert!(window_text.contains("@10 1 duplicate"));
-    assert!(window_text.contains("@11 2 duplicate"));
+    assert!(window_text.contains("@10 duplicate 1.1: left"));
+    assert!(window_text.contains("@11 duplicate 2: second-window"));
     assert!(!window_text.contains("@12"));
     assert_eq!(
         windows.selected_target(),
@@ -344,8 +344,8 @@ fn window_and_pane_choosers_never_flatten_other_scopes() {
 
     let mut panes = TmuxChooserView::panes(8, 60, 1, &topology);
     let pane_text = panes.model().contents_full();
-    assert!(pane_text.contains("%20 pane 1.1 - left"));
-    assert!(pane_text.contains("%23 pane 1.2 - right"));
+    assert!(pane_text.contains("%20 1.1: left"));
+    assert!(pane_text.contains("%23 1.2: right"));
     assert!(!pane_text.contains("%21"));
     assert!(!pane_text.contains("%22"));
     assert_eq!(
@@ -530,10 +530,14 @@ fn prefix_window_chooser_describes_active_and_expanded_panes() {
     input(&mut app, &mut sr, &mut physical, b"\x01w");
     let rows = app.debug_active_view_contents();
     assert!(
-        rows.contains("@10 1 duplicate, Plan - Project North (sAmPlE) (working)"),
+        rows.contains("@10 duplicate 1.1: Plan - Project North (sAmPlE) (working)"),
         "{rows}"
     );
-    assert!(rows.contains("@11 2 duplicate, pane 2.1"), "{rows}");
+    assert!(
+        rows.lines()
+            .any(|line| line.trim_end().ends_with("@11 duplicate 2")),
+        "{rows}"
+    );
     assert!(
         !rows.contains("Project South") && !rows.contains("(done)"),
         "{rows}"
@@ -542,11 +546,11 @@ fn prefix_window_chooser_describes_active_and_expanded_panes() {
     input(&mut app, &mut sr, &mut physical, b"\t");
     let rows = app.debug_active_view_contents();
     assert!(
-        rows.contains("%20 pane 1, Plan - Project North (sAmPlE) (working)"),
+        rows.contains("%20 1.1: Plan - Project North (sAmPlE) (working)"),
         "{rows}"
     );
     assert!(
-        rows.contains("%23 pane 2, Reader - Review - Project South (blocked)"),
+        rows.contains("%23 1.2: Reader - Review - Project South (blocked)"),
         "{rows}"
     );
     assert!(!rows.contains("%21"), "{rows}");
@@ -569,7 +573,7 @@ fn prefix_window_chooser_describes_active_and_expanded_panes() {
     .unwrap();
     let rows = app.debug_active_view_contents();
     assert!(
-        rows.contains("%23 pane 2, Reader - Review - Project South"),
+        rows.contains("%23 1.2: Reader - Review - Project South"),
         "{rows}"
     );
     assert!(
@@ -1129,7 +1133,7 @@ fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
         &mut app,
         &mut sr,
         &mut physical,
-        ["pane 1.1 - left", "tmux, work, 1.1: pane 1.1 - left"],
+        ["1.1: left", "tmux, work, 1.1: left"],
     );
     app.handle_pty(
         &mut sr,
@@ -1188,12 +1192,7 @@ fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
     );
     clock.advance_ms(4);
     app.drain_scheduled_output(&mut physical, false).unwrap();
-    say_location(
-        &mut app,
-        &mut sr,
-        &mut physical,
-        ["pane 1.2", "tmux, work, 1.2: pane 1.2"],
-    );
+    say_location(&mut app, &mut sr, &mut physical, ["1.2", "tmux, work, 1.2"]);
 
     app.handle_pty(
         &mut sr,
@@ -1207,7 +1206,7 @@ fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
         &mut app,
         &mut sr,
         &mut physical,
-        ["pane 1.2 (working)", "tmux, work, 1.2: pane 1.2 (working)"],
+        ["1.2 (working)", "tmux, work, 1.2 (working)"],
     );
 
     assert!(

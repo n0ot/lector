@@ -621,7 +621,6 @@ impl TmuxConnectionView {
         PresentedLocation::Pane {
             title: title.to_owned(),
             location,
-            pane_number: pane.index,
             program,
         }
     }
