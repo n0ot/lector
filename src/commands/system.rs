@@ -49,6 +49,21 @@ pub(super) fn toggle_stop_speech_on_focus_loss(sr: &mut ScreenReader) -> Result<
     Ok(CommandResult::Handled)
 }
 
+pub(super) fn say_progress(sr: &mut ScreenReader, view: &View) -> Result<CommandResult> {
+    use crate::terminal::ProgressSnapshot;
+    let message = match view.screen().progress {
+        ProgressSnapshot::None => "No progress reported".to_owned(),
+        ProgressSnapshot::Working(None) => "Working".to_owned(),
+        ProgressSnapshot::Working(Some(percent)) => format!("{percent} percent"),
+        ProgressSnapshot::Paused(None) => "Paused".to_owned(),
+        ProgressSnapshot::Paused(Some(percent)) => format!("Paused at {percent} percent"),
+        ProgressSnapshot::Error(None) => "Error".to_owned(),
+        ProgressSnapshot::Error(Some(percent)) => format!("Error at {percent} percent"),
+    };
+    sr.speak(&message, false)?;
+    Ok(CommandResult::Handled)
+}
+
 pub(super) fn say_overlay(sr: &mut ScreenReader, title: &str) -> Result<CommandResult> {
     sr.speak(title, false)?;
     Ok(CommandResult::Handled)

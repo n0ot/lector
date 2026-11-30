@@ -1115,6 +1115,30 @@ fn chooser_and_command_popups_match_the_ghostty_physical_oracle() {
 }
 
 #[test]
+fn progress_hotkey_follows_the_presented_pane() {
+    let (mut app, mut sr, recorder, clock, mut physical) = ready_app_with_clock();
+    let say_progress = |app: &mut App, sr: &mut ScreenReader, physical: &mut Vec<u8>, expected| {
+        recorder.0.borrow_mut().clear();
+        input(app, sr, physical, b"\x1bb");
+        assert_eq!(&*recorder.0.borrow(), &[expected]);
+    };
+    for (pane, report) in [
+        (20, b"\x1b]9;4;1;35\x07".as_slice()),
+        (23, b"\x1b]9;4;3\x07"),
+    ] {
+        app.handle_pty(&mut sr, &pane_output_record(pane, report), &mut physical)
+            .unwrap();
+    }
+    app.enable_output_scheduler(OutputSchedulerConfig::default());
+    app.handle_pty(&mut sr, b"%window-pane-changed @10 %23\n", &mut physical)
+        .unwrap();
+    say_progress(&mut app, &mut sr, &mut physical, "35 percent");
+    clock.advance_ms(4);
+    app.drain_scheduled_output(&mut physical, false).unwrap();
+    say_progress(&mut app, &mut sr, &mut physical, "Working");
+}
+
+#[test]
 fn location_hotkeys_follow_the_presented_tmux_pane_and_chooser() {
     let (mut app, mut sr, recorder, clock, mut physical) = ready_app_with_clock();
     sr.set_program_status_announcements(false);

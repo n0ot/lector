@@ -7281,6 +7281,39 @@ fn current_location_hotkeys_speak_standalone_title_context_and_activity() {
 }
 
 #[test]
+fn progress_is_spoken_only_when_requested_even_with_auto_read_off() {
+    let (mut app, mut sr, recorder, clock) = make_app();
+    app.enable_output_scheduler(OutputSchedulerConfig::default());
+    sr.set_auto_read_enabled(false);
+    let mut physical = Vec::new();
+    let mut input = Vec::new();
+    for (output, expected) in [
+        (b"".as_slice(), "No progress reported"),
+        (b"\x1b]9;4;1;42\x07", "42 percent"),
+        (b"\x1b]9;4;1;42\x07", "42 percent"),
+        (b"\x1b]9;4;3\x07", "Working"),
+        (b"\x1b]9;4;4;50\x07", "Paused at 50 percent"),
+        (b"\x1b]9;4;2\x07", "Error"),
+        (b"\x1b]9;4;0\x07", "No progress reported"),
+        (b"\x1b]9;4;1;70\x07\x1bc", "No progress reported"),
+        (b"\x1bc\x1b]9;4;1;0\x07", "0 percent"),
+    ] {
+        recorder.inner.borrow_mut().speaks.clear();
+        app.handle_pty(&mut sr, output, &mut physical).unwrap();
+        clock.advance_ms(4);
+        app.drain_scheduled_output(&mut physical, false).unwrap();
+        assert!(recorder.inner.borrow().speaks.is_empty());
+        app.handle_stdin(&mut sr, b"\x1bb", &mut input, &mut physical)
+            .unwrap();
+        assert_eq!(
+            recorder.inner.borrow().speaks,
+            [(expected.to_owned(), false)]
+        );
+        assert!(input.is_empty());
+    }
+}
+
+#[test]
 fn current_location_follows_the_completed_overlay_identity_across_backpressure() {
     let (mut app, mut sr, recorder, clock) = make_app();
     let mut pty_out = Vec::new();

@@ -28,11 +28,18 @@ Two things help when you forget a key:
 | `M-'` | Toggle automatic reading of new output |
 | `M-s` | Cycle symbol level (how much punctuation is spoken) |
 | `M-g` | Toggle stopping speech when the terminal loses focus |
+| `M-b` | Say current progress |
 | `M-w` | Say the app name, title, and any working or blocked status |
 | `M-W` | Say the full location and any working or blocked status |
 | `F12` | Say time |
 
-Both keys say the overlay's name when Review, a chooser, or another overlay
+Press `M-b` (Alt+B, or Option+B on Mac) to hear the current pane’s latest
+terminal progress report (OSC 9;4), even with auto-read off. Lector says the
+percentage, “Working” for indeterminate progress, or the reported pause or error.
+If the app has cleared its report or only draws a progress bar as text, Lector
+says “No progress reported.” To rebind this action, use `lector.say_progress`.
+
+`M-w` and `M-W` say the overlay's name when Review, a chooser, or another overlay
 is visible. In a plain terminal, the detailed form starts with "terminal".
 An untitled terminal is called "terminal" in both forms. To customize the
 bindings, use `say_location` for the brief form and `say_overlay` for the
