@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 
 pub const PROTOCOL_MAJOR: u16 = 2;
 pub const PROTOCOL_MIN_MINOR: u16 = 0;
-pub const PROTOCOL_MAX_MINOR: u16 = 7;
+pub const PROTOCOL_MAX_MINOR: u16 = 8;
+pub const IMMEDIATE_STATUS_CUE_PROTOCOL_MINOR: u16 = 8;
 pub const PROGRAM_STATUS_CUE_PROTOCOL_MINOR: u16 = 7;
 pub const LINK_EXIT_PROTOCOL_MINOR: u16 = 6;
 pub const STANDALONE_CUE_PAIR_PROTOCOL_MINOR: u16 = 5;

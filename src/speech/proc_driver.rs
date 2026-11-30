@@ -781,6 +781,23 @@ impl Host for ProcDriver {
         self.selected_minor >= super::protocol::PROGRAM_STATUS_CUE_PROTOCOL_MINOR
     }
 
+    fn play_status_cue(&mut self) -> DriverResult<bool> {
+        if self.selected_minor < super::protocol::IMMEDIATE_STATUS_CUE_PROTOCOL_MINOR {
+            return Ok(false);
+        }
+        let result = match self.call("speech.playStatusCue", None) {
+            Ok(result) => result,
+            Err(Error::Rpc { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        result["played"].as_bool().ok_or_else(|| {
+            Error::InvalidResponse(
+                "speech.playStatusCue result must contain a boolean played".to_owned(),
+            )
+            .into()
+        })
+    }
+
     fn supports_link_exit(&self) -> bool {
         self.selected_minor >= super::protocol::LINK_EXIT_PROTOCOL_MINOR
     }

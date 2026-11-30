@@ -209,6 +209,10 @@ pub trait Driver {
         self.speak_utterance_with_boundary(id, &rendered.text, interrupt, boundary)
     }
 
+    fn play_status_cue(&mut self) -> DriverResult<()> {
+        Ok(())
+    }
+
     fn stop(&mut self) -> DriverResult<()>;
 
     /// Suspend speech without discarding retained work. Compatibility drivers

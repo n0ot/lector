@@ -188,5 +188,7 @@ editable input (B), command execution (C), and completion (D) for this cue.
 
 Set `lector.o.program_status_announcements = false` to silence both the
 announcement and its tone. The tone plays through a compatible speech host.
+If Lector is already reading, a compatible host plays the tone immediately and
+Lector queues the words. When idle, Lector speaks the announcement with its tone.
 Set `lector.o.tones = false` for speech alone. Hosts without program status
 cue support still speak the same announcement.

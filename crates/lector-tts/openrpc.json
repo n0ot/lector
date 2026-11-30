@@ -2,12 +2,12 @@
   "openrpc": "1.4.0",
   "info": {
     "title": "Lector speech-host protocol",
-    "description": "Version 2.7 of the bidirectional JSON-RPC interface between Lector and a speech host. Messages are UTF-8 NDJSON over stdio. See docs/protocols/speech-host.md for normative transport, capability, state-machine, timeout, and recovery semantics.",
+    "description": "Version 2.8 of the bidirectional JSON-RPC interface between Lector and a speech host. Messages are UTF-8 NDJSON over stdio. See docs/protocols/speech-host.md for normative transport, capability, state-machine, timeout, and recovery semantics.",
     "license": {
       "name": "MIT",
       "url": "https://opensource.org/license/mit"
     },
-    "version": "2.7.0"
+    "version": "2.8.0"
   },
   "externalDocs": {
     "description": "Normative RFC-style protocol specification",
@@ -123,6 +123,20 @@
           "$ref": "#/components/errors/BackendError"
         }
       ]
+    },
+    {
+      "name": "speech.playStatusCue",
+      "summary": "Start a program status tone independently of speech",
+      "description": "Available with soundCues in 2.8. Speech controls leave this tone playing. No utterance ID or lifecycle events are associated with it.",
+      "params": [],
+      "result": {
+        "name": "playback",
+        "schema": {
+          "type": "object",
+          "required": ["played"],
+          "properties": { "played": { "type": "boolean" } }
+        }
+      }
     },
     {
       "name": "speech.stop",
@@ -1001,7 +1015,7 @@
   },
   "x-lector-protocol": {
     "major": 2,
-    "minor": 5,
+    "minor": 8,
     "unknownMembers": "ignore",
     "unknownCapabilities": "unsupported",
     "unknownNotifications": "ignore",

@@ -15,7 +15,7 @@ use crate::protocol::{
     SpeechCapabilities,
 };
 
-pub const SPEECH_PROTOCOL_VERSION: &str = "2.0 through 2.7";
+pub const SPEECH_PROTOCOL_VERSION: &str = "2.0 through 2.8";
 pub const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -574,7 +574,8 @@ mod tests {
             (5, 5),
             (6, 6),
             (7, 7),
-            (9, 7),
+            (8, 8),
+            (9, 8),
         ] {
             let request = parse_request(&format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocol":{{"major":2,"minimumMinor":0,"maximumMinor":{maximum_minor}}},"client":{{"name":"client","version":"1"}}}}}}"#
@@ -617,6 +618,7 @@ mod tests {
             "initialize",
             "rpc.discover",
             "speech.speak",
+            "speech.playStatusCue",
             "speech.stop",
             "speech.pause",
             "speech.resume",

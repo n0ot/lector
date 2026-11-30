@@ -325,6 +325,8 @@ impl NativeWordBatch {
 }
 
 struct State<'a> {
+    #[cfg(windows)]
+    notification_audio: Option<crate::backends::NotificationAudio>,
     tts: Tts,
     #[cfg(target_vendor = "apple")]
     cue_playback: Option<CuePlayback>,
@@ -601,6 +603,8 @@ impl<'a> State<'a> {
             .map(|path| OpenOptions::new().create(true).append(true).open(path))
             .transpose()?;
         Ok(Self {
+            #[cfg(windows)]
+            notification_audio: None,
             tts,
             #[cfg(target_vendor = "apple")]
             cue_playback: None,
@@ -633,6 +637,36 @@ impl<'a> State<'a> {
             waiter,
             notifications: VecDeque::new(),
         })
+    }
+
+    fn play_status_cue(&mut self) -> Result<bool, RpcError> {
+        if !self.capabilities.sound_cues
+            || !self.protocol.is_some_and(|version| {
+                version.minor >= crate::protocol::IMMEDIATE_STATUS_CUE_PROTOCOL_MINOR
+            })
+        {
+            return Err(RpcError::method_not_found("speech.playStatusCue"));
+        }
+        #[cfg(target_vendor = "apple")]
+        let played = self
+            .tts
+            .get_volume()
+            .and_then(|volume| self.prepared_cues.play_status_notification(volume))
+            .is_ok();
+        #[cfg(windows)]
+        let played = {
+            if self.notification_audio.is_none() {
+                self.notification_audio = crate::backends::NotificationAudio::new().ok();
+            }
+            self.notification_audio.as_mut().is_some_and(|audio| {
+                audio
+                    .play(&[crate::protocol::SoundCue::ProgramStatus])
+                    .is_ok()
+            })
+        };
+        #[cfg(not(any(target_vendor = "apple", windows)))]
+        let played = false;
+        Ok(played)
     }
 
     fn speak(&mut self, params: SpeakParams) -> Result<(), RpcError> {
@@ -1112,6 +1146,10 @@ impl<'a> State<'a> {
 
     #[cfg_attr(not(target_vendor = "apple"), allow(clippy::unused_self))]
     fn next_tick(&self) -> Option<Duration> {
+        #[cfg(windows)]
+        if self.notification_audio.is_some() {
+            return Some(Duration::from_millis(10));
+        }
         #[cfg(target_vendor = "apple")]
         {
             // Sample-clock playback and render deadlines still need a timed
@@ -1135,6 +1173,16 @@ impl<'a> State<'a> {
     }
 
     fn advance(&mut self) {
+        #[cfg(windows)]
+        if self
+            .notification_audio
+            .as_ref()
+            .is_some_and(|audio| !matches!(audio.is_playing(), Ok(true)))
+        {
+            // Release finished or invalidated streams. The next notification
+            // opens the current default endpoint independently of speech.
+            self.notification_audio = None;
+        }
         #[cfg(target_vendor = "apple")]
         self.advance_cue_playback(true);
         self.drain_native_events(true);
@@ -1992,6 +2040,7 @@ fn handle_request(request: Request, state: &mut State<'_>) -> Result<Value, RpcE
             state.speak(params)?;
             value(AcceptedResult { accepted: true })
         }
+        "speech.playStatusCue" => Ok(json!({ "played": state.play_status_cue()? })),
         "speech.stop" => {
             let params: UtteranceParams = params(request.params)?;
             state.stop(&params.utterance_id)?;

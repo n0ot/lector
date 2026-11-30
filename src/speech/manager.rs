@@ -30,6 +30,11 @@ pub trait Host {
         false
     }
 
+    /// Returns false when the cue should stay attached to the queued words.
+    fn play_status_cue(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     fn supports_link_exit(&self) -> bool {
         false
     }
@@ -235,12 +240,30 @@ impl SpeechManager {
         } else {
             (text, cues)
         };
-        let utterance = Utterance {
+        let mut utterance = Utterance {
             id,
             text,
             boundary,
             cues,
         };
+
+        if utterance.cues == SpeechCues::ProgramStatus
+            && !interrupt
+            && self.is_playing()
+            && host.supports_sound_cues()
+        {
+            match host.play_status_cue() {
+                Ok(true) => utterance.cues = SpeechCues::None,
+                Ok(false) => {}
+                Err(error) => {
+                    // The tone may have started. Only the words are safe to
+                    // deliver when the supervisor replaces the failed host.
+                    utterance.cues = SpeechCues::None;
+                    self.enqueue(utterance);
+                    return Err(error);
+                }
+            }
+        }
 
         if interrupt {
             return self.replace_with(host, utterance);
@@ -249,13 +272,10 @@ impl SpeechManager {
         // Non-interrupting speech appends while logical playback is active,
         // but replaces speech the user explicitly suspended. Silence caused
         // by a paragraph deadline is still active playback, not suspension.
-        if self.paused_restart.is_some()
-            || self.deferred_start == Some(DeferredStart::PausedBeforeNext)
+        if self.is_suspended()
             || self.active.as_ref().is_some_and(|active| {
-                matches!(
-                    &active.state,
-                    PlaybackState::Paused | PlaybackState::Stopping(_)
-                )
+                matches!(active.state, PlaybackState::Stopping(_))
+                    && (!self.is_playing() || !self.can_sequence(host))
             })
         {
             return self.replace_with(host, utterance);
@@ -842,6 +862,7 @@ mod tests {
     enum Call {
         Speak(UtteranceId, String),
         SpeakWithCues(UtteranceId, String, Vec<SoundCueAt>),
+        StatusCue,
         Stop(UtteranceId),
         Pause(UtteranceId),
         Resume(UtteranceId),
@@ -857,6 +878,7 @@ mod tests {
         legacy: bool,
         standalone_pair: bool,
         program_status_cue: bool,
+        immediate_status_cue: bool,
     }
 
     impl FakeHost {
@@ -905,6 +927,7 @@ mod tests {
                 legacy: false,
                 standalone_pair: false,
                 program_status_cue: false,
+                immediate_status_cue: false,
             }
         }
 
@@ -926,6 +949,13 @@ mod tests {
     impl Host for FakeHost {
         fn capabilities(&self) -> &SpeechCapabilities {
             &self.capabilities
+        }
+
+        fn play_status_cue(&mut self) -> Result<bool> {
+            if self.immediate_status_cue {
+                self.calls.push(Call::StatusCue);
+            }
+            Ok(self.immediate_status_cue)
         }
 
         fn supports_program_status_cue(&self) -> bool {
@@ -1029,6 +1059,96 @@ mod tests {
             };
             assert_eq!(host.calls, [expected]);
         }
+    }
+
+    #[test]
+    fn queued_status_plays_its_tone_before_completion_or_interruption() {
+        for cancel in [false, true] {
+            let mut host = FakeHost::full();
+            host.capabilities.sound_cues = true;
+            host.program_status_cue = true;
+            host.immediate_status_cue = true;
+            let mut manager = SpeechManager::default();
+            let reading = UtteranceId::new("reading");
+            let status = UtteranceId::new("status");
+            manager
+                .submit(&mut host, reading.clone(), "line".into(), false)
+                .unwrap();
+            manager
+                .submit_with_cues(
+                    &mut host,
+                    status.clone(),
+                    "finished".into(),
+                    false,
+                    UtteranceBoundary::Immediate,
+                    SpeechCues::ProgramStatus,
+                )
+                .unwrap();
+            assert_eq!(
+                host.calls,
+                [Call::Speak(reading.clone(), "line".into()), Call::StatusCue]
+            );
+            host.calls.clear();
+            if cancel {
+                manager.cancel(&mut host).unwrap();
+            }
+            host.events.push(FakeHost::ended(&reading, 1));
+            manager.poll(&mut host).unwrap();
+            let expected = if cancel {
+                Call::Stop(reading)
+            } else {
+                Call::Speak(status, "finished".into())
+            };
+            assert_eq!(host.calls, [expected]);
+        }
+    }
+
+    #[test]
+    fn status_waits_for_the_selected_line_during_a_best_effort_stop() {
+        let mut host = FakeHost::full();
+        host.capabilities.controls.stop = StopSupport::BestEffort;
+        host.capabilities.sound_cues = true;
+        host.immediate_status_cue = true;
+        let mut manager = SpeechManager::default();
+        let old = UtteranceId::new("old");
+        let selected = UtteranceId::new("selected");
+        let status = UtteranceId::new("status");
+        manager
+            .submit(&mut host, old.clone(), "old".into(), false)
+            .unwrap();
+        manager
+            .submit(&mut host, selected.clone(), "selected".into(), true)
+            .unwrap();
+        manager
+            .submit_with_cues(
+                &mut host,
+                status.clone(),
+                "finished".into(),
+                false,
+                UtteranceBoundary::Immediate,
+                SpeechCues::ProgramStatus,
+            )
+            .unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(old.clone(), "old".into()),
+                Call::Stop(old.clone()),
+                Call::StatusCue
+            ]
+        );
+        host.calls.clear();
+        host.events.push(FakeHost::ended(&old, 1));
+        manager.poll(&mut host).unwrap();
+        host.events.push(FakeHost::ended(&selected, 1));
+        manager.poll(&mut host).unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(selected, "selected".into()),
+                Call::Speak(status, "finished".into())
+            ]
+        );
     }
 
     #[test]

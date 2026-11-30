@@ -55,13 +55,13 @@ enum Command {
 }
 
 #[derive(Debug)]
-pub(super) struct Audio {
+pub(crate) struct Audio {
     clips: Clips,
     requests: Sender<Command>,
 }
 
 impl Audio {
-    pub(super) fn new() -> Result<Self, Error> {
+    pub(crate) fn new() -> Result<Self, Error> {
         let clips = Clips::new()?;
         let (requests, receiver) = channel();
         let (ready, initialized) = channel();
@@ -72,12 +72,12 @@ impl Audio {
         Ok(Self { clips, requests })
     }
 
-    pub(super) fn play(&mut self, cues: &[SoundCue]) -> Result<(), Error> {
+    pub(crate) fn play(&mut self, cues: &[SoundCue]) -> Result<(), Error> {
         let clip = self.clips.select(cues)?;
         self.request(|reply| Command::Play(clip, reply))?
     }
 
-    pub(super) fn is_playing(&self) -> Result<bool, Error> {
+    pub(crate) fn is_playing(&self) -> Result<bool, Error> {
         self.request(Command::Playing)?
     }
 

@@ -1058,6 +1058,15 @@ impl Driver for Supervisor {
         })
     }
 
+    fn play_status_cue(&mut self) -> DriverResult<()> {
+        self.call_host("play status cue", |host| {
+            if host.supports_sound_cues() {
+                host.play_status_cue()?;
+            }
+            Ok(())
+        })
+    }
+
     fn stop(&mut self) -> DriverResult<()> {
         self.pending_speech.clear();
         self.pending_speech_bytes = 0;
