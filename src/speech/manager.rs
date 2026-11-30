@@ -248,7 +248,8 @@ impl SpeechManager {
         };
 
         if utterance.cues == SpeechCues::ProgramStatus
-            && (self.active.is_some() || self.deferred_start.is_some())
+            && !interrupt
+            && self.is_playing()
             && host.supports_sound_cues()
         {
             match host.play_status_cue() {
@@ -271,13 +272,10 @@ impl SpeechManager {
         // Non-interrupting speech appends while logical playback is active,
         // but replaces speech the user explicitly suspended. Silence caused
         // by a paragraph deadline is still active playback, not suspension.
-        if self.paused_restart.is_some()
-            || self.deferred_start == Some(DeferredStart::PausedBeforeNext)
+        if self.is_suspended()
             || self.active.as_ref().is_some_and(|active| {
-                matches!(
-                    &active.state,
-                    PlaybackState::Paused | PlaybackState::Stopping(_)
-                )
+                matches!(active.state, PlaybackState::Stopping(_))
+                    && (!self.is_playing() || !self.can_sequence(host))
             })
         {
             return self.replace_with(host, utterance);
@@ -1103,6 +1101,54 @@ mod tests {
             };
             assert_eq!(host.calls, [expected]);
         }
+    }
+
+    #[test]
+    fn status_waits_for_the_selected_line_during_a_best_effort_stop() {
+        let mut host = FakeHost::full();
+        host.capabilities.controls.stop = StopSupport::BestEffort;
+        host.capabilities.sound_cues = true;
+        host.immediate_status_cue = true;
+        let mut manager = SpeechManager::default();
+        let old = UtteranceId::new("old");
+        let selected = UtteranceId::new("selected");
+        let status = UtteranceId::new("status");
+        manager
+            .submit(&mut host, old.clone(), "old".into(), false)
+            .unwrap();
+        manager
+            .submit(&mut host, selected.clone(), "selected".into(), true)
+            .unwrap();
+        manager
+            .submit_with_cues(
+                &mut host,
+                status.clone(),
+                "finished".into(),
+                false,
+                UtteranceBoundary::Immediate,
+                SpeechCues::ProgramStatus,
+            )
+            .unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(old.clone(), "old".into()),
+                Call::Stop(old.clone()),
+                Call::StatusCue
+            ]
+        );
+        host.calls.clear();
+        host.events.push(FakeHost::ended(&old, 1));
+        manager.poll(&mut host).unwrap();
+        host.events.push(FakeHost::ended(&selected, 1));
+        manager.poll(&mut host).unwrap();
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(selected, "selected".into()),
+                Call::Speak(status, "finished".into())
+            ]
+        );
     }
 
     #[test]

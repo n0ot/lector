@@ -77,7 +77,7 @@ impl Audio {
         self.request(|reply| Command::Play(clip, reply))?
     }
 
-    pub(super) fn is_playing(&self) -> Result<bool, Error> {
+    pub(crate) fn is_playing(&self) -> Result<bool, Error> {
         self.request(Command::Playing)?
     }
 

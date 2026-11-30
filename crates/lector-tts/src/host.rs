@@ -1146,6 +1146,10 @@ impl<'a> State<'a> {
 
     #[cfg_attr(not(target_vendor = "apple"), allow(clippy::unused_self))]
     fn next_tick(&self) -> Option<Duration> {
+        #[cfg(windows)]
+        if self.notification_audio.is_some() {
+            return Some(Duration::from_millis(10));
+        }
         #[cfg(target_vendor = "apple")]
         {
             // Sample-clock playback and render deadlines still need a timed
@@ -1169,6 +1173,16 @@ impl<'a> State<'a> {
     }
 
     fn advance(&mut self) {
+        #[cfg(windows)]
+        if self
+            .notification_audio
+            .as_ref()
+            .is_some_and(|audio| !matches!(audio.is_playing(), Ok(true)))
+        {
+            // Release finished or invalidated streams. The next notification
+            // opens the current default endpoint independently of speech.
+            self.notification_audio = None;
+        }
         #[cfg(target_vendor = "apple")]
         self.advance_cue_playback(true);
         self.drain_native_events(true);
