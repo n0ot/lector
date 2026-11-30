@@ -3424,10 +3424,10 @@ impl Terminal {
     ) -> Result<(), Error> {
         use SemanticKindSnapshot as Mark;
         use ShellPhase as Phase;
-        let previous = std::mem::take(&mut self.stream_observer.shell_phase);
         if self.snapshot.alternate_screen {
             return Ok(());
         }
+        let previous = std::mem::take(&mut self.stream_observer.shell_phase);
         self.stream_observer.shell_phase = match (previous, kind) {
             (Phase::Finished, Mark::PromptStart) => Phase::ReturningPrompt,
             (phase, Mark::InputStart) => {
@@ -5143,7 +5143,9 @@ mod tests {
             (format!("{finished}{prompt}{prompt}"), 1),
             (format!("{finished}{prompt}next\r\n{c}{d}{prompt}"), 2),
             (
-                format!("{running}\x1b[?1049hfull screen\x1b[?1049l{d}{prompt}"),
+                format!(
+                    "{running}\x1b[?1049h{prompt}inner\r\n{c}{d}{prompt}\x1b[?1049l{d}{prompt}"
+                ),
                 1,
             ),
             (
