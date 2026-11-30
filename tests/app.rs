@@ -7287,6 +7287,10 @@ fn progress_is_spoken_only_when_requested_even_with_auto_read_off() {
     sr.set_auto_read_enabled(false);
     let mut physical = Vec::new();
     let mut input = Vec::new();
+    app.handle_stdin(&mut sr, b"\x1bb", &mut input, &mut physical)
+        .unwrap();
+    assert_eq!(input, b"\x1bb");
+    input.clear();
     for (output, expected) in [
         (b"".as_slice(), "No progress reported"),
         (b"\x1b]9;4;1;42\x07", "42 percent"),
@@ -7303,7 +7307,7 @@ fn progress_is_spoken_only_when_requested_even_with_auto_read_off() {
         clock.advance_ms(4);
         app.drain_scheduled_output(&mut physical, false).unwrap();
         assert!(recorder.inner.borrow().speaks.is_empty());
-        app.handle_stdin(&mut sr, b"\x1bb", &mut input, &mut physical)
+        app.handle_stdin(&mut sr, b"\x1bB", &mut input, &mut physical)
             .unwrap();
         assert_eq!(
             recorder.inner.borrow().speaks,

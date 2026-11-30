@@ -406,7 +406,7 @@ impl App {
                 .binding_for_mode(sr.input_mode(), name.as_str())
                 .filter(|binding| {
                     // Pane progress has no meaning in an overlay. Let its editor
-                    // handle this key (for example, Alt+B moves back a word).
+                    // handle the configured progress shortcut.
                     !matches!(binding, Binding::Builtin(commands::Action::SayProgress))
                         || !self.view_stack.has_overlay()
                 })

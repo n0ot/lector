@@ -126,7 +126,7 @@ const NORMAL_BINDINGS: &[(&str, Action)] = &[
     ("M-\"", Action::ToggleReviewCursorFollowsScreenCursor),
     ("M-s", Action::ToggleSymbolLevel),
     ("M-r", Action::OpenReview),
-    ("M-b", Action::SayProgress),
+    ("M-B", Action::SayProgress),
     ("M-w", Action::SayLocation),
     ("M-W", Action::SayOverlay),
     ("M-R", Action::ReloadConfig),

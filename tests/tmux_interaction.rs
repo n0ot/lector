@@ -1119,7 +1119,7 @@ fn progress_hotkey_follows_the_presented_pane() {
     let (mut app, mut sr, recorder, clock, mut physical) = ready_app_with_clock();
     let say_progress = |app: &mut App, sr: &mut ScreenReader, physical: &mut Vec<u8>, expected| {
         recorder.0.borrow_mut().clear();
-        input(app, sr, physical, b"\x1bb");
+        input(app, sr, physical, b"\x1bB");
         assert_eq!(&*recorder.0.borrow(), &[expected]);
     };
     for (pane, report) in [
