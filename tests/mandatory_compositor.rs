@@ -18,8 +18,9 @@ fn intended_scene(geometry: TerminalGeometry) -> PresentedScene {
     let mut engine = GhosttyEngine::new(geometry.rows, geometry.cols).expect("source engine");
     engine.advance(SOURCE).expect("advance source engine");
     let mut snapshot = engine.normalized_snapshot();
-    // Lector owns the physical focus subscription independently of the child.
+    // Lector owns physical focus reporting and paste framing.
     snapshot.modes.focus_reporting = true;
+    snapshot.modes.bracketed_paste = true;
     let mut scene = Scene::new(geometry);
     scene.effects.title.clone_from(&snapshot.title);
     scene
@@ -478,6 +479,7 @@ fn every_recording_reaches_the_physical_terminal_only_as_oracle_verified_writes(
 
         let mut snapshot = source.normalized_snapshot();
         snapshot.modes.focus_reporting = true;
+        snapshot.modes.bracketed_paste = true;
         let mut scene = Scene::new(geometry);
         scene.effects.title.clone_from(&snapshot.title);
         scene
@@ -620,6 +622,7 @@ fn compositor_scheduler_soak_preserves_state_effects_and_lifecycle_recovery() {
 
     let mut snapshot = source.normalized_snapshot();
     snapshot.modes.focus_reporting = true;
+    snapshot.modes.bracketed_paste = true;
     let mut scene = Scene::new(geometry);
     scene.effects.title.clone_from(&snapshot.title);
     scene

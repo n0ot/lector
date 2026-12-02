@@ -317,17 +317,7 @@ impl App {
         for event in &terminal_update.effects.events {
             match self.terminal_effect_policy.disposition(event) {
                 crate::terminal_protocol::EffectDisposition::LocalClipboard => {
-                    let crate::terminal::TerminalEvent::ClipboardWrite { contents, .. } = event
-                    else {
-                        continue;
-                    };
-                    if let Some(text) = contents
-                        .iter()
-                        .find(|content| content.mime == "text/plain")
-                        .and_then(|content| String::from_utf8(content.data.clone()).ok())
-                    {
-                        sr.push_clipboard(text)?;
-                    }
+                    self.accept_application_clipboard_write(sr, event)?;
                     if let Some(scheduler) = &mut self.output_scheduler {
                         scheduler.enqueue_terminal_effect(ROOT_SOURCE, event.clone(), effect_time);
                     }
@@ -1802,6 +1792,15 @@ impl App {
                         && !view.is_showing_portal()
                         && view.is_active_pane(pane_id)
                 });
+            if seen_on_arrival && current {
+                for event in &outcome.update.effects.events {
+                    if self.terminal_effect_policy.disposition(event)
+                        == crate::terminal_protocol::EffectDisposition::LocalClipboard
+                    {
+                        self.accept_application_clipboard_write(sr, event)?;
+                    }
+                }
+            }
             Self::announce_program_status(
                 sr,
                 std::mem::take(&mut outcome.program_announcements),

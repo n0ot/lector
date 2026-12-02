@@ -1,3 +1,4 @@
+use super::paste::{PASTE_START, PhysicalPaste};
 use super::*;
 use crate::views::ViewController;
 
@@ -31,7 +32,27 @@ impl App {
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
+        let prior_confirmation = self.active_paste_confirmation();
         for &byte in input {
+            if let Some(paste) = &mut self.physical_paste {
+                if !paste.push(byte) {
+                    continue;
+                }
+                let paste = self
+                    .physical_paste
+                    .take()
+                    .expect("physical paste completed");
+                match paste.into_contents() {
+                    Ok(contents) => self.request_paste(sr, contents, pty_out, term_out)?,
+                    Err(message) => {
+                        sr.speak(message, true)?;
+                    }
+                }
+                if self.active_paste_confirmation() != prior_confirmation {
+                    break;
+                }
+                continue;
+            }
             self.pending_input_last_at = Some(self.clock.now_ms());
             self.pending_input_timeout_ms = u128::from(sr.legacy_escape_timeout_ms());
             self.pending_input.push_back(byte);
@@ -41,6 +62,11 @@ impl App {
             }
 
             self.parse_pending_input(sr, pty_out, term_out)?;
+            // A confirmation requires a new input dispatch. Bytes in the same
+            // read as the request or response may be buffered typeahead.
+            if self.active_paste_confirmation() != prior_confirmation {
+                break;
+            }
             if self.pending_input.len() >= MAX_PENDING_TERMINAL_INPUT_BYTES {
                 let raw = self.pending_input.drain(..).collect::<Vec<_>>();
                 self.pending_input_last_at = None;
@@ -134,6 +160,12 @@ impl App {
             }
 
             let buf = self.pending_input.make_contiguous();
+            if buf == PASTE_START {
+                self.pending_input.clear();
+                self.pending_input_last_at = None;
+                self.physical_paste = Some(PhysicalPaste::new());
+                return Ok(());
+            }
             match Event::parse_from(buf) {
                 Ok(Some(event)) => {
                     let raw = buf.to_vec();
@@ -244,16 +276,7 @@ impl App {
                 let key = KeyInput::new(key_event, raw);
                 self.handle_key_event(sr, key, raw, pty_out, term_out)
             }
-            Event::Paste(contents) => {
-                sr.clear_pending_visual_focus_input();
-                sr.clear_pending_forwarded_text();
-                self.log_event(&format!("parsed paste event: [{} chars]", contents.len()));
-                let view_action = self
-                    .view_stack
-                    .active_mut()
-                    .handle_paste(sr, &contents, pty_out)?;
-                self.handle_view_action(sr, view_action, term_out)
-            }
+            Event::Paste(contents) => self.request_paste(sr, contents, pty_out, term_out),
             Event::Mouse(mouse) => {
                 sr.clear_pending_visual_focus_input();
                 sr.clear_pending_forwarded_text();
@@ -282,6 +305,17 @@ impl App {
     ) -> Result<()> {
         let key_event = key.event();
         let key_id = (key_event.code, key_event.modifiers, key_event.state);
+        if self.active_paste_confirmation().is_some() {
+            if key_event.kind != KeyEventKind::Release {
+                self.consumed_key_presses.insert(key_id);
+                self.handle_paste_confirmation_key(sr, key_event, pty_out, term_out)?;
+            } else {
+                self.consumed_key_presses.remove(&key_id);
+                self.forwarded_key_presses.remove(&key_id);
+                self.view_transition_key_presses.remove(&key_id);
+            }
+            return Ok(());
+        }
         if key_event.kind != KeyEventKind::Release
             && self.cancel_lua_reader_for_key(sr, pty_out, term_out)?
         {
@@ -613,11 +647,7 @@ impl App {
                             false
                         }
                         commands::CommandResult::Paste(contents) => {
-                            let view_action = self
-                                .view_stack
-                                .active_mut()
-                                .handle_paste(sr, &contents, pty_out)?;
-                            self.handle_view_action(sr, view_action, term_out)?;
+                            self.request_paste(sr, contents, pty_out, term_out)?;
                             true
                         }
                         commands::CommandResult::PtyInput(input) => {
@@ -779,7 +809,7 @@ impl App {
         Ok(())
     }
 
-    fn active_forwarded_input_target(&mut self) -> Option<(ForwardedInputTarget, u8)> {
+    pub(super) fn active_forwarded_input_target(&mut self) -> Option<(ForwardedInputTarget, u8)> {
         if self.view_stack.active_mut().kind() == views::ViewKind::Terminal {
             let mode = self
                 .view_stack
@@ -857,6 +887,9 @@ impl App {
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
+        if self.active_paste_confirmation().is_some() {
+            return Ok(());
+        }
         self.log_bytes("forwarding raw bytes to active view", raw);
         sr.clear_pending_visual_focus_input();
         self.update_last_key(sr, raw, false, true)?;

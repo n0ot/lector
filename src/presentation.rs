@@ -3488,7 +3488,7 @@ impl PhysicalTerminalLifecycle {
         }
         self.state = LifecycleState::Active;
         self.active_keyboard_protocol = Some(self.keyboard_protocol);
-        let mut bytes = b"\x1b[?1049h\x1b[?1004h".to_vec();
+        let mut bytes = b"\x1b[?1049h\x1b[?1004h\x1b[?2004h".to_vec();
         bytes.extend_from_slice(self.keyboard_protocol.enable_bytes());
         LifecycleTransaction {
             bytes,
@@ -3515,7 +3515,7 @@ impl PhysicalTerminalLifecycle {
         }
         self.state = LifecycleState::Active;
         self.active_keyboard_protocol = Some(self.keyboard_protocol);
-        let mut bytes = b"\x1b[?1049h\x1b[?1004h".to_vec();
+        let mut bytes = b"\x1b[?1049h\x1b[?1004h\x1b[?2004h".to_vec();
         bytes.extend_from_slice(self.keyboard_protocol.enable_bytes());
         LifecycleTransaction {
             bytes,

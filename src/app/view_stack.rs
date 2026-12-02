@@ -640,6 +640,11 @@ impl App {
             }
             scene.effects.bell_count = bell_count;
             if !has_overlay {
+                if let CursorOwner::Pane(active) = scene.cursor_owner
+                    && let Some(pane) = scene.panes.iter_mut().find(|pane| pane.id == active)
+                {
+                    pane.snapshot.modes.bracketed_paste = true;
+                }
                 return Ok(scene);
             }
 
@@ -659,6 +664,7 @@ impl App {
             }
             if let Some(active) = scene.overlays.last_mut() {
                 active.surface.snapshot.modes.focus_reporting = true;
+                active.surface.snapshot.modes.bracketed_paste = true;
             }
             self.view_stack.append_overlay_media(&mut scene)?;
             return Ok(scene);
@@ -708,8 +714,8 @@ impl App {
             active_id = id;
         }
 
-        // Lector owns outer focus reporting. The application's pane-local
-        // mode remains in its source engine and input broker.
+        // Lector owns outer focus reporting and paste framing. The child's
+        // source engine still determines how Lector sends input to it.
         if let Some(active) = if scene.overlays.is_empty() {
             scene.panes.first_mut()
         } else {
@@ -719,6 +725,7 @@ impl App {
                 .map(|overlay| &mut overlay.surface)
         } {
             active.snapshot.modes.focus_reporting = true;
+            active.snapshot.modes.bracketed_paste = true;
         }
         scene.cursor_owner = if scene.overlays.is_empty() {
             CursorOwner::Pane(active_id)

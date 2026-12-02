@@ -56,9 +56,29 @@ The default provider, `"native"`, works on macOS, Windows, Wayland, and X11.
 
 ## Applications and the clipboard
 
-When a terminal application copies text using OSC 52, the text goes into
-Lector's history. Applications cannot change your system clipboard. By
-default, an application that asks to read the clipboard gets an empty answer.
+When the foreground terminal application copies text using OSC 52, Lector
+selects the new entry in its clipboard history and says “application clipboard
+updated.” During repeated writes, Lector limits how often it speaks and keeps
+selecting the latest entry. OSC 52 writes from applications update only
+Lector's history. By default, an application that asks to read the clipboard
+gets an empty answer.
+
+## Pasting control characters
+
+Lector asks for confirmation before it sends text containing line breaks,
+tabs, Escape, or other control characters to an application. Press Enter
+to paste or Escape to cancel and keep the clipboard entry. Only confirm
+when you trust the text and want the application to receive it. A line break
+can submit a command immediately, especially when the application does not
+use bracketed paste.
+
+When an application uses bracketed paste, Lector accepts line breaks and
+tabs after confirmation. It rejects Escape and other control characters
+because the protocol cannot reliably carry them as literal text. Lector
+announces when it cannot paste the text exactly. These rules apply to both
+clipboard registers and to paste events sent by your terminal. Lector requests
+paste framing from your terminal so it can distinguish pasted text from key
+presses, even when the application uses ordinary input.
 
 ## From Lua
 

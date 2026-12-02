@@ -3000,6 +3000,213 @@ fn paste_writes_to_pty_and_speaks() {
 }
 
 #[test]
+fn application_clipboard_writes_keep_the_latest_entry_and_limit_speech() {
+    let (mut app, mut sr, recorder, clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+
+    app.handle_pty(&mut sr, b"\x1b]52;c;YWxwaGE=\x1b\\", &mut term_out)
+        .unwrap();
+    for _ in 0..12 {
+        app.handle_pty(&mut sr, b"\x1b]52;c;YmV0YQ==\x1b\\", &mut term_out)
+            .unwrap();
+    }
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"beta");
+
+    let announcements = || {
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .filter(|(text, _)| text == "application clipboard updated")
+            .count()
+    };
+    assert_eq!(announcements(), 1);
+
+    clock.advance_ms(2_000);
+    app.handle_pty(&mut sr, b"\x1b]52;c;YWxwaGE=\x1b\\", &mut term_out)
+        .unwrap();
+    assert_eq!(announcements(), 2);
+}
+
+#[test]
+fn direct_paste_requires_a_separate_confirmation_for_control_text() {
+    for payload in ["a\rb", "a\nb", "a\r\nb", "a\x1bb", "a\u{009b}b", "a\tb"] {
+        let (mut app, mut sr, recorder, _clock) = make_app();
+        let mut pty_out = Vec::new();
+        let mut term_out = Vec::new();
+        sr.push_clipboard(payload.to_owned()).unwrap();
+
+        app.handle_stdin(&mut sr, b"\x1b[18~\r", &mut pty_out, &mut term_out)
+            .unwrap();
+        assert!(
+            pty_out.is_empty(),
+            "input from the same read confirmed paste"
+        );
+        assert!(
+            recorder
+                .inner
+                .borrow()
+                .speaks
+                .iter()
+                .any(|(text, _)| text.contains("may execute commands"))
+        );
+
+        // Use a fully decoded Escape key. The legacy standalone Escape uses
+        // the input timer before it can be distinguished from a prefix.
+        app.handle_stdin(&mut sr, b"\x1b[27u", &mut pty_out, &mut term_out)
+            .unwrap();
+        assert!(!app.has_overlay());
+        assert!(pty_out.is_empty(), "cancelled paste wrote to the PTY");
+
+        app.handle_stdin(&mut sr, b"\x1b[18~", &mut pty_out, &mut term_out)
+            .unwrap();
+        assert!(pty_out.is_empty());
+        app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+            .unwrap();
+        assert_eq!(pty_out, payload.as_bytes());
+    }
+}
+
+#[test]
+fn scheduled_paste_confirmation_waits_for_the_accessible_warning() {
+    let (mut app, mut sr, recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.enable_output_scheduler(OutputSchedulerConfig::default());
+    sr.push_clipboard("first\nsecond".to_owned()).unwrap();
+
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(pty_out.is_empty());
+
+    app.drain_scheduled_output(&mut term_out, true).unwrap();
+    app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| text.contains("may execute commands"))
+    );
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"first\nsecond");
+}
+
+#[test]
+fn bracketed_paste_rejects_framing_controls_before_any_write() {
+    let (mut app, mut sr, recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.handle_pty(&mut sr, b"\x1b[?2004h", &mut term_out)
+        .unwrap();
+
+    for payload in ["a\x1bb", "a\u{009b}b", "a\x1b[201~b"] {
+        sr.push_clipboard(payload.to_owned()).unwrap();
+        app.handle_stdin(&mut sr, b"\x1b[18~", &mut pty_out, &mut term_out)
+            .unwrap();
+        assert!(pty_out.is_empty());
+        assert!(!app.has_overlay());
+    }
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| text.contains("Cannot paste this text exactly"))
+    );
+}
+
+#[test]
+fn paste_rechecks_framing_when_the_live_mode_changes_during_confirmation() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    sr.push_clipboard("first\x1bsecond".to_owned()).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(app.has_overlay());
+    app.handle_pty(&mut sr, b"\x1b[?2004h", &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(pty_out.is_empty());
+}
+
+#[test]
+fn physical_terminal_keeps_paste_framing_through_confirmation() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    let mut physical = GhosttyEngine::new_with_scrollback(24, 80, 0).unwrap();
+
+    app.handle_pty(&mut sr, b"\x1b[?2004l", &mut term_out)
+        .unwrap();
+    physical.advance(&term_out).unwrap();
+    assert!(physical.snapshot().bracketed_paste());
+    term_out.clear();
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    assert!(app.has_overlay());
+    physical.advance(&term_out).unwrap();
+    assert!(physical.snapshot().bracketed_paste());
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~\r\x1b[201~",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    assert!(app.has_overlay());
+    assert!(pty_out.is_empty());
+
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"a\nb");
+}
+
+#[test]
+fn split_physical_paste_is_never_forwarded_as_timed_out_key_input() {
+    let (mut app, mut sr, _recorder, clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.handle_pty(&mut sr, b"\x1b[?2004h", &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[200~first\n", &mut pty_out, &mut term_out)
+        .unwrap();
+
+    clock.advance_ms(2_000);
+    app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(pty_out.is_empty());
+
+    app.handle_stdin(&mut sr, b"second\x1b[201~", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(pty_out.is_empty());
+
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"\x1b[200~first\nsecond\x1b[201~");
+}
+
+#[test]
 fn click_actions_write_mouse_events_at_review_cursor() {
     let (mut app, mut sr, _recorder, clock) = make_app();
     let mut pty_out = Vec::new();

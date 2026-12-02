@@ -844,33 +844,6 @@ impl ViewController for TmuxConnectionView {
         }
     }
 
-    fn handle_paste(
-        &mut self,
-        sr: &mut ScreenReader,
-        contents: &str,
-        _pty_stream: &mut dyn Write,
-    ) -> Result<ViewAction> {
-        if self.is_showing_portal() || !self.is_ready() {
-            return Ok(ViewAction::None);
-        }
-        let Some(pane_id) = self.active_window.active_pane() else {
-            return Ok(ViewAction::None);
-        };
-        let Some(view) = self.panes.pane_view(pane_id) else {
-            return Ok(ViewAction::None);
-        };
-        let mut bytes = Vec::with_capacity(contents.len().saturating_add(12));
-        if view.live_screen().bracketed_paste() {
-            bytes.extend_from_slice(b"\x1b[200~");
-            bytes.extend_from_slice(contents.as_bytes());
-            bytes.extend_from_slice(b"\x1b[201~");
-        } else {
-            bytes.extend_from_slice(contents.as_bytes());
-        }
-        sr.speak("pasted", false)?;
-        Ok(self.input_action(pane_id, bytes))
-    }
-
     fn on_resize(&mut self, rows: u16, cols: u16) {
         self.placeholder.set_size(rows, cols);
         self.render_placeholder();

@@ -34,6 +34,7 @@ use terminput::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifi
 mod deferred_tmux_output;
 mod input;
 mod lua_automation;
+mod paste;
 mod protocol;
 mod pty;
 mod tmux_interaction;
@@ -1241,6 +1242,9 @@ pub struct App {
     pending_input: VecDeque<u8>,
     pending_input_last_at: Option<u128>,
     pending_input_timeout_ms: u128,
+    physical_paste: Option<paste::PhysicalPaste>,
+    pending_paste: Option<paste::PendingPaste>,
+    last_application_clipboard_announcement_ms: Option<u128>,
     application_replies: ApplicationReplyBroker<SurfaceId>,
     terminal_effect_policy: TerminalEffectPolicy,
     popup_responses: VecDeque<views::PopupResponse>,
@@ -2531,6 +2535,9 @@ impl App {
             pending_input: VecDeque::new(),
             pending_input_last_at: None,
             pending_input_timeout_ms: DEFAULT_LEGACY_ESCAPE_TIMEOUT_MS,
+            physical_paste: None,
+            pending_paste: None,
+            last_application_clipboard_announcement_ms: None,
             application_replies: ApplicationReplyBroker::default(),
             terminal_effect_policy: TerminalEffectPolicy::secure_default(),
             popup_responses: VecDeque::new(),

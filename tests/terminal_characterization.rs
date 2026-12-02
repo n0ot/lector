@@ -150,6 +150,7 @@ fn compositor_presentation_preserves_terminal_protocols_effects_and_bells() {
         let mut snapshot = source_engine.normalized_snapshot();
         assert_eq!(snapshot.title.as_deref(), case.title, "{} title", case.name);
         snapshot.modes.focus_reporting = true;
+        snapshot.modes.bracketed_paste = true;
         let mut scene = Scene::new(geometry);
         scene.effects.title.clone_from(&snapshot.title);
         scene

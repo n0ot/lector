@@ -51,22 +51,6 @@ impl ViewController for PtyView {
         Ok(ViewAction::PtyInput)
     }
 
-    fn handle_paste(
-        &mut self,
-        sr: &mut ScreenReader,
-        contents: &str,
-        pty_stream: &mut dyn Write,
-    ) -> Result<ViewAction> {
-        if self.view.live_screen().bracketed_paste() {
-            write!(pty_stream, "\x1B[200~{}\x1B[201~", contents)?;
-        } else {
-            write!(pty_stream, "{}", contents)?;
-        }
-        pty_stream.flush()?;
-        sr.speak("pasted", false)?;
-        Ok(ViewAction::PtyInput)
-    }
-
     fn handle_pty_output(&mut self, buf: &[u8]) -> Result<()> {
         self.view.process_changes(buf);
         Ok(())
@@ -112,20 +96,6 @@ mod tests {
         let output = Rc::new(RefCell::new(Vec::new()));
         let speech = speech::Speech::new(Box::new(RecordingDriver(Rc::clone(&output))));
         (ScreenReader::new(speech), output)
-    }
-
-    #[test]
-    fn bracketed_paste_wraps_contents_and_announces_it() {
-        let mut view = PtyView::new(3, 10);
-        let (mut sr, speech) = screen_reader();
-        let mut pty = Vec::new();
-        view.handle_pty_output(b"\x1B[?2004h").unwrap();
-
-        let action = view.handle_paste(&mut sr, "a\nb", &mut pty).unwrap();
-
-        assert!(matches!(action, ViewAction::PtyInput));
-        assert_eq!(pty, b"\x1B[200~a\nb\x1B[201~");
-        assert_eq!(speech.borrow().as_slice(), ["pasted"]);
     }
 
     #[test]
