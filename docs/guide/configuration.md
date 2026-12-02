@@ -51,6 +51,9 @@ lector.o.symbol_level = "some"
 
 -- Make the system clipboard the default.
 lector.o.clipboard.default_register = "+"
+
+-- Use 24-hour time for the say-time command.
+lector.o.time_format = "%H:%M"
 ```
 
 ## Reloading
@@ -78,6 +81,7 @@ Options live under `lector.o`.
 | `tones` | `true` | Play cues for review cursor boundaries, blank lines and characters, OSC 8 links, and program status announcements. Reads as `false` while the active host lacks cue support. |
 | `suppress_key_echo` | `false` | Do not speak output that just echoes what you typed. |
 | `stop_speech_on_focus_loss` | | Stop speaking when the terminal loses focus. |
+| `time_format` | `"%-I:%M %p"` | Jiff `strftime` format used by **say time**. Use `"%H:%M"` for 24-hour time. Empty formats, invalid directives, and formats that produce control characters are rejected. |
 | `tmux_bells` | `"audible"` | How [tmux bells](tmux.md#bells) are reported: `"audible"`, `"spoken"`, or `"off"`. |
 | `legacy_escape_timeout_ms` | `30` | See [Troubleshooting](troubleshooting.md#alt-keys-are-not-recognized). |
 

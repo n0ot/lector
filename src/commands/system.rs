@@ -125,8 +125,12 @@ pub(super) fn delete(sr: &mut ScreenReader, view: &View) -> Result<CommandResult
 }
 
 pub(super) fn say_time(sr: &mut ScreenReader) -> Result<CommandResult> {
-    let date = chrono::Local::now();
-    sr.speak(&date.format("%H:%M").to_string(), false)?;
+    let time = crate::spoken_time::format(
+        jiff::Timestamp::now(),
+        jiff::tz::TimeZone::system(),
+        sr.time_format(),
+    )?;
+    sr.speak(&time, false)?;
     Ok(CommandResult::Handled)
 }
 
@@ -140,8 +144,8 @@ pub(super) fn toggle_symbol_level(sr: &mut ScreenReader) -> Result<CommandResult
 mod tests {
     use super::{
         adjust_speech_rate, backspace, cancel, delete, pass_next_key, pause, resume, say_overlay,
-        say_time, toggle_auto_read, toggle_help, toggle_review_follows_screen_cursor,
-        toggle_speaking, toggle_stop_speech_on_focus_loss, toggle_symbol_level,
+        toggle_auto_read, toggle_help, toggle_review_follows_screen_cursor, toggle_speaking,
+        toggle_stop_speech_on_focus_loss, toggle_symbol_level,
     };
     use crate::{
         commands::CommandResult,
@@ -293,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_commands_forward_input_and_time_has_a_stable_shape() {
+    fn editing_commands_forward_input() {
         let (mut sr, output) = screen_reader();
         let view = View::new(2, 4);
 
@@ -305,16 +309,6 @@ mod tests {
             delete(&mut sr, &view).unwrap(),
             CommandResult::ForwardInput
         ));
-        say_time(&mut sr).unwrap();
-
-        let spoken = output.borrow();
-        let time = spoken.last().unwrap();
-        assert_eq!(time.len(), 5);
-        assert_eq!(time.as_bytes()[2], b':');
-        assert!(
-            time.bytes()
-                .enumerate()
-                .all(|(idx, byte)| idx == 2 || byte.is_ascii_digit())
-        );
+        assert!(output.borrow().is_empty());
     }
 }

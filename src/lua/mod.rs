@@ -40,6 +40,7 @@ where
         .flatten();
     screen_reader.set_config_file(config_file.clone());
     screen_reader.set_config_dir(config_dir);
+    let previous_time_format = screen_reader.time_format().as_str().to_owned();
     let lua = install_configuration_context(screen_reader)?;
 
     let configuration_result = if let Some(init_lua_file) = config_file.as_ref()
@@ -52,7 +53,12 @@ where
         Ok(())
     };
     screen_reader.finish_lua_configuration();
-    configuration_result?;
+    if let Err(error) = configuration_result {
+        screen_reader
+            .set_time_format(&previous_time_format)
+            .expect("the previously active time format remains valid");
+        return Err(error);
+    }
 
     let result = after(screen_reader);
     match result {
@@ -447,6 +453,70 @@ mod tests {
         })
         .unwrap();
 
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn spoken_time_format_is_validated_when_configuration_is_loaded() {
+        let mut screen_reader = screen_reader();
+        let path = temporary_lua_file(
+            "time-format",
+            r#"
+                assert(lector.o.time_format == "%-I:%M %p")
+                lector.o.time_format = "%H:%M"
+                assert(lector.o.time_format == "%H:%M")
+            "#,
+        );
+        setup(path.clone(), true, &mut screen_reader, |_| Ok(())).unwrap();
+        assert_eq!(screen_reader.time_format().as_str(), "%H:%M");
+
+        fs::write(&path, r#"lector.o.time_format = "%""#).unwrap();
+        let error = reload_configuration(&mut screen_reader).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("set option: time_format"), "{message}");
+        assert!(message.contains("invalid Jiff strftime"), "{message}");
+        assert_eq!(
+            screen_reader.time_format().as_str(),
+            "%H:%M",
+            "failed reload must preserve the previous valid format"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejected_spoken_time_formats_do_not_change_the_startup_default() {
+        for (name, format, expected) in [
+            ("empty-time-format", "", "must not be empty"),
+            ("control-time-format", "%H%n%M", "control characters"),
+        ] {
+            let mut screen_reader = screen_reader();
+            let path = temporary_lua_file(name, &format!("lector.o.time_format = {:?}", format));
+            let error = setup(path.clone(), true, &mut screen_reader, |_| Ok(())).unwrap_err();
+            let message = error.to_string();
+            assert!(message.contains("set option: time_format"), "{message}");
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(screen_reader.time_format().as_str(), "%-I:%M %p");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_initial_configuration_rolls_back_a_valid_spoken_time_assignment() {
+        let mut screen_reader = screen_reader();
+        let path = temporary_lua_file(
+            "time-format-startup-rollback",
+            r#"
+                lector.o.time_format = "%H:%M"
+                error("reject this configuration generation")
+            "#,
+        );
+        let error = setup(path.clone(), true, &mut screen_reader, |_| Ok(())).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reject this configuration generation")
+        );
+        assert_eq!(screen_reader.time_format().as_str(), "%-I:%M %p");
         fs::remove_file(path).unwrap();
     }
 

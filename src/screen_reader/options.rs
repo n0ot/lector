@@ -1,5 +1,6 @@
 use super::TmuxBellMode;
 use crate::clipboard::{ClipboardRegister, SystemClipboardProvider};
+use crate::spoken_time;
 
 #[derive(Clone)]
 pub(super) struct Options {
@@ -16,6 +17,7 @@ pub(super) struct Options {
     clipboard_default_register: ClipboardRegister,
     system_clipboard_provider: SystemClipboardProvider,
     legacy_escape_timeout_ms: u16,
+    time_format: spoken_time::Format,
 }
 
 impl Default for Options {
@@ -34,6 +36,7 @@ impl Default for Options {
             clipboard_default_register: ClipboardRegister::Internal,
             system_clipboard_provider: SystemClipboardProvider::Native,
             legacy_escape_timeout_ms: 30,
+            time_format: spoken_time::Format::default(),
         }
     }
 }
@@ -163,12 +166,23 @@ impl Options {
     pub(super) fn set_legacy_escape_timeout_ms(&mut self, value: u16) {
         self.legacy_escape_timeout_ms = value;
     }
+
+    pub(super) fn time_format(&self) -> &spoken_time::Format {
+        &self.time_format
+    }
+
+    pub(super) fn set_time_format(&mut self, value: spoken_time::Format) {
+        self.time_format = value;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Options, TmuxBellMode};
-    use crate::clipboard::{ClipboardRegister, SystemClipboardProvider};
+    use crate::{
+        clipboard::{ClipboardRegister, SystemClipboardProvider},
+        spoken_time,
+    };
 
     #[test]
     fn defaults_match_the_user_facing_configuration() {
@@ -191,6 +205,7 @@ mod tests {
             SystemClipboardProvider::Native
         );
         assert_eq!(options.legacy_escape_timeout_ms(), 30);
+        assert_eq!(options.time_format().as_str(), spoken_time::DEFAULT_FORMAT);
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub mod pty;
 mod review;
 pub mod screen_reader;
 pub mod speech;
+mod spoken_time;
 mod table;
 pub mod terminal;
 pub mod terminal_input;

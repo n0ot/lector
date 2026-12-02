@@ -850,6 +850,18 @@ impl ScreenReader {
         self.options.set_legacy_escape_timeout_ms(value);
     }
 
+    pub(crate) fn time_format(&self) -> &crate::spoken_time::Format {
+        self.options.time_format()
+    }
+
+    pub(crate) fn set_time_format(
+        &mut self,
+        value: &str,
+    ) -> std::result::Result<(), crate::spoken_time::Error> {
+        self.options.set_time_format(value.parse()?);
+        Ok(())
+    }
+
     pub(crate) fn toggle_stop_speech_on_focus_loss(&mut self) -> bool {
         self.options.toggle_stop_speech_on_focus_loss()
     }
