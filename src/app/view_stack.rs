@@ -847,6 +847,7 @@ impl App {
         // Semantic speech is event-like and remains non-replayable. Consume
         // any messages presented while focus was elsewhere, then reconstruct
         // only the terminal document changes from the saved checkpoint.
+        announce_application_accessibility(sr, view)?;
         let application_policy = consume_application_accessibility(sr, view, false)?;
         prepare_review_cursor_for_active_context(sr, view)?;
         if !view.activate_accessible_document_context() {

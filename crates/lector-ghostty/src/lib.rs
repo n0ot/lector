@@ -486,6 +486,9 @@ pub enum EffectSnapshot {
     },
     Query(QuerySnapshot),
     PtyReply(Vec<u8>),
+    /// A reset or actual primary/alternate screen transition, ordered with
+    /// the terminal effects on either side of the context change.
+    TerminalContextChanged,
     UnknownSequence {
         content: Vec<u8>,
         truncated: bool,
@@ -1631,6 +1634,8 @@ struct StreamObserver {
     cursor_visibility_boundary: Option<bool>,
     semantic_input_boundary: bool,
     hard_reset_boundary: bool,
+    soft_reset_boundary: bool,
+    screen_mode_boundary: bool,
     terminal_reset: bool,
     unbrokered_private_mode_boundary: u8,
 }
@@ -1866,6 +1871,8 @@ impl StreamObserver {
 
     fn has_boundary_events(&self) -> bool {
         self.hard_reset_boundary
+            || self.soft_reset_boundary
+            || self.screen_mode_boundary
             || !self.events.is_empty()
             || !self.clipboard_read_queries.is_empty()
             || !self.default_color_queries.is_empty()
@@ -2202,6 +2209,7 @@ impl vte::Perform for StreamObserver {
         self.flush_print();
         if !ignore && intermediates == b"!" && action == 'p' {
             self.shell_phase = ShellPhase::Unknown;
+            self.soft_reset_boundary = true;
             self.terminal_reset = true;
         }
         let output_neutral_private_mode = !ignore
@@ -2228,6 +2236,7 @@ impl vte::Perform for StreamObserver {
                         69 => self.left_right_margin_mode = enabled,
                         47 | 1047 | 1049 => {
                             self.alternate_screen = enabled;
+                            self.screen_mode_boundary |= !ignore;
                             self.scroll_region = None;
                             self.operation_reliable = false;
                         }
@@ -2751,8 +2760,12 @@ impl Terminal {
             let index = fed - 1;
             let synchronized_before = self.snapshot.modes.synchronized_output;
             let cursor_visible_before = self.snapshot.cursor.visible;
+            let alternate_before = self.snapshot.alternate_screen;
             self.write_vt(&bytes[segment_start..=index]);
-            if std::mem::take(&mut self.stream_observer.hard_reset_boundary) {
+            let hard_reset = std::mem::take(&mut self.stream_observer.hard_reset_boundary);
+            let soft_reset = std::mem::take(&mut self.stream_observer.soft_reset_boundary);
+            self.stream_observer.screen_mode_boundary = false;
+            if hard_reset {
                 self.effect_sink.progress = ProgressSnapshot::None;
             }
             let enforce_unbrokered_modes =
@@ -2764,6 +2777,11 @@ impl Terminal {
             self.answer_default_color_queries();
             self.answer_program_status_query();
             render_damage.merge(self.refresh_snapshot()?);
+            if hard_reset || soft_reset || alternate_before != self.snapshot.alternate_screen {
+                self.effect_sink
+                    .events
+                    .push(EffectSnapshot::TerminalContextChanged);
+            }
             self.anchor_semantic_events(scrollback_extent_before)?;
             let synchronization_boundary = self.stream_observer.take_synchronized_output_boundary();
             let cursor_visibility_boundary = self.stream_observer.take_cursor_visibility_boundary();
@@ -2814,6 +2832,7 @@ impl Terminal {
             segment_start = index + 1;
         }
         if segment_start < bytes.len() {
+            let alternate_before = self.snapshot.alternate_screen;
             self.write_vt(&bytes[segment_start..]);
             let enforce_unbrokered_modes =
                 self.stream_observer.take_unbrokered_private_mode_boundary();
@@ -2824,6 +2843,11 @@ impl Terminal {
             self.answer_default_color_queries();
             self.answer_program_status_query();
             render_damage.merge(self.refresh_snapshot()?);
+            if alternate_before != self.snapshot.alternate_screen {
+                self.effect_sink
+                    .events
+                    .push(EffectSnapshot::TerminalContextChanged);
+            }
         }
         self.recalibrate_new_semantic_marks(new_semantic_start)?;
         self.refresh_semantic_marks()?;

@@ -1,7 +1,8 @@
 use super::{
     application_accessibility::{
         ApplicationAccessibilityCommand, ApplicationAccessibilityPolicy,
-        ApplicationAccessibilitySpeech, parse as parse_application_accessibility,
+        ApplicationAccessibilitySession, ApplicationAccessibilitySpeech, SessionEvent,
+        is_protocol_message,
     },
     ext::{CellExt, ScreenExt},
     presentation::{
@@ -573,6 +574,9 @@ pub struct View {
     presented_accessibility_evidence_revision: ViewRevision,
     presented_accessibility_evidence_exact: bool,
     presented_accessibility_requires_snapshot_diff: bool,
+    application_accessibility_session: ApplicationAccessibilitySession,
+    pending_application_accessibility_announcement: Option<ViewRevision>,
+    disabled_application_accessibility_through: Option<ViewRevision>,
     live_application_accessibility_policy: ApplicationAccessibilityPolicy,
     presented_application_accessibility_policy: ApplicationAccessibilityPolicy,
     pending_application_speech: VecDeque<PendingApplicationSpeech>,
@@ -670,6 +674,9 @@ impl View {
             presented_accessibility_evidence_revision: ViewRevision(0),
             presented_accessibility_evidence_exact: true,
             presented_accessibility_requires_snapshot_diff: false,
+            application_accessibility_session: ApplicationAccessibilitySession::default(),
+            pending_application_accessibility_announcement: None,
+            disabled_application_accessibility_through: None,
             live_application_accessibility_policy: ApplicationAccessibilityPolicy::default(),
             presented_application_accessibility_policy: ApplicationAccessibilityPolicy::default(),
             pending_application_speech: VecDeque::new(),
@@ -843,7 +850,11 @@ impl View {
         let live_scrollback_extent = self.engine.snapshot().scrollback_extent;
         let live_snapshot = needs_live_snapshot_copy.then(|| self.engine.snapshot().clone());
         let screen_transition = update.screen_before != update.screen_after;
-        let application_context_reset = screen_transition || update.terminal_reset;
+        let application_context_reset = update
+            .effects
+            .events
+            .iter()
+            .any(|event| matches!(event, TerminalEvent::TerminalContextChanged));
         if update.terminal_reset {
             // Reset destroys the backend's row identity even when the visible
             // geometry and screen selector happen to remain unchanged.
@@ -868,9 +879,6 @@ impl View {
             // already-captured receipts, but tag this update and every later
             // one with a fresh epoch so evidence cannot cross the boundary.
             self.begin_accessibility_epoch();
-        }
-        if application_context_reset {
-            self.reset_application_accessibility();
         }
         let application_revision = if self.presentation_tracking {
             ViewRevision(self.live_revision.0.saturating_add(1))
@@ -1203,6 +1211,9 @@ impl View {
                 pending.epoch_generation = self.live_accessibility_epoch.generation;
             }
         }
+        if let Some(pending) = &mut self.pending_application_accessibility_announcement {
+            *pending = self.presented_revision;
+        }
         if matches!(
             self.accessibility_read_state,
             AccessibilityReadState::Frozen { .. }
@@ -1395,14 +1406,18 @@ impl View {
             accessibility_epoch_is_current && frame.synchronized_output_closed;
         self.presented_revision_cursor_restored =
             accessibility_epoch_is_current && frame.cursor_visibility_restored;
-        self.presented_application_accessibility_policy = if accessibility_epoch_is_current {
-            ApplicationAccessibilityPolicy {
-                suppress_auto_read: frame.application_auto_read_suppressed,
-                suppress_cursor_tracking: frame.application_cursor_tracking_suppressed,
-            }
-        } else {
-            ApplicationAccessibilityPolicy::default()
-        };
+        let policy_is_current = self
+            .disabled_application_accessibility_through
+            .is_none_or(|revision| frame_revision > revision);
+        self.presented_application_accessibility_policy =
+            if accessibility_epoch_is_current && policy_is_current {
+                ApplicationAccessibilityPolicy {
+                    suppress_auto_read: frame.application_auto_read_suppressed,
+                    suppress_cursor_tracking: frame.application_cursor_tracking_suppressed,
+                }
+            } else {
+                ApplicationAccessibilityPolicy::default()
+            };
         self.install_presented_snapshot(snapshot, caught_up);
         self.refresh_fallback_semantic_input();
         self.publish_accessibility_evidence(accessibility_epoch, frame_revision);
@@ -1537,6 +1552,67 @@ impl View {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn query_application_accessibility_token(&mut self) -> String {
+        let update = self.process_changes_with_batch(b"\x1b_Lector;A11y;1;query;1\x1b\\", true);
+        std::str::from_utf8(&update.pty_replies)
+            .unwrap()
+            .split_once(";token=")
+            .and_then(|(_, token)| token.strip_suffix("\x1b\\"))
+            .expect("negotiation token")
+            .to_owned()
+    }
+
+    pub(crate) fn toggle_application_accessibility(&mut self) -> bool {
+        let enabled = self.application_accessibility_session.toggle();
+        if !enabled {
+            self.pending_application_accessibility_announcement = None;
+            self.disabled_application_accessibility_through = Some(self.live_revision);
+            self.presented_application_accessibility_policy =
+                ApplicationAccessibilityPolicy::default();
+            self.clear_application_accessibility();
+        }
+        enabled
+    }
+
+    /// A new model for an existing pane inherits the user's choice. Its
+    /// parser and credential belong to a new terminal context.
+    pub(crate) fn inherit_application_accessibility_permission(&mut self, previous: &Self) {
+        self.application_accessibility_session
+            .inherit_permission(&previous.application_accessibility_session);
+        self.pending_application_accessibility_announcement = previous
+            .pending_application_accessibility_announcement
+            .map(|_| self.live_revision);
+    }
+
+    /// Buffered live output during tmux bootstrap is observed by a shadow
+    /// parser. Keep the session that generated the replies the pane receives.
+    pub(crate) fn move_application_accessibility_session_from(&mut self, shadow: &mut Self) {
+        self.application_accessibility_session =
+            std::mem::take(&mut shadow.application_accessibility_session);
+        self.pending_application_accessibility_announcement = shadow
+            .pending_application_accessibility_announcement
+            .take()
+            .map(|_| self.live_revision);
+    }
+
+    pub(crate) fn take_application_accessibility_announcement(&mut self) -> bool {
+        let revision = if self.presentation_tracking {
+            self.presented_revision
+        } else {
+            self.live_revision
+        };
+        if self
+            .pending_application_accessibility_announcement
+            .is_some_and(|pending| pending <= revision)
+        {
+            self.pending_application_accessibility_announcement = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Internal views use the same bounded, revision-gated speech delivery as
     /// applications, but their explicit navigation is independent of auto-read.
     pub(crate) fn set_internal_accessibility_policy(&mut self, semantic: bool) {
@@ -1639,39 +1715,52 @@ impl View {
         retain_speech: bool,
         revision: ViewRevision,
     ) {
-        let mut unclaimed = Vec::with_capacity(update.effects.events.len());
-        for event in std::mem::take(&mut update.effects.events) {
-            let command = match &event {
-                TerminalEvent::UnknownSequence { content, truncated } => {
-                    parse_application_accessibility(content, *truncated)
+        let mut replies = Vec::new();
+        update.effects.events.retain(|event| {
+            let (content, truncated) = match event {
+                TerminalEvent::TerminalContextChanged => {
+                    self.application_accessibility_session.reset_context();
+                    self.clear_application_accessibility();
+                    // A token invalidated within this batch must never be
+                    // sent as the response to an earlier query.
+                    replies.clear();
+                    return false;
                 }
-                _ => None,
+                TerminalEvent::UnknownSequence { content, truncated }
+                    if is_protocol_message(content) =>
+                {
+                    (content, *truncated)
+                }
+                _ => return true,
             };
-            let Some(command) = command else {
-                unclaimed.push(event);
-                continue;
-            };
-            match command {
-                ApplicationAccessibilityCommand::Set(policy) => {
-                    self.live_application_accessibility_policy = policy;
-                }
-                ApplicationAccessibilityCommand::Speak(speech) if retain_speech => {
-                    self.push_application_speech(revision, speech);
-                }
-                ApplicationAccessibilityCommand::Speak(_) => {}
-                ApplicationAccessibilityCommand::Query(id) => {
-                    crate::application_accessibility::append_capabilities(
-                        &mut update.pty_replies,
-                        &id,
-                    );
-                }
-                ApplicationAccessibilityCommand::End => {
-                    self.live_application_accessibility_policy =
-                        ApplicationAccessibilityPolicy::default();
+            if !self.internal_accessibility {
+                match self.application_accessibility_session.receive(
+                    content,
+                    truncated,
+                    &mut replies,
+                ) {
+                    Some(SessionEvent::Activated) => {
+                        self.pending_application_accessibility_announcement = Some(revision);
+                    }
+                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::Set(policy))) => {
+                        self.live_application_accessibility_policy = policy;
+                    }
+                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::Speak(speech)))
+                        if retain_speech =>
+                    {
+                        self.push_application_speech(revision, speech);
+                    }
+                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::End)) => {
+                        self.pending_application_accessibility_announcement = None;
+                        self.clear_application_accessibility();
+                        replies.clear();
+                    }
+                    _ => {}
                 }
             }
-        }
-        update.effects.events = unclaimed;
+            false
+        });
+        update.pty_replies.extend(replies);
     }
 
     fn push_application_speech(
@@ -1700,10 +1789,11 @@ impl View {
         }
     }
 
-    fn reset_application_accessibility(&mut self) {
+    fn clear_application_accessibility(&mut self) {
         self.live_application_accessibility_policy = ApplicationAccessibilityPolicy::default();
         self.pending_application_speech.clear();
         self.pending_application_speech_bytes = 0;
+        self.application_semantic_indent_level = 0;
     }
 
     pub(crate) fn application_semantic_indentation_changed(&mut self, level: u16) -> bool {
@@ -3825,50 +3915,96 @@ mod tests {
         sequence
     }
 
-    #[test]
-    fn application_accessibility_is_generic_bounded_and_fails_safe() {
-        let mut view = View::new(3, 20);
-        view.process_changes(&accessibility_apc("Lector;A11y;1;set;auto=0;cursor=0"));
-        let policy = view.application_accessibility_policy();
-        assert!(policy.suppress_auto_read);
-        assert!(policy.suppress_cursor_tracking);
+    fn application_command(token: &str, command: &str) -> Vec<u8> {
+        accessibility_apc(&format!("Lector;A11y;1;{token};{command}"))
+    }
 
+    #[test]
+    fn application_accessibility_requires_the_current_negotiated_token() {
+        let mut view = View::new(3, 20);
+        let mut other_view = View::new(3, 20);
+        let other_token = other_view.query_application_accessibility_token();
+        let token = view.query_application_accessibility_token();
+        assert_ne!(token, other_token);
+
+        view.process_changes(&accessibility_apc("Lector;A11y;1;set;auto=0;cursor=0"));
         view.process_changes(&accessibility_apc("Lector;A11y;1;say;68656c6c6f"));
+        view.process_changes(&application_command(&other_token, "enable"));
+        view.process_changes(&application_command(&other_token, "set;auto=0;cursor=0"));
+        view.process_changes(&application_command(&token, "set;auto=0;cursor=0"));
+        assert_eq!(view.application_accessibility_policy(), Default::default());
+        assert!(view.take_presented_application_speech().is_empty());
+        assert!(!view.take_application_accessibility_announcement());
+
+        view.process_changes(&application_command(&token, "enable"));
+        view.process_changes(&application_command(&token, "set;auto=0;cursor=0"));
+        assert!(view.application_accessibility_policy().suppress_auto_read);
+        assert!(view.take_application_accessibility_announcement());
+        assert_eq!(view.query_application_accessibility_token(), token);
+        view.process_changes(&application_command(&token, "enable"));
+        assert!(!view.take_application_accessibility_announcement());
+
+        view.process_changes(&application_command(&token, "say;68656c6c6f"));
         let speech = view.take_presented_application_speech();
         assert_eq!(speech.len(), 1);
         assert_eq!(speech[0].text, "hello");
-        assert_eq!(speech[0].indentation, None);
         assert!(view.take_presented_application_speech().is_empty());
 
-        view.process_changes(&accessibility_apc("Lector;A11y;1;end"));
+        let mut output = application_command(&token, "end");
+        output.extend_from_slice(b"\x1Bc");
+        view.process_changes(&output);
         assert_eq!(view.application_accessibility_policy(), Default::default());
+        view.process_changes(&application_command(&token, "enable"));
+        assert!(!view.take_application_accessibility_announcement());
+        let next_token = view.query_application_accessibility_token();
+        assert_ne!(next_token, token);
+        view.process_changes(&application_command(&next_token, "enable"));
+        assert!(view.take_application_accessibility_announcement());
+    }
 
-        view.process_changes(&accessibility_apc("Lector;A11y;1;set;auto=0;cursor=0"));
-        view.process_changes(b"\x1B[!p");
-        assert_eq!(view.application_accessibility_policy(), Default::default());
+    #[test]
+    fn terminal_context_boundaries_invalidate_tokens_without_reannouncing() {
+        let mut view = View::new(3, 20);
+        let mut token = view.query_application_accessibility_token();
+        view.process_changes(&application_command(&token, "enable"));
+        assert!(view.take_application_accessibility_announcement());
 
-        // A client may reassert immediately after terminal initialization in
-        // the same PTY batch.
-        let mut reset_and_reassert = b"\x1Bc".to_vec();
-        reset_and_reassert.extend(accessibility_apc("Lector;A11y;1;set;auto=0;cursor=0"));
-        view.process_changes(&reset_and_reassert);
-        assert!(
-            view.application_accessibility_policy()
-                .suppress_cursor_tracking
-        );
+        for reset in [b"\x1B[!p".as_slice(), b"\x1Bc", b"\x1B[?1049h\x1B[?1049l"] {
+            view.process_changes(&application_command(&token, "set;auto=0;cursor=0"));
+            assert!(
+                view.application_accessibility_policy()
+                    .suppress_cursor_tracking
+            );
 
-        view.process_changes(b"\x1B[?1049h");
-        assert_eq!(view.application_accessibility_policy(), Default::default());
+            let mut output = accessibility_apc("Lector;A11y;1;query;7");
+            output.extend_from_slice(reset);
+            output.extend(application_command(&token, "enable"));
+            output.extend(application_command(&token, "set;auto=0;cursor=0"));
+            output.extend(accessibility_apc("Lector;A11y;1;query;8"));
+            let batch = view.process_changes_with_batch(&output, true);
+            assert_eq!(view.application_accessibility_policy(), Default::default());
+            let replies = std::str::from_utf8(&batch.pty_replies).unwrap();
+            assert!(!replies.contains("capabilities;7;"));
+            assert!(replies.contains("capabilities;8;"));
+            let new_token = view.query_application_accessibility_token();
+            assert_ne!(token, new_token);
+            token = new_token;
+            view.process_changes(&application_command(&token, "enable"));
+            assert!(!view.take_application_accessibility_announcement());
+        }
     }
 
     #[test]
     fn application_accessibility_follows_presentation_and_drops_hidden_speech() {
         let mut view = View::new(3, 20);
         view.enable_presentation_tracking();
-        view.process_changes(&accessibility_apc("Lector;A11y;1;set;auto=0;cursor=0"));
-        view.process_changes(&accessibility_apc("Lector;A11y;1;say;7265616479"));
+        let token = view.query_application_accessibility_token();
+        view.process_changes(&application_command(&token, "enable"));
+        view.process_changes(&application_command(&token, "set;auto=0;cursor=0"));
+        view.process_changes(&application_command(&token, "say;7265616479"));
 
         assert_eq!(view.application_accessibility_policy(), Default::default());
+        assert!(!view.take_application_accessibility_announcement());
         assert!(view.take_presented_application_speech().is_empty());
         let frame = view.capture_live_presentation_frame(SurfaceId(1));
         assert!(view.apply_presented_frame(frame));
@@ -3876,15 +4012,41 @@ mod tests {
             view.application_accessibility_policy()
                 .suppress_cursor_tracking
         );
+        assert!(view.take_application_accessibility_announcement());
         let speech = view.take_presented_application_speech();
         assert_eq!(speech.len(), 1);
         assert_eq!(speech[0].text, "ready");
 
-        let hidden = accessibility_apc("Lector;A11y;1;say;68696464656e");
+        let hidden = application_command(&token, "say;68696464656e");
         view.process_changes_with_batch(&hidden, false);
         let frame = view.capture_live_presentation_frame(SurfaceId(1));
         assert!(view.apply_presented_frame(frame));
         assert!(view.take_presented_application_speech().is_empty());
+    }
+
+    #[test]
+    fn user_toggle_rejects_old_policy_even_if_its_frame_is_later_presented() {
+        let mut view = View::new(3, 20);
+        view.enable_presentation_tracking();
+        let token = view.query_application_accessibility_token();
+        view.process_changes(&application_command(&token, "enable"));
+        view.process_changes(&application_command(&token, "set;auto=0;cursor=0"));
+        let frame = view.capture_live_presentation_frame(SurfaceId(1));
+        assert!(view.apply_presented_frame(frame));
+        assert!(
+            view.application_accessibility_policy()
+                .suppress_cursor_tracking
+        );
+
+        view.process_changes(&application_command(&token, "say;6f6c64"));
+        let old_frame = view.capture_live_presentation_frame(SurfaceId(1));
+        assert!(!view.toggle_application_accessibility());
+        assert_eq!(view.application_accessibility_policy(), Default::default());
+        assert!(view.toggle_application_accessibility());
+        assert!(view.apply_presented_frame(old_frame));
+        assert_eq!(view.application_accessibility_policy(), Default::default());
+        assert!(view.take_presented_application_speech().is_empty());
+        assert!(!view.take_application_accessibility_announcement());
     }
 
     #[test]

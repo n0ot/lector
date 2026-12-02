@@ -405,10 +405,15 @@ impl App {
             sr.key_bindings()
                 .binding_for_mode(sr.input_mode(), name.as_str())
                 .filter(|binding| {
-                    // Pane progress has no meaning in an overlay. Let its editor
-                    // handle the configured progress shortcut.
-                    !matches!(binding, Binding::Builtin(commands::Action::SayProgress))
-                        || !self.view_stack.has_overlay()
+                    // These commands apply to the underlying terminal. Let
+                    // an overlay handle its normal keyboard input.
+                    !matches!(
+                        binding,
+                        Binding::Builtin(
+                            commands::Action::SayProgress
+                                | commands::Action::ToggleApplicationAccessibility
+                        )
+                    ) || !self.view_stack.has_overlay()
                 })
         });
         if self.log_enabled && binding.is_some() {

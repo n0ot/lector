@@ -338,10 +338,13 @@ fn accessibility_capabilities_reply_targets_the_querying_tmux_pane() {
     .unwrap();
     let commands = tick_commands(&mut app, &mut sr, &mut physical);
     assert_eq!(commands.len(), 1);
-    assert_eq!(
-        decode_send_keys(&commands, PaneId(20)),
-        b"\x1b_Lector;A11y;1;capabilities;7;cue=blank;link=1;inline=link\x1b\\"
-    );
+    let reply = decode_send_keys(&commands, PaneId(20));
+    let token = reply
+        .strip_prefix(b"\x1b_Lector;A11y;1;capabilities;7;cue=blank;link=1;inline=link;token=")
+        .and_then(|reply| reply.strip_suffix(b"\x1b\\"))
+        .expect("a negotiation reply for the querying pane");
+    assert_eq!(token.len(), 32);
+    assert!(token.iter().all(u8::is_ascii_hexdigit));
 }
 
 #[test]
@@ -740,7 +743,7 @@ fn real_tmux_byte_echo_paste_mouse_resize_and_output_flood_harness() {
     );
 
     send_real_input(&mut app, &mut sr, writer.as_mut(), &mut physical, b"^");
-    let expected = b"\x1b_Lector;A11y;1;capabilities;13;cue=blank;link=1;inline=link\x1b\\"
+    let prefix = b"\x1b_Lector;A11y;1;capabilities;13;cue=blank;link=1;inline=link;token="
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
@@ -752,10 +755,23 @@ fn real_tmux_byte_echo_paste_mouse_resize_and_output_flood_harness() {
         writer.as_mut(),
         &mut physical,
         |app| {
-            app.debug_active_view_contents()
+            let contents = app
+                .debug_active_view_contents()
                 .split_whitespace()
-                .collect::<String>()
-                .contains(&expected)
+                .collect::<String>();
+            let Some((_, body)) = contents.split_once(&prefix) else {
+                return false;
+            };
+            let Some((token, suffix)) = body.split_at_checked(64) else {
+                return false;
+            };
+            token
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| matches!(pair, [b'3', b'0'..=b'9'] | [b'6', b'1'..=b'6']))
+                && suffix.starts_with("1b5c")
         },
     );
 

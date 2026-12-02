@@ -1076,6 +1076,7 @@ fn encode_terminal_effect(event: &TerminalEvent) -> Vec<u8> {
         | TerminalEvent::DesktopNotification { .. }
         | TerminalEvent::Query(_)
         | TerminalEvent::PtyReply(_)
+        | TerminalEvent::TerminalContextChanged
         | TerminalEvent::UnknownSequence { .. } => {}
     }
     bytes
@@ -1099,6 +1100,7 @@ enum TerminalEventKind {
     Progress,
     Query,
     Reply,
+    ContextChanged,
     Unknown,
 }
 
@@ -1112,6 +1114,7 @@ fn terminal_event_kind(event: &TerminalEvent) -> TerminalEventKind {
         TerminalEvent::ProgressReport { .. } => TerminalEventKind::Progress,
         TerminalEvent::Query(_) => TerminalEventKind::Query,
         TerminalEvent::PtyReply(_) => TerminalEventKind::Reply,
+        TerminalEvent::TerminalContextChanged => TerminalEventKind::ContextChanged,
         TerminalEvent::UnknownSequence { .. } => TerminalEventKind::Unknown,
     }
 }
@@ -1150,7 +1153,10 @@ fn terminal_event_retained_bytes(event: &TerminalEvent) -> usize {
         TerminalEvent::PtyReply(bytes) | TerminalEvent::UnknownSequence { content: bytes, .. } => {
             bytes.len()
         }
-        TerminalEvent::Bell | TerminalEvent::ProgressReport { .. } | TerminalEvent::Query(_) => 0,
+        TerminalEvent::Bell
+        | TerminalEvent::ProgressReport { .. }
+        | TerminalEvent::Query(_)
+        | TerminalEvent::TerminalContextChanged => 0,
     };
     payload.saturating_add(16)
 }
@@ -1178,7 +1184,10 @@ fn bound_terminal_effect(mut event: TerminalEvent, maximum: usize) -> TerminalEv
         TerminalEvent::PtyReply(bytes) | TerminalEvent::UnknownSequence { content: bytes, .. } => {
             bytes.truncate(payload_limit);
         }
-        TerminalEvent::Bell | TerminalEvent::ProgressReport { .. } | TerminalEvent::Query(_) => {}
+        TerminalEvent::Bell
+        | TerminalEvent::ProgressReport { .. }
+        | TerminalEvent::Query(_)
+        | TerminalEvent::TerminalContextChanged => {}
     }
     event
 }

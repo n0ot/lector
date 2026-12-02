@@ -858,20 +858,24 @@ impl TmuxPaneSet {
         let cols = dimension(state.metadata.width);
         // The screen capture can contain the buffer's visible text. Parse
         // live side effects in the shadow independently of screen replay.
-        let (buffered_replies, program_status) = if buffered.is_empty() {
-            let mut program_status = crate::program_status::ProgramStatusTracker::default();
+        let mut view = View::new(rows, cols);
+        view.set_virtual_terminal_colors(self.virtual_terminal_colors);
+        view.inherit_application_accessibility_permission(&state.view);
+        let mut buffered_replies = Vec::new();
+        let mut program_status = crate::program_status::ProgramStatusTracker::default();
+        let mut shadow = if buffered.is_empty() {
             program_status.restore_bootstrap_sample(effects.sample);
-            (Vec::new(), program_status)
+            None
         } else {
             let mut shadow = View::new(rows, cols);
             shadow.set_virtual_terminal_colors(self.virtual_terminal_colors);
+            shadow.inherit_application_accessibility_permission(&state.view);
             let (replies, bells) = effects.apply(&mut shadow, false);
             state.pending_bell |= bells > 0;
-            (replies, std::mem::take(shadow.program_status_mut()))
+            buffered_replies = replies;
+            program_status = std::mem::take(shadow.program_status_mut());
+            Some(shadow)
         };
-
-        let mut view = View::new(rows, cols);
-        view.set_virtual_terminal_colors(self.virtual_terminal_colors);
         let bytes = reconstruction_bytes(
             state.metadata.alternate_on,
             state.metadata.cursor_x,
@@ -899,6 +903,9 @@ impl TmuxPaneSet {
             view.process_changes(&recovered.pending_escape);
         }
         view.discard_shadow_pty_replies();
+        if let Some(shadow) = &mut shadow {
+            view.move_application_accessibility_session_from(shadow);
+        }
         *view.program_status_mut() = program_status;
         // An authoritative capture establishes the pane's diff baseline; it is
         // not application output to announce. Finalize it while parsing is
@@ -960,6 +967,7 @@ impl TmuxPaneSet {
         let cols = dimension(metadata.width);
         let mut view = View::new(rows, cols);
         view.set_virtual_terminal_colors(self.virtual_terminal_colors);
+        view.inherit_application_accessibility_permission(&state.view);
         let bytes = reconstruction_bytes(
             metadata.alternate_on,
             metadata.cursor_x,
@@ -2145,6 +2153,89 @@ mod synchronization_tests {
         panes.retain_accessibility_views(&[replacement]);
         assert!(panes.model_by_id_mut(portal_id).is_none());
         assert!(panes.model_by_id_mut(pane_id).is_none());
+    }
+
+    #[test]
+    fn application_accessibility_credentials_follow_the_pane_lifetime() {
+        const QUERY: &[u8] = b"\x1b_Lector;A11y;1;query;1\x1b\\";
+        let topology = split_topology();
+        let left = PaneId(20);
+        let right = PaneId(21);
+        let mut panes = TmuxPaneSet::new(1);
+        panes.reconcile(&topology).unwrap();
+        assert!(panes.process_output(left, QUERY).unwrap().is_none());
+        let reply = panes
+            .apply_bootstrap(left, CommandStatus::Success, &[b"left".to_vec()], 0)
+            .unwrap();
+        let token = std::str::from_utf8(&reply)
+            .unwrap()
+            .split_once(";token=")
+            .and_then(|(_, token)| token.strip_suffix("\x1b\\"))
+            .unwrap();
+        panes
+            .apply_bootstrap(right, CommandStatus::Success, &[b"right".to_vec()], 0)
+            .unwrap();
+        let right_token = panes
+            .pane_view_mut(right)
+            .unwrap()
+            .query_application_accessibility_token();
+        assert_ne!(right_token, token);
+
+        let activate = format!(
+            "\x1b_Lector;A11y;1;{token};enable\x1b\\\x1b_Lector;A11y;1;{token};set;auto=0;cursor=0\x1b\\"
+        );
+        for pane in [left, right] {
+            panes.process_output(pane, activate.as_bytes()).unwrap();
+            let policy = panes
+                .pane_view_mut(pane)
+                .unwrap()
+                .application_accessibility_policy();
+            assert_eq!(policy.suppress_auto_read, pane == left);
+            assert_eq!(policy.suppress_cursor_tracking, pane == left);
+        }
+
+        let metadata = PaneCaptureMetadata {
+            pane_id: left,
+            left: 0,
+            top: 0,
+            width: 10,
+            height: 4,
+            dead: false,
+            cursor_x: 0,
+            cursor_y: 0,
+            cursor_visible: true,
+            cursor_shape: "default".to_owned(),
+            alternate_on: false,
+            pane_in_mode: 0,
+            history_size: 0,
+            program_status: None,
+        };
+        panes
+            .apply_resync_capture(&metadata, &[b"resync".to_vec()], &[], 1)
+            .unwrap();
+        panes.process_output(left, activate.as_bytes()).unwrap();
+        let pane = panes.pane_view_mut(left).unwrap();
+        assert_eq!(pane.application_accessibility_policy(), Default::default());
+        assert_ne!(pane.query_application_accessibility_token(), token);
+        assert!(!pane.toggle_application_accessibility());
+        panes
+            .apply_resync_capture(&metadata, &[b"resync".to_vec()], &[], 2)
+            .unwrap();
+        let blocked = panes.process_output(left, QUERY).unwrap().unwrap();
+        assert_eq!(
+            blocked.pty_replies,
+            b"\x1b_Lector;A11y;1;capabilities;1;disabled=1\x1b\\"
+        );
+
+        panes.reconcile(&right_only_topology()).unwrap();
+        panes.reconcile(&topology).unwrap();
+        panes
+            .apply_resync_capture(&metadata, &[b"new pane".to_vec()], &[], 3)
+            .unwrap();
+        panes.process_output(left, activate.as_bytes()).unwrap();
+        let pane = panes.pane_view_mut(left).unwrap();
+        assert_eq!(pane.application_accessibility_policy(), Default::default());
+        assert_ne!(pane.query_application_accessibility_token(), token);
     }
 
     #[test]

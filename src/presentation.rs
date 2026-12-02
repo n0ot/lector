@@ -958,6 +958,7 @@ impl PresentedScene {
             | TerminalEvent::ProgressReport { .. }
             | TerminalEvent::Query(_)
             | TerminalEvent::PtyReply(_)
+            | TerminalEvent::TerminalContextChanged
             | TerminalEvent::UnknownSequence { .. } => {}
         }
     }

@@ -109,11 +109,24 @@ fn prepare_review_cursor_for_active_context(sr: &mut ScreenReader, view: &mut Vi
     Ok(())
 }
 
+fn announce_application_accessibility(sr: &mut ScreenReader, view: &mut View) -> Result<()> {
+    if sr.terminal_focused() && view.take_application_accessibility_announcement() {
+        sr.speak(
+            crate::application_accessibility::ENABLED_ANNOUNCEMENT,
+            false,
+        )?;
+    }
+    Ok(())
+}
+
 fn consume_application_accessibility(
     sr: &mut ScreenReader,
     view: &mut View,
     allow_speech: bool,
 ) -> Result<ApplicationAccessibilityPolicy> {
+    if allow_speech {
+        announce_application_accessibility(sr, view)?;
+    }
     let policy = view.application_accessibility_policy();
     let messages = view.take_presented_application_speech();
     if policy.suppress_cursor_tracking {

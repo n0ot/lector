@@ -26,12 +26,19 @@ Two things help when you forget a key:
 | `M--` | Decrease speech rate by five percentage points |
 | `M-=` | Increase speech rate by five percentage points |
 | `M-'` | Toggle automatic reading of new output |
+| `M-A` | Toggle application accessibility for the active terminal or tmux pane and hear its state |
 | `M-s` | Cycle symbol level (how much punctuation is spoken) |
 | `M-g` | Toggle stopping speech when the terminal loses focus |
 | `M-B` | Say current progress |
 | `M-w` | Say the app name, title, and any working or blocked status |
 | `M-W` | Say the full location and any working or blocked status |
 | `F12` | Say time |
+
+Some terminal apps provide their own spoken feedback. Lector announces when
+an app first enables that feature in a terminal view. Press `M-A` to turn it
+off and return to ordinary automatic reading and cursor tracking in that view.
+Press it again to let an app negotiate access again.
+[Application accessibility protocol](../protocols/application-accessibility.md)
 
 Press `M-B` (Alt+Shift+B, or Option+Shift+B on Mac) to hear the current pane’s latest
 terminal progress report (OSC 9;4), even with auto-read off. Lector says the

@@ -123,6 +123,7 @@ const NORMAL_BINDINGS: &[(&str, Action)] = &[
     ("F1", Action::ToggleHelp),
     ("M-?", Action::OpenBindings),
     ("M-'", Action::ToggleAutoRead),
+    ("M-A", Action::ToggleApplicationAccessibility),
     ("M-\"", Action::ToggleReviewCursorFollowsScreenCursor),
     ("M-s", Action::ToggleSymbolLevel),
     ("M-r", Action::OpenReview),
