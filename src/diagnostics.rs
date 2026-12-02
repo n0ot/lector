@@ -3,8 +3,9 @@
 use anyhow::{Context, Result};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::File,
-    io::{self, BufWriter, Write},
+    fs::{File, OpenOptions},
+    io::{self, BufWriter, Seek, SeekFrom, Write},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock, TryLockError,
@@ -45,7 +46,6 @@ struct LogQueue {
 }
 
 struct RotatingFile {
-    path: std::path::PathBuf,
     file: File,
     written: usize,
     limit: usize,
@@ -53,20 +53,44 @@ struct RotatingFile {
 
 impl RotatingFile {
     fn create(path: &Path, limit: usize) -> io::Result<Self> {
+        // Open the final component without following it, then validate the
+        // opened object before truncating. O_NONBLOCK prevents an unsuitable
+        // FIFO from blocking this validation; it has no effect on regular
+        // files. Parent-directory symlinks are intentionally still resolved.
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "diagnostic log is not a regular file",
+            ));
+        }
+        file.set_len(0)?;
+
         Ok(Self {
-            path: path.to_owned(),
-            file: File::create(path)?,
+            file,
             written: 0,
             limit,
         })
+    }
+
+    fn rotate(&mut self) -> io::Result<()> {
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.written = 0;
+        Ok(())
     }
 }
 
 impl Write for RotatingFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if self.written != 0 && self.written.saturating_add(bytes.len()) > self.limit {
-            self.file = File::create(&self.path)?;
-            self.written = 0;
+            self.rotate()?;
         }
         let written = self.file.write(bytes)?;
         self.written = self.written.saturating_add(written);
@@ -396,10 +420,10 @@ fn json_string(value: &str) -> String {
 mod tests {
     use super::{LOG_QUEUE_LIMIT_BYTES, LogQueue, LogQueueState, RotatingFile};
     use std::{
-        fs,
+        fs::{self, File},
         io::Write,
+        os::unix::fs::{FileTypeExt, PermissionsExt, symlink},
         sync::{Condvar, Mutex},
-        time::{SystemTime, UNIX_EPOCH},
     };
 
     #[test]
@@ -431,21 +455,134 @@ mod tests {
 
     #[test]
     fn diagnostic_file_restarts_at_a_hard_size_boundary() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "lector-diagnostic-rotation-{}-{unique}.log",
-            std::process::id()
-        ));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
         let mut file = RotatingFile::create(&path, 16).unwrap();
         file.write_all(b"first-record").unwrap();
+        file.write_all(b"tail").unwrap();
         file.flush().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first-recordtail");
+
         file.write_all(b"new-tail").unwrap();
         file.flush().unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), b"new-tail");
-        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn diagnostic_file_truncates_regular_file_at_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
+        fs::write(&path, b"old diagnostics").unwrap();
+
+        let mut file = RotatingFile::create(&path, 1024).unwrap();
+        file.write_all(b"new diagnostics").unwrap();
+        file.flush().unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), b"new diagnostics");
+    }
+
+    #[test]
+    fn diagnostic_file_rejects_final_symlink_without_touching_target() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.log");
+        let link = directory.path().join("diagnostics.log");
+        fs::write(&target, b"keep this").unwrap();
+        symlink(&target, &link).unwrap();
+
+        assert!(RotatingFile::create(&link, 1024).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"keep this");
+    }
+
+    #[test]
+    fn diagnostic_file_rejects_non_regular_object() {
+        use nix::sys::stat::Mode;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.pipe");
+        nix::unistd::mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+
+        assert!(RotatingFile::create(&path, 1024).is_err());
+        assert!(fs::symlink_metadata(path).unwrap().file_type().is_fifo());
+    }
+
+    #[test]
+    fn diagnostic_file_allows_symlink_in_parent_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let actual_parent = directory.path().join("actual");
+        let linked_parent = directory.path().join("linked");
+        fs::create_dir(&actual_parent).unwrap();
+        symlink(&actual_parent, &linked_parent).unwrap();
+        let path = linked_parent.join("diagnostics.log");
+
+        let mut file = RotatingFile::create(&path, 1024).unwrap();
+        file.write_all(b"diagnostics").unwrap();
+        file.flush().unwrap();
+
+        assert_eq!(
+            fs::read(actual_parent.join("diagnostics.log")).unwrap(),
+            b"diagnostics"
+        );
+    }
+
+    #[test]
+    fn rotation_keeps_original_file_identity_after_path_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
+        let original = directory.path().join("original.log");
+        let mut file = RotatingFile::create(&path, 16).unwrap();
+        file.write_all(b"first-record").unwrap();
+        file.flush().unwrap();
+        fs::rename(&path, &original).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+
+        file.write_all(b"new-tail").unwrap();
+        file.flush().unwrap();
+
+        assert_eq!(fs::read(original).unwrap(), b"new-tail");
+        assert_eq!(fs::read(path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn rotation_keeps_unlinked_file_identity() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
+        let mut file = RotatingFile::create(&path, 16).unwrap();
+        file.write_all(b"first-record").unwrap();
+        file.flush().unwrap();
+        fs::remove_file(&path).unwrap();
+
+        file.write_all(b"new-tail").unwrap();
+        file.flush().unwrap();
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn new_diagnostic_file_is_private() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
+
+        let _file = RotatingFile::create(&path, 1024).unwrap();
+
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn diagnostic_file_propagates_write_failures() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("diagnostics.log");
+        fs::write(&path, b"").unwrap();
+        let read_only = File::open(path).unwrap();
+        let mut file = RotatingFile {
+            file: read_only,
+            written: 0,
+            limit: 1024,
+        };
+
+        assert!(file.write_all(b"diagnostics").is_err());
     }
 }
