@@ -99,4 +99,9 @@ problem with nothing sensitive on screen, and look through the files before
 sharing them.
 
 For a lighter record, `lector --log-file PATH` writes Lector's own diagnostic
-log.
+log. Lector truncates an existing regular file when it starts, then truncates
+the same open file after the log grows past 16 MiB. It does not follow a
+symbolic link in the final path component, so replacing or unlinking that path
+while Lector runs cannot redirect later writes or rotation. Symbolic links in
+parent directories are supported. Newly created log files have mode `0600` on
+Unix; permissions on an existing file are left unchanged.
