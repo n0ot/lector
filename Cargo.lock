@@ -642,6 +642,7 @@ dependencies = [
  "core-foundation",
  "dirs",
  "emojis",
+ "getrandom 0.4.3",
  "lector",
  "lector-ghostty",
  "lector-tts",

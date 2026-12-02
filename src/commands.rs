@@ -138,6 +138,10 @@ define_actions! {
     DecreaseSpeechRate => ("decrease speech rate", "decrease_speech_rate"),
     IncreaseSpeechRate => ("increase speech rate", "increase_speech_rate"),
     ToggleAutoRead => ("toggle automatic reading", "toggle_auto_read"),
+    ToggleApplicationAccessibility => (
+        "toggle application accessibility for this terminal view",
+        "toggle_application_accessibility"
+    ),
     ToggleSymbolLevel => ("cycle symbol level", "toggle_symbol_level"),
     ToggleStopSpeechOnFocusLoss => (
         "toggle stopping speech on focus loss",
@@ -256,6 +260,15 @@ pub fn handle(
 
     match action {
         Action::ToggleAutoRead => system::toggle_auto_read(sr),
+        Action::ToggleApplicationAccessibility => {
+            let status = if view.toggle_application_accessibility() {
+                crate::application_accessibility::ENABLED_ANNOUNCEMENT
+            } else {
+                "application accessibility disabled"
+            };
+            sr.speak(status, false)?;
+            Ok(CommandResult::Handled)
+        }
         Action::ToggleReviewCursorFollowsScreenCursor => {
             system::toggle_review_follows_screen_cursor(sr, view)
         }

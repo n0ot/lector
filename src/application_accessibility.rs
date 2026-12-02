@@ -4,10 +4,13 @@
 //! Lector's automatic presentation heuristics and provide a semantic spoken
 //! replacement without Lector needing application-specific knowledge.
 
-use std::ops::Range;
+use std::{fmt::Write, ops::Range};
 const CAPABILITIES_PREFIX: &[u8] = b"\x1b_Lector;A11y;1;capabilities;";
 const ST: &[u8] = b"\x1b\\";
-const CAPABILITIES: &[u8] = b";cue=blank;link=1;inline=link";
+const TOKEN_CAPABILITIES: &[u8] = b";cue=blank;link=1;inline=link;token=";
+const DISABLED_CAPABILITIES: &[u8] = b";disabled=1";
+const TOKEN_BYTES: usize = 16;
+pub(crate) const ENABLED_ANNOUNCEMENT: &str = "application accessibility enabled";
 const PREFIX: &[u8] = b"Lector;A11y;1;";
 pub(crate) const MAX_SPEECH_BYTES: usize = 2_000;
 const MAX_LINKS: usize = 32;
@@ -22,7 +25,6 @@ pub(crate) struct ApplicationAccessibilityPolicy {
 pub(crate) enum ApplicationAccessibilityCommand {
     Set(ApplicationAccessibilityPolicy),
     Speak(ApplicationAccessibilitySpeech),
-    Query(String),
     End,
 }
 
@@ -47,28 +49,120 @@ impl ApplicationAccessibilitySpeech {
     }
 }
 
-/// Parses one complete APC body. Unknown messages remain ordinary unknown
-/// terminal sequences; only an exact, non-truncated protocol message is
-/// claimed by this parser.
-pub(crate) fn parse(content: &[u8], truncated: bool) -> Option<ApplicationAccessibilityCommand> {
-    if truncated {
-        return None;
+/// The user can block negotiation for this view. A terminal context change
+/// discards its credential but preserves the user's choice and the enabled
+/// state, so a client can negotiate a new credential without another notice.
+#[derive(Default)]
+pub(crate) struct ApplicationAccessibilitySession {
+    permission: Permission,
+    token: Option<String>,
+    authenticated: bool,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Permission {
+    #[default]
+    Available,
+    Enabled,
+    Blocked,
+}
+
+pub(crate) enum SessionEvent {
+    Activated,
+    Command(ApplicationAccessibilityCommand),
+}
+
+impl ApplicationAccessibilitySession {
+    pub(crate) fn receive(
+        &mut self,
+        content: &[u8],
+        truncated: bool,
+        replies: &mut Vec<u8>,
+    ) -> Option<SessionEvent> {
+        let body = content.strip_prefix(PREFIX).filter(|_| !truncated)?;
+        if let Some(id) = body.strip_prefix(b"query;").filter(|id| valid_query_id(id)) {
+            if self.permission == Permission::Blocked {
+                append_capabilities(replies, id, None);
+            } else {
+                if self.token.is_none() {
+                    self.token = new_token();
+                }
+                if let Some(token) = &self.token {
+                    append_capabilities(replies, id, Some(token));
+                }
+            }
+            return None;
+        }
+
+        // Authenticate before interpreting policy or speech fields. The
+        // token is minted by the receiver and is never taken from output.
+        let body = body
+            .strip_prefix(self.token.as_ref()?.as_bytes())?
+            .strip_prefix(b";")?;
+        if body == b"enable" {
+            self.authenticated = true;
+            if self.permission == Permission::Available {
+                self.permission = Permission::Enabled;
+                return Some(SessionEvent::Activated);
+            }
+            return None;
+        }
+        if !self.authenticated {
+            return None;
+        }
+        let command = parse_command(body)?;
+        if matches!(command, ApplicationAccessibilityCommand::End) {
+            self.permission = Permission::Available;
+            self.reset_context();
+        }
+        Some(SessionEvent::Command(command))
     }
-    let body = content.strip_prefix(PREFIX)?;
+
+    pub(crate) fn inherit_permission(&mut self, previous: &Self) {
+        self.permission = previous.permission;
+    }
+
+    fn block(&mut self) {
+        self.permission = Permission::Blocked;
+        self.reset_context();
+    }
+
+    pub(crate) fn toggle(&mut self) -> bool {
+        if self.permission == Permission::Enabled {
+            self.block();
+            false
+        } else {
+            self.permission = Permission::Enabled;
+            true
+        }
+    }
+
+    pub(crate) fn reset_context(&mut self) {
+        self.token = None;
+        self.authenticated = false;
+    }
+}
+
+pub(crate) fn is_protocol_message(content: &[u8]) -> bool {
+    content.starts_with(PREFIX)
+}
+
+fn new_token() -> Option<String> {
+    let mut bytes = [0; TOKEN_BYTES];
+    getrandom::fill(&mut bytes).ok()?;
+    let mut token = String::with_capacity(TOKEN_BYTES * 2);
+    for byte in bytes {
+        write!(&mut token, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    Some(token)
+}
+
+fn parse_command(body: &[u8]) -> Option<ApplicationAccessibilityCommand> {
     if body == b"end" {
         return Some(ApplicationAccessibilityCommand::End);
     }
     if let Some(settings) = body.strip_prefix(b"set;") {
         return parse_settings(settings).map(ApplicationAccessibilityCommand::Set);
-    }
-    if let Some(id) = body.strip_prefix(b"query;") {
-        return valid_query_id(id).then(|| {
-            ApplicationAccessibilityCommand::Query(
-                std::str::from_utf8(id)
-                    .expect("query ID contains only ASCII digits")
-                    .into(),
-            )
-        });
     }
     if let Some(encoded) = body.strip_prefix(b"say-link;") {
         return decode_speech(encoded).map(|text| {
@@ -165,10 +259,15 @@ fn valid_query_id(id: &[u8]) -> bool {
     !id.is_empty() && id.len() <= 32 && id.iter().all(u8::is_ascii_digit)
 }
 
-pub(crate) fn append_capabilities(reply: &mut Vec<u8>, id: &str) {
+fn append_capabilities(reply: &mut Vec<u8>, id: &[u8], token: Option<&str>) {
     reply.extend_from_slice(CAPABILITIES_PREFIX);
-    reply.extend_from_slice(id.as_bytes());
-    reply.extend_from_slice(CAPABILITIES);
+    reply.extend_from_slice(id);
+    if let Some(token) = token {
+        reply.extend_from_slice(TOKEN_CAPABILITIES);
+        reply.extend_from_slice(token.as_bytes());
+    } else {
+        reply.extend_from_slice(DISABLED_CAPABILITIES);
+    }
     reply.extend_from_slice(ST);
 }
 
@@ -182,11 +281,19 @@ pub(crate) fn capability_replies(replies: &[u8]) -> impl Iterator<Item = &[u8]> 
                 .windows(CAPABILITIES_PREFIX.len())
                 .rposition(|window| window == CAPABILITIES_PREFIX)?;
             let reply = &part[start..];
-            let id = reply
-                .strip_prefix(CAPABILITIES_PREFIX)?
-                .strip_suffix(ST)?
-                .strip_suffix(CAPABILITIES)?;
-            valid_query_id(id).then_some(reply)
+            let body = reply.strip_prefix(CAPABILITIES_PREFIX)?.strip_suffix(ST)?;
+            let id_end = body.iter().position(|byte| *byte == b';')?;
+            let (id, capabilities) = body.split_at(id_end);
+            let valid_capabilities = capabilities == DISABLED_CAPABILITIES
+                || capabilities
+                    .strip_prefix(TOKEN_CAPABILITIES)
+                    .is_some_and(|token| {
+                        token.len() == TOKEN_BYTES * 2
+                            && token
+                                .iter()
+                                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                    });
+            (valid_query_id(id) && valid_capabilities).then_some(reply)
         })
 }
 
@@ -238,13 +345,13 @@ fn hex_digit(byte: u8) -> Option<u8> {
 mod tests {
     use super::{
         ApplicationAccessibilityCommand, ApplicationAccessibilityPolicy,
-        ApplicationAccessibilitySpeech, MAX_SPEECH_BYTES, parse,
+        ApplicationAccessibilitySpeech, MAX_SPEECH_BYTES, parse_command,
     };
 
     #[test]
     fn accepts_ordered_utf8_link_ranges_in_say_and_line_messages() {
         for (header, indentation) in [("say;", None), ("line;indent=3;", Some(3))] {
-            let message = format!("Lector;A11y;1;{header}links=2-4,5-8;6120c3a920656e64");
+            let message = format!("{header}links=2-4,5-8;6120c3a920656e64");
             let expected = ApplicationAccessibilitySpeech {
                 text: "a é end".into(),
                 links: vec![2..4, 5..8],
@@ -252,20 +359,20 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                parse(message.as_bytes(), false),
+                parse_command(message.as_bytes()),
                 Some(ApplicationAccessibilityCommand::Speak(expected))
             );
         }
         for ranges in ["", "3-4", "2-9", "4-4", "2-5,4-6", "5-8,2-4", "2-4,"] {
-            let message = format!("Lector;A11y;1;say;links={ranges};6120c3a920656e64");
-            assert_eq!(parse(message.as_bytes(), false), None, "{ranges}");
+            let message = format!("say;links={ranges};6120c3a920656e64");
+            assert_eq!(parse_command(message.as_bytes()), None, "{ranges}");
         }
     }
 
     #[test]
     fn parses_policy_speech_and_end() {
         assert_eq!(
-            parse(b"Lector;A11y;1;set;auto=0;cursor=0", false),
+            parse_command(b"set;auto=0;cursor=0"),
             Some(ApplicationAccessibilityCommand::Set(
                 ApplicationAccessibilityPolicy {
                     suppress_auto_read: true,
@@ -274,7 +381,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse(b"Lector;A11y;1;say;68c3a96c6c6f", false),
+            parse_command(b"say;68c3a96c6c6f"),
             Some(ApplicationAccessibilityCommand::Speak(
                 ApplicationAccessibilitySpeech {
                     text: "h\u{e9}llo".into(),
@@ -284,7 +391,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse(b"Lector;A11y;1;line;indent=12;696e64656e746564", false),
+            parse_command(b"line;indent=12;696e64656e746564"),
             Some(ApplicationAccessibilityCommand::Speak(
                 ApplicationAccessibilitySpeech {
                     text: "indented".into(),
@@ -294,7 +401,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            parse(b"Lector;A11y;1;end", false),
+            parse_command(b"end"),
             Some(ApplicationAccessibilityCommand::End)
         );
     }
@@ -302,23 +409,20 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_unsafe_messages() {
         for content in [
-            b"lector;A11y;1;end".as_slice(),
-            b"Lector;A11y;2;end",
-            b"Lector;A11y;1;set;auto=0",
-            b"Lector;A11y;1;set;auto=0;auto=1;cursor=0",
-            b"Lector;A11y;1;say;0",
-            b"Lector;A11y;1;say;gg",
-            b"Lector;A11y;1;say;0a",
-            b"Lector;A11y;1;line;indent=;74657874",
-            b"Lector;A11y;1;line;indent=-1;74657874",
-            b"Lector;A11y;1;line;indent=+1;74657874",
-            b"Lector;A11y;1;line;indent=65536;74657874",
-            b"Lector;A11y;1;line;indent=1;0a",
+            b"set;auto=0".as_slice(),
+            b"set;auto=0;auto=1;cursor=0",
+            b"say;0",
+            b"say;gg",
+            b"say;0a",
+            b"line;indent=;74657874",
+            b"line;indent=-1;74657874",
+            b"line;indent=+1;74657874",
+            b"line;indent=65536;74657874",
+            b"line;indent=1;0a",
         ] {
-            assert_eq!(parse(content, false), None, "accepted {content:?}");
+            assert_eq!(parse_command(content), None, "accepted {content:?}");
         }
-        assert_eq!(parse(b"Lector;A11y;1;end", true), None);
-        let oversized = format!("Lector;A11y;1;say;{}", "61".repeat(MAX_SPEECH_BYTES + 1));
-        assert_eq!(parse(oversized.as_bytes(), false), None);
+        let oversized = format!("say;{}", "61".repeat(MAX_SPEECH_BYTES + 1));
+        assert_eq!(parse_command(oversized.as_bytes()), None);
     }
 }

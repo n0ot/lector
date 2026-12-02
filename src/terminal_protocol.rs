@@ -1162,7 +1162,9 @@ impl TerminalEffectPolicy {
             | TerminalEvent::WorkingDirectoryChanged(_)
             | TerminalEvent::ProgressReport { .. } => EffectDisposition::Model,
             TerminalEvent::ClipboardWrite { .. } => EffectDisposition::LocalClipboard,
-            TerminalEvent::Query(_) | TerminalEvent::PtyReply(_) => EffectDisposition::Internal,
+            TerminalEvent::Query(_)
+            | TerminalEvent::PtyReply(_)
+            | TerminalEvent::TerminalContextChanged => EffectDisposition::Internal,
             TerminalEvent::DesktopNotification { .. } | TerminalEvent::UnknownSequence { .. } => {
                 EffectDisposition::Drop
             }

@@ -1288,7 +1288,10 @@ mod tests {
             .expect("first window pane");
         pane.prepare_review_cursor_for_activation();
         pane.set_review_cursor_position((1, 0));
-        pane.process_changes(b"\x1b_Lector;A11y;1;set;auto=0;cursor=0\x1b\\");
+        let token = pane.query_application_accessibility_token();
+        pane.process_changes(format!(
+            "\x1b_Lector;A11y;1;{token};enable\x1b\\\x1b_Lector;A11y;1;{token};set;auto=0;cursor=0\x1b\\"
+        ).as_bytes());
         assert!(
             pane.application_accessibility_policy()
                 .suppress_cursor_tracking
