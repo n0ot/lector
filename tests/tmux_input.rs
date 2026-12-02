@@ -475,6 +475,33 @@ fn tmux_clipboard_paste_uses_the_same_confirmation_and_framing_policy() {
 }
 
 #[test]
+fn tmux_paste_confirmation_cancels_after_an_application_screen_handoff() {
+    let (mut app, mut sr, mut physical) = ready_split_app();
+    app.handle_pty(
+        &mut sr,
+        b"%output %21 \\033[?1049h\\033[?2004h\n",
+        &mut physical,
+    )
+    .unwrap();
+    sr.push_clipboard("first\nsecond".to_owned()).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+
+    app.handle_pty(&mut sr, b"%output %21 \\033[?1049l\n", &mut physical)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\r", &mut Vec::new(), &mut physical)
+        .unwrap();
+
+    assert!(!app.has_overlay());
+    assert!(
+        tick_commands(&mut app, &mut sr, &mut physical).is_empty(),
+        "cancelled paste emitted tmux input commands"
+    );
+}
+
+#[test]
 fn large_bracketed_paste_is_batched_without_quoting_or_command_size_failures() {
     let (mut app, mut sr, mut physical) = ready_split_app();
     let text = "a;'#{pane_id}\nλ".repeat(4096);

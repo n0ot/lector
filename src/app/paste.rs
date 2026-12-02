@@ -51,6 +51,7 @@ impl PhysicalPaste {
 pub(super) struct PasteTarget {
     route: ForwardedInputTarget,
     view_id: ViewId,
+    application_context_epoch: u64,
 }
 
 pub(super) struct PendingPaste {
@@ -73,6 +74,7 @@ impl App {
             PasteTarget {
                 route,
                 view_id: view.view_id(),
+                application_context_epoch: view.application_context_epoch(),
             },
             view.live_screen().bracketed_paste(),
         ))

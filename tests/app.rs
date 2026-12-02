@@ -3143,6 +3143,28 @@ fn paste_rechecks_framing_when_the_live_mode_changes_during_confirmation() {
 }
 
 #[test]
+fn paste_confirmation_cancels_after_a_direct_application_screen_handoff() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+
+    app.handle_pty(&mut sr, b"\x1b[?1049h\x1b[?2004h", &mut term_out)
+        .unwrap();
+    sr.push_clipboard("first\nsecond".to_owned()).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(app.has_overlay());
+
+    app.handle_pty(&mut sr, b"\x1b[?1049l", &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+
+    assert!(!app.has_overlay());
+    assert!(pty_out.is_empty(), "cancelled paste wrote to the PTY");
+}
+
+#[test]
 fn physical_terminal_keeps_paste_framing_through_confirmation() {
     let (mut app, mut sr, _recorder, _clock) = make_app();
     let mut pty_out = Vec::new();
