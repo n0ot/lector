@@ -29,6 +29,7 @@ fn ghostty_only_workflow_preserves_compositor_presentation_and_accessibility_har
     engine.advance(&source).expect("advance source terminal");
     let mut snapshot = engine.normalized_snapshot();
     snapshot.modes.focus_reporting = true;
+    snapshot.modes.bracketed_paste = true;
     let mut scene = Scene::new(geometry);
     scene.effects.title.clone_from(&snapshot.title);
     scene

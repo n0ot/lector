@@ -1,4 +1,4 @@
-use super::*;
+use super::{paste::PasteOutcome, *};
 use crate::{
     lua::automation::{Invocation, REQUEST_FIELD, parse_keys},
     speech::ReaderSpeechEventKind,
@@ -83,6 +83,14 @@ enum LuaWait {
     Ready,
     Reading(ActiveRead),
     Stable(StableWait),
+    Pasting(LuaPasteWait),
+}
+
+struct LuaPasteWait {
+    popup: ViewId,
+    context: LuaViewKey,
+    content: LuaViewContent,
+    outcome: Option<std::result::Result<u64, &'static str>>,
 }
 
 enum LuaWake {
@@ -169,10 +177,37 @@ impl App {
             self.finish_lua_task(sr, &mut task, true)?;
             return Ok(());
         }
+        if let LuaWait::Pasting(wait) = &mut task.wait {
+            let Some(outcome) = wait.outcome.or_else(|| {
+                (!self.view_stack.contains_view_id(wait.popup)).then_some(Err("paste cancelled"))
+            }) else {
+                self.lua_task = Some(task);
+                return Ok(());
+            };
+            if outcome.is_ok() && !self.logical_accessibility_view_is_presented() {
+                self.lua_task = Some(task);
+                return Ok(());
+            }
+            let LuaWait::Pasting(wait) = std::mem::replace(&mut task.wait, LuaWait::Ready) else {
+                unreachable!("Lua task was waiting for paste");
+            };
+            let response = match outcome {
+                Ok(bell_count) => {
+                    self.lua_input_receipt(&mut task, wait.context, wait.content, bell_count)?
+                }
+                Err(message) => {
+                    let response = task.invocation.lua.create_table()?;
+                    response.set("error", message)?;
+                    Value::Table(response)
+                }
+            };
+            return self.resume_lua_task(sr, task, response, pty_out, term_out);
+        }
         let wake_result = match &mut task.wait {
             LuaWait::Ready => Ok(None),
             LuaWait::Reading(read) => self.poll_lua_read(sr, read),
             LuaWait::Stable(wait) => self.poll_lua_stable_wait(wait),
+            LuaWait::Pasting(_) => unreachable!("paste wait was handled above"),
         };
         let wake = match wake_result {
             Ok(wake) => wake,
@@ -257,6 +292,11 @@ impl App {
                 self.lua_task = Some(task);
                 return Ok(false);
             }
+            LuaWait::Pasting(wait) => {
+                task.wait = LuaWait::Pasting(wait);
+                self.lua_task = Some(task);
+                return Ok(false);
+            }
         };
         let response = match response {
             Ok(response) => response,
@@ -279,7 +319,7 @@ impl App {
             } else {
                 wait.timeout_ms
             }),
-            LuaWait::Ready | LuaWait::Reading(_) => None,
+            LuaWait::Ready | LuaWait::Reading(_) | LuaWait::Pasting(_) => None,
         }
     }
 
@@ -406,35 +446,39 @@ impl App {
                     let view = snapshot.key;
                     let content = snapshot.content.clone();
                     self.require_current_lua_view(view)?;
-                    let bytes = if kind == "send_keys" {
-                        parse_keys(&request.get::<String>("keys")?)?
+                    if kind == "send_text" {
+                        let text = request.get::<String>("text")?;
+                        if let Some((target, bracketed)) = self.application_paste_target() {
+                            match self.stage_application_paste(
+                                sr, target, bracketed, text, pty_out, term_out,
+                            )? {
+                                PasteOutcome::Sent => {}
+                                PasteOutcome::Pending(popup) => {
+                                    task.wait = LuaWait::Pasting(LuaPasteWait {
+                                        popup,
+                                        context: view,
+                                        content,
+                                        outcome: None,
+                                    });
+                                    return Ok(true);
+                                }
+                                PasteOutcome::Rejected(message) => {
+                                    let table = task.invocation.lua.create_table()?;
+                                    table.set("error", message)?;
+                                    response = Value::Table(table);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            self.dispatch_to_view(sr, text.as_bytes(), pty_out, term_out)?;
+                        }
                     } else {
-                        request.get::<String>("text")?.into_bytes()
-                    };
-                    self.dispatch_to_view(sr, &bytes, pty_out, term_out)?;
-                    let token = self.next_lua_token();
+                        let bytes = parse_keys(&request.get::<String>("keys")?)?;
+                        self.dispatch_to_view(sr, &bytes, pty_out, term_out)?;
+                    }
                     let context = self.current_lua_view_key()?;
-                    let accessibility_context = AccessibilityContext {
-                        view_id: context.view_id,
-                        screen: context.screen,
-                    };
-                    let quiet_ms = self
-                        .stabilization_profiles
-                        .get(&accessibility_context)
-                        .map_or(DIFF_DELAY, |profile| profile.delay_ms);
-                    task.receipts.insert(
-                        token,
-                        InputReceipt {
-                            token,
-                            context,
-                            content,
-                            bell_count: self.presented_bell_count,
-                            quiet_ms,
-                        },
-                    );
-                    let table = task.invocation.lua.create_table()?;
-                    table.set("receipt", token)?;
-                    response = Value::Table(table);
+                    response =
+                        self.lua_input_receipt(task, context, content, self.presented_bell_count)?;
                 }
                 "wait_for_stable_screen" => {
                     let token: u64 = request.get("receipt")?;
@@ -639,6 +683,46 @@ impl App {
         effects.set("bells", bells)?;
         response.set("effects", effects)?;
         Ok(response)
+    }
+
+    pub(super) fn record_lua_paste_outcome(&mut self, popup: ViewId, error: Option<&'static str>) {
+        if let Some(task) = &mut self.lua_task
+            && let LuaWait::Pasting(wait) = &mut task.wait
+            && wait.popup == popup
+        {
+            wait.outcome = Some(error.map_or(Ok(self.presented_bell_count), Err));
+        }
+    }
+
+    fn lua_input_receipt(
+        &mut self,
+        task: &mut LuaTask,
+        context: LuaViewKey,
+        content: LuaViewContent,
+        bell_count: u64,
+    ) -> Result<Value> {
+        let token = self.next_lua_token();
+        let accessibility_context = AccessibilityContext {
+            view_id: context.view_id,
+            screen: context.screen,
+        };
+        let quiet_ms = self
+            .stabilization_profiles
+            .get(&accessibility_context)
+            .map_or(DIFF_DELAY, |profile| profile.delay_ms);
+        task.receipts.insert(
+            token,
+            InputReceipt {
+                token,
+                context,
+                content,
+                bell_count,
+                quiet_ms,
+            },
+        );
+        let table = task.invocation.lua.create_table()?;
+        table.set("receipt", token)?;
+        Ok(Value::Table(table))
     }
 
     fn current_lua_view_key(&mut self) -> Result<LuaViewKey> {
@@ -919,6 +1003,63 @@ mod tests {
             panic!("Lua task is not reading")
         };
         read.submission.utterance_id.clone()
+    }
+
+    #[test]
+    fn lua_send_text_waits_for_confirmation_and_reports_the_result() {
+        for (key, expected, error) in [
+            (b"\r".as_slice(), b"first\nsecond".as_slice(), None),
+            (b"\x1b[27u", b"".as_slice(), Some("paste cancelled")),
+        ] {
+            let (mut app, mut sr, _spoken, _stops, _invocation) = setup("");
+            let lua = Rc::new(Lua::new());
+            crate::lua::setup_repl(&lua).unwrap();
+            let function: Function = lua
+                .load(
+                    r#"
+                return function()
+                    local ok, result = pcall(function()
+                        return lector.api.view():send_text("first\nsecond")
+                    end)
+                    finished = true
+                    sent = ok
+                    if not ok then failure = result end
+                end
+            "#,
+                )
+                .eval()
+                .unwrap();
+            let invocation = Invocation::new(Rc::clone(&lua), function).unwrap();
+            let mut pty = Vec::new();
+            let mut terminal = Vec::new();
+
+            app.start_lua_invocation(&mut sr, invocation, &mut pty, &mut terminal)
+                .unwrap();
+            assert!(app.has_overlay());
+            assert!(pty.is_empty());
+            assert!(
+                !lua.globals()
+                    .get::<Option<bool>>("finished")
+                    .unwrap()
+                    .unwrap_or(false)
+            );
+
+            app.handle_stdin(&mut sr, key, &mut pty, &mut terminal)
+                .unwrap();
+            app.drive_lua_automation(&mut sr, &mut pty, &mut terminal)
+                .unwrap();
+            assert_eq!(pty, expected);
+            assert!(lua.globals().get::<bool>("finished").unwrap());
+            assert_eq!(lua.globals().get::<bool>("sent").unwrap(), error.is_none());
+            if let Some(message) = error {
+                assert!(
+                    lua.globals()
+                        .get::<String>("failure")
+                        .unwrap()
+                        .contains(message)
+                );
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ fn scene_from_bytes(geometry: TerminalGeometry, bytes: &[u8]) -> (Scene, Present
 
 fn app_presented(mut snapshot: lector::terminal::TerminalSnapshot) -> PresentedScene {
     snapshot.modes.focus_reporting = true;
+    snapshot.modes.bracketed_paste = true;
     let geometry = snapshot.geometry;
     let mut scene = Scene::new(geometry);
     scene.effects.title.clone_from(&snapshot.title);
@@ -490,6 +491,7 @@ fn application_compositor_emits_modeled_bells_once() {
     source.advance(b"bell\x07").expect("advance bell source");
     let mut snapshot = source.normalized_snapshot();
     snapshot.modes.focus_reporting = true;
+    snapshot.modes.bracketed_paste = true;
     let mut scene = Scene::new(geometry);
     scene
         .panes
@@ -559,6 +561,7 @@ fn compositor_harness_restores_hidden_output_across_overlay_and_resize() {
         .expect("resize source model");
     let mut snapshot = source.normalized_snapshot();
     snapshot.modes.focus_reporting = true;
+    snapshot.modes.bracketed_paste = true;
     let mut scene = Scene::new(geometry);
     scene
         .panes

@@ -212,7 +212,10 @@ local response = receipt:wait_for_stable_screen()
 - `view:send_keys(spec)` sends keys written in Neovim's notation. Plain text
   is typed as is. Special keys go in angle brackets: `<Space>`, `<Esc>`,
   `<CR>`, `<Tab>`, `<BS>`, `<C-x>`, and `<lt>` for a literal `<`.
-- `view:send_text(text)` types text exactly as written.
+- `view:send_text(text)` pastes text into a terminal application. It waits
+  for confirmation when the text contains controls such as line breaks, and
+  raises an error if the paste is cancelled or cannot be sent exactly. See
+  [Clipboard](clipboard.md#pasting-control-characters).
 
 Both return a receipt. `receipt:wait_for_stable_screen()` waits until the
 application has finished redrawing, then returns a table:

@@ -5,12 +5,18 @@ And tick:
 Then expect-stdout-contains: effects title
 And expect-pty-stdin: \x1B[?64;22;28c\x1B[8;24;80t\x1B[?997;1n
 
-Scenario: bracketed paste follows the child terminal mode
+Scenario: multiline paste waits for confirmation
 Given pty-stdout: \x1B[?2004h
 When stdin: \x1B[200~hello\nworld\x1B[201~
+Then expect-no-pty-stdin:
+And expect-speak-contains: may execute commands
+
+Scenario: confirmed bracketed paste follows the child terminal mode
+Given pty-stdout: \x1B[?2004h
+When stdin: \x1B[200~hello\nworld\x1B[201~
+And stdin: \r
 Then expect-stdout-contains: \x1B[?2004h
 And expect-pty-stdin: \x1B[200~hello\nworld\x1B[201~
-And expect-speak: pasted
 
 Scenario: mouse click encoding follows child mouse protocol and coordinates
 Given pty-stdout: \x1B[?1000h\x1B[?1006h\x1B[5;8H

@@ -594,6 +594,7 @@ pub struct View {
     presented_history_revision: u64,
     presented_history_basis: PresentedHistoryBasis,
     shared_live_history: Option<Arc<PresentedHistoryDelta>>,
+    application_context_epoch: u64,
     application_transaction_open: bool,
     unpresented_synchronized_output: bool,
     engine: GhosttyEngine,
@@ -694,6 +695,7 @@ impl View {
             presented_history_revision: 0,
             presented_history_basis,
             shared_live_history: None,
+            application_context_epoch: 1,
             application_transaction_open: false,
             unpresented_synchronized_output: false,
             engine,
@@ -879,6 +881,12 @@ impl View {
             // already-captured receipts, but tag this update and every later
             // one with a fresh epoch so evidence cannot cross the boundary.
             self.begin_accessibility_epoch();
+        }
+        if application_context_reset {
+            self.application_context_epoch = self
+                .application_context_epoch
+                .checked_add(1)
+                .expect("view application context epoch exhausted");
         }
         let application_revision = if self.presentation_tracking {
             ViewRevision(self.live_revision.0.saturating_add(1))
@@ -1237,6 +1245,13 @@ impl View {
 
     pub(crate) fn view_id(&self) -> ViewId {
         self.view_id
+    }
+
+    /// Generation of the live terminal application context. Primary/alternate
+    /// screen handoffs and terminal resets advance this even when the view and
+    /// input route stay the same.
+    pub(crate) fn application_context_epoch(&self) -> u64 {
+        self.application_context_epoch
     }
 
     /// Revision which already existed when a screen-relative input intent was

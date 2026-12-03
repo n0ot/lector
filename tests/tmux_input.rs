@@ -375,6 +375,9 @@ fn application_harness_routes_keyboard_paste_focus_mouse_queries_and_latest_size
         &mut physical,
     )
     .unwrap();
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+    app.handle_stdin(&mut sr, b"\r", &mut Vec::new(), &mut physical)
+        .unwrap();
     assert_eq!(
         decode_send_keys(&tick_commands(&mut app, &mut sr, &mut physical), PaneId(21)),
         b"\x1b[200~paste\nwith ; '#{}' and utf8 \xc3\xa9\x1b[201~"
@@ -438,6 +441,67 @@ fn application_harness_routes_keyboard_paste_focus_mouse_queries_and_latest_size
 }
 
 #[test]
+fn tmux_clipboard_paste_uses_the_same_confirmation_and_framing_policy() {
+    let (mut app, mut sr, mut physical) = ready_split_app();
+    app.handle_pty(
+        &mut sr,
+        b"%output %21 \\033]52;c;YQpi\\033\\134\n",
+        &mut physical,
+    )
+    .unwrap();
+
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+    app.handle_stdin(&mut sr, b"\x1b[27u", &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut Vec::new(), &mut physical)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\r", &mut Vec::new(), &mut physical)
+        .unwrap();
+    let commands = tick_commands(&mut app, &mut sr, &mut physical);
+    assert_eq!(
+        decode_send_keys(&commands, PaneId(21)),
+        b"\x1b[200~a\nb\x1b[201~"
+    );
+
+    sr.push_clipboard("a\x1b[201~b".to_owned()).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(!app.has_overlay());
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+}
+
+#[test]
+fn tmux_paste_confirmation_cancels_after_an_application_screen_handoff() {
+    let (mut app, mut sr, mut physical) = ready_split_app();
+    app.handle_pty(
+        &mut sr,
+        b"%output %21 \\033[?1049h\\033[?2004h\n",
+        &mut physical,
+    )
+    .unwrap();
+    sr.push_clipboard("first\nsecond".to_owned()).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[18~", &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+
+    app.handle_pty(&mut sr, b"%output %21 \\033[?1049l\n", &mut physical)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\r", &mut Vec::new(), &mut physical)
+        .unwrap();
+
+    assert!(!app.has_overlay());
+    assert!(
+        tick_commands(&mut app, &mut sr, &mut physical).is_empty(),
+        "cancelled paste emitted tmux input commands"
+    );
+}
+
+#[test]
 fn large_bracketed_paste_is_batched_without_quoting_or_command_size_failures() {
     let (mut app, mut sr, mut physical) = ready_split_app();
     let text = "a;'#{pane_id}\nλ".repeat(4096);
@@ -446,6 +510,9 @@ fn large_bracketed_paste_is_batched_without_quoting_or_command_size_failures() {
     event.extend_from_slice(b"\x1b[201~");
 
     app.handle_stdin(&mut sr, &event, &mut Vec::new(), &mut physical)
+        .unwrap();
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+    app.handle_stdin(&mut sr, b"\r", &mut Vec::new(), &mut physical)
         .unwrap();
     let commands = tick_commands(&mut app, &mut sr, &mut physical);
     assert!(
@@ -824,13 +891,12 @@ fn real_tmux_byte_echo_paste_mouse_resize_and_output_flood_harness() {
     let mut paste_event = b"\x1b[200~".to_vec();
     paste_event.extend_from_slice(paste.as_bytes());
     paste_event.extend_from_slice(b"\x1b[201~");
-    send_real_input(
-        &mut app,
-        &mut sr,
-        writer.as_mut(),
-        &mut physical,
-        &paste_event,
-    );
+    app.handle_stdin(&mut sr, &paste_event, &mut Vec::new(), &mut physical)
+        .unwrap();
+    let commands = write_pending_real_commands(&mut app, &mut sr, writer.as_mut(), &mut physical);
+    assert!(!String::from_utf8_lossy(&commands).contains("send-keys -H"));
+    assert!(app.has_overlay());
+    send_real_input(&mut app, &mut sr, writer.as_mut(), &mut physical, b"\r");
     let paste_hex = paste_event
         .iter()
         .map(|byte| format!("{byte:02x}"))
