@@ -797,17 +797,11 @@ impl App {
         let mut announce_tmux_location = location_changed;
 
         // 2. Queue commands with their replies before synchronizing views.
-        if let Some((pane_id, command, sample_terminal_state)) = bootstrap_retry {
-            self.queue_tmux_bootstrap_capture(
-                connection_id,
-                pane_id,
-                command,
-                false,
-                sample_terminal_state,
-            );
-        }
         if request_resync {
             self.queue_tmux_inventory(connection_id);
+        }
+        if let Some(retry) = bootstrap_retry {
+            self.queue_tmux_bootstrap_capture(connection_id, retry);
         }
         for pane_id in native_copy_mode_panes {
             self.pending_tmux_commands.push_back(PendingTmuxCommand {
@@ -2122,7 +2116,7 @@ impl App {
             .iter()
             .find(|connection| connection.id == connection_id)
             .is_none_or(|connection| connection.capture_line_flags_supported != Some(false));
-        for mut request in requests {
+        for request in requests {
             if let Some(flow) = self
                 .tmux_connections
                 .iter_mut()
@@ -2132,15 +2126,14 @@ impl App {
             {
                 flow.resync_requested = true;
             }
-            if !capture_line_flags && let Some(pane) = topology.pane(request.pane_id) {
-                request.command = crate::tmux_panes::portable_capture_command(pane);
-            }
             self.queue_tmux_bootstrap_capture(
                 connection_id,
-                request.pane_id,
-                request.command,
-                capture_line_flags,
-                topology.bootstrap_samples_terminal_state(),
+                TmuxBootstrapRequest {
+                    pane_id: request.pane_id,
+                    line_flags: capture_line_flags,
+                    sample_terminal_state: topology.bootstrap_samples_terminal_state(),
+                    geometry_retried: false,
+                },
             );
         }
         for pane_id in pane_resync_requests {
@@ -2164,24 +2157,36 @@ impl App {
             })
     }
 
-    fn queue_tmux_bootstrap_capture(
-        &mut self,
-        connection_id: u64,
-        pane_id: crate::tmux_model::PaneId,
-        command: Vec<u8>,
-        line_flags: bool,
-        sample_terminal_state: bool,
-    ) {
+    fn queue_tmux_bootstrap_capture(&mut self, connection_id: u64, request: TmuxBootstrapRequest) {
+        let TmuxBootstrapRequest {
+            pane_id,
+            line_flags,
+            sample_terminal_state,
+            geometry_retried,
+        } = request;
         let (bytes, stage) = if sample_terminal_state {
             (
                 join_tmux_command_sequence(&[
                     crate::tmux_model::pane_capture_metadata_command(pane_id),
                     crate::tmux_panes::pending_escape_capture_command(pane_id),
-                    command,
+                    crate::tmux_panes::bootstrap_screen_capture_command(pane_id, line_flags),
                 ]),
                 BootstrapCaptureStage::TerminalState,
             )
         } else {
+            let Some(pane) = self
+                .tmux_connections
+                .iter()
+                .find(|connection| connection.id == connection_id)
+                .and_then(|connection| connection.topology.pane(pane_id))
+            else {
+                return;
+            };
+            let command = if line_flags {
+                crate::tmux_panes::capture_command(pane)
+            } else {
+                crate::tmux_panes::portable_capture_command(pane)
+            };
             (command, BootstrapCaptureStage::Screen)
         };
         self.pending_tmux_commands.push_back(PendingTmuxCommand {
@@ -2191,6 +2196,7 @@ impl App {
                 pane_id,
                 line_flags,
                 stage,
+                geometry_retried,
                 recovered: Default::default(),
             })],
             kind: PendingTmuxCommandKind::Ordinary,
@@ -3275,10 +3281,12 @@ mod tests {
 
         app.queue_tmux_bootstrap_capture(
             1,
-            PaneId(20),
-            b"capture-pane -p -t %20\n".to_vec(),
-            false,
-            true,
+            TmuxBootstrapRequest {
+                pane_id: PaneId(20),
+                line_flags: false,
+                sample_terminal_state: true,
+                geometry_retried: false,
+            },
         );
         let mut wire = Vec::new();
         app.drain_tmux_commands_for(1, &mut wire).unwrap();
@@ -3301,11 +3309,103 @@ mod tests {
         .unwrap();
         assert!(app.waiting_tmux_bootstraps.is_empty());
         app.drain_tmux_commands_for(1, &mut wire).unwrap();
-        assert!(wire.ends_with(b"capture-pane -p -t %20\n"));
+        assert!(
+            wire.ends_with(&crate::tmux_panes::bootstrap_screen_capture_command(
+                PaneId(20),
+                false
+            ))
+        );
         assert_eq!(
             app.debug_tmux_expected_reply_count(1),
             Some(TMUX_EXPECTED_REPLY_LIMIT)
         );
+    }
+
+    #[test]
+    fn bootstrap_retries_mismatched_geometry_once_then_uses_buffered_output() {
+        let stack = views::ViewStack::new(Box::new(views::PtyView::new(4, 10)));
+        let mut app = App::new(stack).unwrap();
+        let mut sr = ScreenReader::new(Speech::silent());
+        let mut physical = Vec::new();
+        app.start_tmux_connection(&mut sr, 1, GatewayOrigin::Direct, &mut physical)
+            .unwrap();
+        let connection = &mut app.tmux_connections[0];
+        connection.initial_command_seen = true;
+        connection.has_inventory = true;
+        connection
+            .topology
+            .replace_inventory(&[
+                b"S\t$1\twork".to_vec(),
+                b"W\t$1\t@10\t1\t1\tb25f,10x4,0,0,20\tb25f,10x4,0,0,20\t*\tactive".to_vec(),
+                b"P\tstatus\t@10\t%20\t1\t1\t0\t0\t10\t4\t0\tactive".to_vec(),
+                b"A\t$1".to_vec(),
+            ])
+            .unwrap();
+        app.sync_tmux_panes(1).unwrap();
+        app.pending_tmux_commands.clear();
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Output {
+                pane_id: 20,
+                bytes: b"sample\x1b_Lector;A11y;1;query;1\x1b\\".to_vec(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+
+        for geometry_retried in [false, true] {
+            app.tmux_connections[0]
+                .expected_replies
+                .push_back(ExpectedTmuxReply::Bootstrap(PendingTmuxBootstrap {
+                    pane_id: PaneId(20),
+                    line_flags: false,
+                    stage: BootstrapCaptureStage::TerminalState,
+                    geometry_retried,
+                    recovered: Default::default(),
+                }));
+            for (index, output) in [
+                vec![b"R\t%20\t0\t0\t20\t4\t0\t0\t0\t1\t\t0\t0\t0".to_vec()],
+                Vec::new(),
+                Vec::new(),
+                vec![b"discard".to_vec()],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                app.process_tmux_control(
+                    &mut sr,
+                    1,
+                    ControlEvent::Command {
+                        timestamp: 1,
+                        number: index as u64,
+                        flags: 1,
+                        status: CommandStatus::Success,
+                        output,
+                    },
+                    &mut physical,
+                )
+                .unwrap();
+            }
+            let pending_bootstrap = app.pending_tmux_commands.iter().any(|command| {
+                matches!(
+                    command.expected_replies.as_slice(),
+                    [ExpectedTmuxReply::Bootstrap(capture)] if capture.geometry_retried
+                )
+            });
+            assert_eq!(pending_bootstrap, !geometry_retried);
+            let capability_replies = app
+                .pending_tmux_commands
+                .iter()
+                .flat_map(|command| {
+                    crate::application_accessibility::capability_replies(&command.bytes)
+                })
+                .count();
+            assert_eq!(capability_replies, usize::from(geometry_retried));
+            app.pending_tmux_commands.clear();
+        }
+        let contents = app.debug_tmux_pane_contents(1, 20).unwrap();
+        assert!(contents.starts_with("sample"), "{contents:?}");
     }
 
     #[test]

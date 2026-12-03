@@ -1435,6 +1435,7 @@ struct PendingTmuxPaneCapture {
 enum BootstrapCaptureStage {
     TerminalState,
     PendingEscape,
+    ScreenSelector,
     Screen,
 }
 
@@ -1443,7 +1444,15 @@ struct PendingTmuxBootstrap {
     pane_id: crate::tmux_model::PaneId,
     line_flags: bool,
     stage: BootstrapCaptureStage,
+    geometry_retried: bool,
     recovered: crate::tmux_panes::BootstrapTerminalState,
+}
+
+struct TmuxBootstrapRequest {
+    pane_id: crate::tmux_model::PaneId,
+    line_flags: bool,
+    sample_terminal_state: bool,
+    geometry_retried: bool,
 }
 
 enum TmuxPaneResyncResult {
@@ -1519,7 +1528,7 @@ struct TmuxControlStep {
         crate::tmux_control::CommandStatus,
         Vec<Vec<u8>>,
     )>,
-    bootstrap_retry: Option<(crate::tmux_model::PaneId, Vec<u8>, bool)>,
+    bootstrap_retry: Option<TmuxBootstrapRequest>,
     bootstrap_status_sampled: Option<crate::tmux_model::PaneId>,
     pane_resync_probe: Option<crate::tmux_model::PaneCaptureMetadata>,
     pane_resync_request: Option<crate::tmux_model::PaneId>,
@@ -1707,6 +1716,9 @@ impl TmuxConnectionState {
                                 BootstrapCaptureStage::PendingEscape => {
                                     capture.recovered.pending_escape =
                                         join_tmux_command_output(&output);
+                                    capture.stage = BootstrapCaptureStage::ScreenSelector;
+                                }
+                                BootstrapCaptureStage::ScreenSelector => {
                                     capture.stage = BootstrapCaptureStage::Screen;
                                 }
                                 BootstrapCaptureStage::Screen => unreachable!(),
@@ -1718,19 +1730,45 @@ impl TmuxConnectionState {
                                 .push_front(ExpectedTmuxReply::Bootstrap(capture));
                         } else if capture.line_flags
                             && Self::tmux_capture_line_flags_unsupported(status, &output)
-                            && let Some(pane) = connection.topology.pane(pane_id)
+                            && connection.topology.pane(pane_id).is_some()
                         {
                             connection.capture_line_flags_supported = Some(false);
-                            step.bootstrap_retry = Some((
+                            step.bootstrap_retry = Some(TmuxBootstrapRequest {
                                 pane_id,
-                                crate::tmux_panes::portable_capture_command(pane),
-                                connection.topology.bootstrap_samples_terminal_state(),
-                            ));
-                        } else {
-                            // tmux can reject the entire group with one error
-                            // reply. There are no later replies to correlate.
+                                line_flags: false,
+                                sample_terminal_state: connection
+                                    .topology
+                                    .bootstrap_samples_terminal_state(),
+                                geometry_retried: capture.geometry_retried,
+                            });
+                        } else if connection.topology.pane(pane_id).is_some() {
+                            // A parse error can abort the rest of the batch.
                             if capture.line_flags && status == CommandStatus::Success {
                                 connection.capture_line_flags_supported = Some(true);
+                            }
+                            let mut status = status;
+                            if status == CommandStatus::Success
+                                && let Some(metadata) = &capture.recovered.metadata
+                            {
+                                if connection.topology.capture_matches_pane_layout(metadata) {
+                                    // A layout notification can arrive before the corresponding
+                                    // inventory. Keep reconciliation at the accepted capture size.
+                                    step.sync_topology =
+                                        connection.topology.update_pane_capture_size(metadata);
+                                } else if !capture.geometry_retried {
+                                    step.request_resync = true;
+                                    step.bootstrap_retry = Some(TmuxBootstrapRequest {
+                                        pane_id,
+                                        line_flags: capture.line_flags,
+                                        sample_terminal_state: true,
+                                        geometry_retried: true,
+                                    });
+                                    return Ok(Some(step));
+                                } else {
+                                    // We still have no layout for these cells. Publish only the
+                                    // live output buffered during bootstrap.
+                                    status = CommandStatus::Error;
+                                }
                             }
                             step.bootstrap_reply = Some((capture, status, output));
                         }

@@ -476,6 +476,31 @@ impl TmuxTopology {
         }
     }
 
+    pub(crate) fn capture_matches_pane_layout(&self, metadata: &PaneCaptureMetadata) -> bool {
+        let Some(pane) = self.pane(metadata.pane_id) else {
+            return false;
+        };
+        let size_in_layout = |layout: &str| {
+            let layout = crate::tmux_panes::TmuxLayout::parse(layout).ok()?;
+            let pane = layout.pane(metadata.pane_id)?;
+            Some((u32::from(pane.cols), u32::from(pane.rows)))
+        };
+        let size = self.window(pane.window_id).and_then(|window| {
+            size_in_layout(&window.visible_layout).or_else(|| size_in_layout(&window.layout))
+        });
+        size.unwrap_or((pane.width, pane.height)) == (metadata.width, metadata.height)
+    }
+
+    pub(crate) fn update_pane_capture_size(&mut self, metadata: &PaneCaptureMetadata) -> bool {
+        let Some(pane) = self.panes.get_mut(&metadata.pane_id) else {
+            return false;
+        };
+        let changed = (pane.width, pane.height) != (metadata.width, metadata.height);
+        pane.width = metadata.width;
+        pane.height = metadata.height;
+        changed
+    }
+
     pub fn update_pane_capture_metadata(
         &mut self,
         metadata: &PaneCaptureMetadata,
