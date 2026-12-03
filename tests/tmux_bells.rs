@@ -8,10 +8,9 @@ use lector::{
     tmux_model::{INVENTORY_REPLY_COUNT, PaneId, SessionId, WindowId},
     views,
 };
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     cell::{Cell, RefCell},
-    io::{Read, Write},
+    io::Write,
     path::PathBuf,
     rc::Rc,
     sync::mpsc,
@@ -133,6 +132,8 @@ struct BootstrapSample<'a> {
     name: &'a str,
     message: &'a str,
     pending_escape: &'a [u8],
+    cursor_x: u32,
+    width: Option<u32>,
 }
 
 fn add_connection_with_bootstrap_sample(
@@ -142,7 +143,7 @@ fn add_connection_with_bootstrap_sample(
     connection_id: u64,
     pending_records: &[Vec<u8>],
     reports_after_sample: &[(u64, &str)],
-    captured_status: Option<BootstrapSample<'_>>,
+    captured_sample: Option<BootstrapSample<'_>>,
 ) -> TmuxGatewayRouter {
     let mut router = TmuxGatewayRouter::with_first_connection_id(connection_id);
     feed(
@@ -187,7 +188,7 @@ fn add_connection_with_bootstrap_sample(
         .unwrap();
     for pane_id in [20, 21, 22, 23] {
         assert!(
-            String::from_utf8_lossy(&commands).contains(&format!("-t %{pane_id}\n")),
+            String::from_utf8_lossy(&commands).contains(&format!("if-shell -F -t %{pane_id} ")),
             "missing pane %{pane_id} capture in {:?}",
             String::from_utf8_lossy(&commands)
         );
@@ -202,25 +203,31 @@ fn add_connection_with_bootstrap_sample(
         "each bootstrap sequence must occupy one bounded reply slot"
     );
     for (index, command) in commands.lines().enumerate() {
-        let (_, target) = command.rsplit_once("-t %").expect("capture target");
+        let (_, selector) = command
+            .rsplit_once("if-shell -F -t %")
+            .expect("capture selector");
+        let (target, _) = selector.split_once(' ').expect("capture target");
         let pane_id: u64 = target.parse().unwrap();
-        let pending = captured_status
+        let pending = captured_sample
             .as_ref()
             .filter(|sample| sample.pane == pane_id);
-        let sample = pending.map_or_else(
-            || format!("T\t%{pane_id}\t\t"),
-            |sample| {
-                format!(
-                    "T\t%{pane_id}\t{}\t{}\t{}",
-                    sample.state, sample.name, sample.message
-                )
-            },
+        let (state, name, message, cursor_x) = pending.map_or(("", "", "", 0), |sample| {
+            (sample.state, sample.name, sample.message, sample.cursor_x)
+        });
+        let (left, width) = match pane_id {
+            20 => (0, 40),
+            23 => (41, 39),
+            _ => (0, 80),
+        };
+        let width = pending.and_then(|sample| sample.width).unwrap_or(width);
+        let sample = format!(
+            "R\tprogram-status\t{state}\t{name}\t{message}\t%{pane_id}\t{left}\t0\t{width}\t24\t0\t{cursor_x}\t0\t1\t\t0\t0\t0"
         );
         feed(
             app,
             sr,
             &mut router,
-            &reply(30 + index * 3, &[sample.into_bytes()]),
+            &reply(30 + index * 4, &[sample.into_bytes()]),
             physical,
         );
         for &(target, report) in reports_after_sample
@@ -237,14 +244,15 @@ fn add_connection_with_bootstrap_sample(
             app,
             sr,
             &mut router,
-            &reply(31 + index * 3, &pending_escape),
+            &reply(31 + index * 4, &pending_escape),
             physical,
         );
+        feed(app, sr, &mut router, &reply(32 + index * 4, &[]), physical);
         feed(
             app,
             sr,
             &mut router,
-            &reply(32 + index * 3, &[format!("ready-{pane_id}").into_bytes()]),
+            &reply(33 + index * 4, &[format!("ready-{pane_id}").into_bytes()]),
             physical,
         );
     }
@@ -816,7 +824,6 @@ fn real_tmux_ignores_background_activity_and_reports_pane_bells() {
         &[
             "-f",
             "/dev/null",
-            "-CC",
             "new-session",
             "-s",
             &session,
@@ -1452,6 +1459,8 @@ fn pending_status_bootstrap_keeps_order_and_corroborated_live_details_silently()
                 name: "Sample",
                 message,
                 pending_escape: &[],
+                cursor_x: 0,
+                width: None,
             }),
         );
         assert!(
@@ -1512,6 +1521,76 @@ fn pending_bootstrap_replays_older_output_first_when_a_pane_becomes_visible() {
 }
 
 #[test]
+fn tmux_bootstrap_applies_incremental_output_at_the_capture_cursor() {
+    let (mut app, mut sr, _, _, mut physical) = make_app(false);
+    let mut router = add_connection_with_bootstrap_sample(
+        &mut app,
+        &mut sr,
+        &mut physical,
+        1,
+        &[pane_output(20, "ready-20")],
+        &[],
+        Some(BootstrapSample {
+            pane: 20,
+            state: "",
+            name: "",
+            message: "",
+            pending_escape: &[],
+            cursor_x: 8,
+            width: None,
+        }),
+    );
+    feed(
+        &mut app,
+        &mut sr,
+        &mut router,
+        &pane_output(20, " done"),
+        &mut physical,
+    );
+    assert!(
+        app.debug_tmux_pane_contents(1, 20)
+            .unwrap()
+            .contains("ready-20 done")
+    );
+}
+
+#[test]
+fn tmux_bootstrap_follows_a_layout_notification_that_precedes_pane_inventory() {
+    let (mut app, mut sr, _, _, mut physical) = make_app(false);
+    let resized = "b25f,96x24,0,0{56x24,0,0,20,39x24,57,0,23}";
+    let mut router = add_connection_with_bootstrap_sample(
+        &mut app,
+        &mut sr,
+        &mut physical,
+        1,
+        &[format!("%layout-change @10 {resized} {resized} *\n").into_bytes()],
+        &[],
+        Some(BootstrapSample {
+            pane: 20,
+            state: "",
+            name: "",
+            message: "",
+            pending_escape: &[],
+            cursor_x: 48,
+            width: Some(56),
+        }),
+    );
+    feed(
+        &mut app,
+        &mut sr,
+        &mut router,
+        &pane_output(20, "after"),
+        &mut physical,
+    );
+
+    let contents = app.debug_tmux_pane_contents(1, 20).unwrap();
+    assert_eq!(contents.find("after"), Some(48), "{contents:?}");
+    assert!(contents.starts_with("ready-20"), "{contents:?}");
+    let scene = app.composed_scene().unwrap();
+    assert_eq!(scene.panes[1].snapshot.geometry.cols, 56);
+}
+
+#[test]
 fn tmux_bootstrap_uses_the_capture_time_status_after_buffered_transitions() {
     let (mut app, mut sr, recorder, _clock, mut physical) = make_app(false);
     let working = "\\033]7501;state=working:app=Fixture\\033\\134";
@@ -1529,6 +1608,8 @@ fn tmux_bootstrap_uses_the_capture_time_status_after_buffered_transitions() {
             name: "Fixture",
             message: "",
             pending_escape: &[],
+            cursor_x: 0,
+            width: None,
         }),
     );
     assert!(
@@ -1566,6 +1647,8 @@ fn tmux_bootstrap_resumes_a_program_report_split_at_capture() {
             name: "Fixture",
             message: "",
             pending_escape: b"\x1b]7501;app=Fixture:state=bloc",
+            cursor_x: 0,
+            width: None,
         }),
     );
     recorder.clear();
@@ -1587,44 +1670,18 @@ struct RealTmuxClient {
     physical: Vec<u8>,
     writer: Box<dyn Write + Send>,
     receiver: mpsc::Receiver<Vec<u8>>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: std::process::Child,
     reader: Option<thread::JoinHandle<()>>,
-    _master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
 impl RealTmuxClient {
     fn start(socket: &std::path::Path, args: &[&str]) -> Self {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut command = CommandBuilder::new("tmux");
-        command.args(["-S", socket.to_str().unwrap()]);
-        command.args(args);
-        command.env("TERM", "xterm-256color");
-        command.env_remove("TMUX");
-        command.env_remove("TMUX_PANE");
-        let child = pair.slave.spawn_command(command).unwrap();
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) if sender.send(buffer[..count].to_vec()).is_err() => break,
-                    Ok(_) => {}
-                    Err(error) if error.raw_os_error() == Some(5) => break,
-                    Err(error) => panic!("read control PTY: {error}"),
-                }
-            }
-        });
+        let super::RealTmuxControlStream {
+            child,
+            writer,
+            receiver,
+            reader,
+        } = super::spawn_real_tmux_control_stream(socket, args);
         let recorder = Recorder::default();
         let stack = views::ViewStack::new(Box::new(views::PtyView::new(24, 80)));
         Self {
@@ -1636,12 +1693,11 @@ impl RealTmuxClient {
             receiver,
             child,
             reader: Some(reader),
-            _master: pair.master,
         }
     }
 
     fn attach(socket: &std::path::Path, session: &str) -> Self {
-        Self::start(socket, &["-CC", "attach", "-t", session])
+        Self::start(socket, &["attach", "-t", session])
     }
 
     fn drive(&mut self, case: &str, done: impl FnMut(&mut App) -> bool) {

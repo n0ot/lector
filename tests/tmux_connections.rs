@@ -3,10 +3,9 @@ use lector::{
     terminal::GhosttyEngine, tmux_gateway::TmuxGatewayRouter, tmux_model::INVENTORY_REPLY_COUNT,
     views,
 };
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     cell::RefCell,
-    io::{Read, Write},
+    io::Write,
     path::PathBuf,
     rc::Rc,
     sync::mpsc,
@@ -1202,9 +1201,8 @@ struct RealTransport {
     router: TmuxGatewayRouter,
     receiver: mpsc::Receiver<Vec<u8>>,
     writer: Box<dyn Write + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: std::process::Child,
     read_thread: Option<thread::JoinHandle<()>>,
-    _master: Box<dyn MasterPty + Send>,
     server: DisposableServer,
 }
 
@@ -1220,62 +1218,36 @@ impl RealTransport {
             "multi-{connection_id}-{}-{unique}.sock",
             std::process::id()
         ));
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut command = CommandBuilder::new("tmux");
         let child_program = format!(
             "/usr/bin/perl -e '$|=1; system q(stty raw -echo); print q({text}); \
              while (sysread(STDIN,$c,1)) {{ print $c; }}'"
         );
-        command.args([
-            "-S",
-            socket.to_str().unwrap(),
-            "-f",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/tmux-prefix.conf"
-            ),
-            "-CC",
-            "new-session",
-            "-s",
-            name,
-            &child_program,
-        ]);
-        command.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(command).unwrap();
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let read_thread = thread::spawn(move || {
-            let mut buffer = [0_u8; 4096];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        if sender.send(buffer[..count].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.raw_os_error() == Some(5) => break,
-                    Err(error) => panic!("read multi-connection tmux PTY: {error}"),
-                }
-            }
-        });
+        let super::RealTmuxControlStream {
+            child,
+            writer,
+            receiver,
+            reader,
+        } = super::spawn_real_tmux_control_stream(
+            &socket,
+            &[
+                "-f",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/tmux-prefix.conf"
+                ),
+                "new-session",
+                "-s",
+                name,
+                &child_program,
+            ],
+        );
         Self {
             connection_id,
             router: TmuxGatewayRouter::with_first_connection_id(connection_id),
             receiver,
             writer,
             child,
-            read_thread: Some(read_thread),
-            _master: pair.master,
+            read_thread: Some(reader),
             server: DisposableServer { socket },
         }
     }
