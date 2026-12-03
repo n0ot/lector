@@ -69,10 +69,16 @@ lector.o.speech.voice = "voice-id"
   [Lua REPL](scripting.md#lua-repl):
 
   ```lua
-  for _, v in ipairs(lector.o.speech.voices) do
+  for _, v in ipairs(lector.o.speech.voices or {}) do
     print(v.id, v.name, v.language, v.gender)
   end
   ```
+
+Lector applies a configured voice before the first announcement. The speech
+worker then loads voice metadata during quiet periods. After startup or a
+speech-server change, `speech.voices` and `speech.voice` can briefly be `nil`
+while the worker fills the cache. To change voices interactively on a server
+that lists voices, wait for the list to load.
 
 Not every engine supports every setting. If the engine cannot report a
 setting, reading it gives `nil`. Assigning a setting the engine does not

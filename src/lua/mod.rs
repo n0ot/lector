@@ -801,6 +801,7 @@ mod tests {
                 voice: Some(current.clone()),
                 voice_status: CapabilityStatus::Supported,
                 voice_selection_status: CapabilityStatus::Supported,
+                voice_list_pending: false,
                 voices: Some(vec![current, voice("voice-b", "Voice B")]),
             },
             rates: Rc::clone(&rates),

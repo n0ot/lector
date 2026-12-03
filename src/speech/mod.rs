@@ -69,6 +69,8 @@ pub struct OptionState {
     pub voice_status: CapabilityStatus,
     pub voice_selection_status: CapabilityStatus,
     pub voices: Option<Vec<VoiceInfo>>,
+    /// The host offers a voice list that has not finished loading yet.
+    pub voice_list_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -878,6 +880,11 @@ impl Speech {
         let state = self.driver.option_state();
         if state.voice_selection_status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
+        }
+        if state.voice_list_pending {
+            return Err(Error::Driver(anyhow::anyhow!(
+                "speech voice list is loading; retry voice selection once it is available"
+            )));
         }
         if let Some(voices) = state.voices
             && !voices.iter().any(|voice| voice.id == voice_id)
