@@ -24,7 +24,7 @@ return.
 | Initial command | None; return before App effects | Must not pop an expected reply |
 | Inventory reply | Drain, retry, terminal failure, or publish | Publication carries removed panes/windows, native copy-mode panes, topology synchronization/rendering, location/session changes, and possibly a flow-control warning |
 | Flow policy / verification | None | Connection acceptance/retention state only |
-| Bootstrap reply | Status sample boundary, portable retry, layout refresh and one recapture, or bootstrap application | The selected capture uses live tmux screen state. A repeated layout mismatch applies buffered output. Application can request render, location announcement and resume |
+| Bootstrap reply | Status sample boundary, capability retry, layout refresh, or bootstrap application | tmux selects the live screen. A geometry retry waits for inventory to settle. A repeated mismatch applies buffered output |
 | Resync probe | Capture batch or failure | Probe stores capture metadata; failure discards it |
 | Resync continue / capture / pending escape | None | Mutate the pending capture; failed continue poisons the later snapshot |
 | Resync verify | Success, raced, or failure (exclusive) | Success updates topology metadata; application can later request rendering and resume |

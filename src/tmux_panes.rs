@@ -1485,15 +1485,26 @@ fn dimension(value: u32) -> u16 {
     u16::try_from(value).unwrap_or(u16::MAX).max(1)
 }
 
-pub(crate) fn bootstrap_screen_capture_command(pane_id: PaneId, line_flags: bool) -> Vec<u8> {
+pub(crate) fn bootstrap_screen_capture_command(
+    pane_id: PaneId,
+    line_flags: bool,
+    selects_mode: bool,
+) -> Vec<u8> {
     let pane_id = pane_id.0;
     let flags = if line_flags { "-F " } else { "" };
     // Expand history start against the live base screen. Quoting the mode
     // command lets older tmux versions parse it only when it is selected.
-    format!(
-        "if-shell -F -t %{pane_id} '#{{pane_in_mode}}' 'capture-pane -M -p -e {flags}-J -t %{pane_id}' \"capture-pane -p -e {flags}-J -S '#{{?alternate_on,0,-#{{history_size}}}}' -t %{pane_id}\"\n"
-    )
-    .into_bytes()
+    let base = format!(
+        "capture-pane -p -e {flags}-J -S '#{{?alternate_on,0,-#{{history_size}}}}' -t %{pane_id}"
+    );
+    let command = if selects_mode {
+        format!(
+            "if-shell -F -t %{pane_id} '#{{pane_in_mode}}' 'capture-pane -M -p -e {flags}-J -t %{pane_id}' \"{base}\"\n"
+        )
+    } else {
+        format!("{base}\n")
+    };
+    command.into_bytes()
 }
 
 pub fn capture_command(pane: &Pane) -> Vec<u8> {
