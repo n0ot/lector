@@ -133,6 +133,7 @@ struct BootstrapSample<'a> {
     name: &'a str,
     message: &'a str,
     pending_escape: &'a [u8],
+    cursor_x: u32,
 }
 
 fn add_connection_with_bootstrap_sample(
@@ -142,7 +143,7 @@ fn add_connection_with_bootstrap_sample(
     connection_id: u64,
     pending_records: &[Vec<u8>],
     reports_after_sample: &[(u64, &str)],
-    captured_status: Option<BootstrapSample<'_>>,
+    captured_sample: Option<BootstrapSample<'_>>,
 ) -> TmuxGatewayRouter {
     let mut router = TmuxGatewayRouter::with_first_connection_id(connection_id);
     feed(
@@ -204,17 +205,19 @@ fn add_connection_with_bootstrap_sample(
     for (index, command) in commands.lines().enumerate() {
         let (_, target) = command.rsplit_once("-t %").expect("capture target");
         let pane_id: u64 = target.parse().unwrap();
-        let pending = captured_status
+        let pending = captured_sample
             .as_ref()
             .filter(|sample| sample.pane == pane_id);
-        let sample = pending.map_or_else(
-            || format!("T\t%{pane_id}\t\t"),
-            |sample| {
-                format!(
-                    "T\t%{pane_id}\t{}\t{}\t{}",
-                    sample.state, sample.name, sample.message
-                )
-            },
+        let (state, name, message, cursor_x) = pending.map_or(("", "", "", 0), |sample| {
+            (sample.state, sample.name, sample.message, sample.cursor_x)
+        });
+        let (left, width) = match pane_id {
+            20 => (0, 40),
+            23 => (41, 39),
+            _ => (0, 80),
+        };
+        let sample = format!(
+            "R\tprogram-status\t{state}\t{name}\t{message}\t%{pane_id}\t{left}\t0\t{width}\t24\t0\t{cursor_x}\t0\t1\t\t0\t0\t0"
         );
         feed(
             app,
@@ -1452,6 +1455,7 @@ fn pending_status_bootstrap_keeps_order_and_corroborated_live_details_silently()
                 name: "Sample",
                 message,
                 pending_escape: &[],
+                cursor_x: 0,
             }),
         );
         assert!(
@@ -1512,6 +1516,39 @@ fn pending_bootstrap_replays_older_output_first_when_a_pane_becomes_visible() {
 }
 
 #[test]
+fn tmux_bootstrap_applies_incremental_output_at_the_capture_cursor() {
+    let (mut app, mut sr, _, _, mut physical) = make_app(false);
+    let mut router = add_connection_with_bootstrap_sample(
+        &mut app,
+        &mut sr,
+        &mut physical,
+        1,
+        &[pane_output(20, "ready-20")],
+        &[],
+        Some(BootstrapSample {
+            pane: 20,
+            state: "",
+            name: "",
+            message: "",
+            pending_escape: &[],
+            cursor_x: 8,
+        }),
+    );
+    feed(
+        &mut app,
+        &mut sr,
+        &mut router,
+        &pane_output(20, " done"),
+        &mut physical,
+    );
+    assert!(
+        app.debug_tmux_pane_contents(1, 20)
+            .unwrap()
+            .contains("ready-20 done")
+    );
+}
+
+#[test]
 fn tmux_bootstrap_uses_the_capture_time_status_after_buffered_transitions() {
     let (mut app, mut sr, recorder, _clock, mut physical) = make_app(false);
     let working = "\\033]7501;state=working:app=Fixture\\033\\134";
@@ -1529,6 +1566,7 @@ fn tmux_bootstrap_uses_the_capture_time_status_after_buffered_transitions() {
             name: "Fixture",
             message: "",
             pending_escape: &[],
+            cursor_x: 0,
         }),
     );
     assert!(
@@ -1566,6 +1604,7 @@ fn tmux_bootstrap_resumes_a_program_report_split_at_capture() {
             name: "Fixture",
             message: "",
             pending_escape: b"\x1b]7501;app=Fixture:state=bloc",
+            cursor_x: 0,
         }),
     );
     recorder.clear();

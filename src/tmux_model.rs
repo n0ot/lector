@@ -238,7 +238,7 @@ pub struct TmuxTopology {
     internal_window_links: BTreeSet<(SessionId, u32, WindowId)>,
     // The current inventory format correlates a status sample with each
     // bootstrap capture. Legacy control recordings omit the format marker.
-    bootstrap_samples_program_status: bool,
+    bootstrap_samples_terminal_state: bool,
     needs_resync: bool,
 }
 
@@ -258,13 +258,13 @@ impl TmuxTopology {
             bindings: BTreeMap::new(),
             key_tables: BTreeMap::new(),
             internal_window_links: BTreeSet::new(),
-            bootstrap_samples_program_status: false,
+            bootstrap_samples_terminal_state: false,
             needs_resync: false,
         }
     }
 
-    pub(crate) fn bootstrap_samples_program_status(&self) -> bool {
-        self.bootstrap_samples_program_status
+    pub(crate) fn bootstrap_samples_terminal_state(&self) -> bool {
+        self.bootstrap_samples_terminal_state
     }
 
     #[must_use]
@@ -777,7 +777,7 @@ impl TmuxTopology {
     fn inventory_pane(&mut self, line: &[u8]) -> Result<(), TopologyError> {
         let canonical;
         let line = if let Some(body) = line.strip_prefix(b"P\tstatus\t") {
-            self.bootstrap_samples_program_status = true;
+            self.bootstrap_samples_terminal_state = true;
             canonical = [b"P\t", body].concat();
             &canonical
         } else {
@@ -1291,29 +1291,6 @@ fn boolean(bytes: &[u8], field: &'static str) -> Result<bool, TopologyError> {
 fn parse_cursor_shape(bytes: &[u8]) -> Result<String, TopologyError> {
     let shape = text(bytes, "cursor shape")?;
     Ok(if shape.is_empty() { "default" } else { shape }.to_owned())
-}
-
-pub(crate) fn pane_program_status_command(pane_id: PaneId) -> Vec<u8> {
-    format!(
-        "display-message -p -t %{} -F 'T\t#{{pane_id}}\t#{{pane_program_state}}\t#{{pane_program_name}}\t#{{pane_program_message}}'\n",
-        pane_id.0
-    )
-    .into_bytes()
-}
-
-pub(crate) fn parse_pane_program_status(
-    line: &[u8],
-    expected_pane_id: PaneId,
-) -> Option<ProgramStatus> {
-    let mut fields = line.splitn(5, |byte| *byte == b'\t');
-    if fields.next()? != b"T" || parse_pane_id(fields.next()?).ok()? != expected_pane_id {
-        return None;
-    }
-    recovered_program_status(
-        fields.next()?,
-        fields.next()?,
-        fields.next().unwrap_or_default(),
-    )
 }
 
 #[must_use]

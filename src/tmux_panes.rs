@@ -486,7 +486,7 @@ pub struct BootstrapRequest {
 
 #[derive(Clone, Default)]
 pub(crate) struct BootstrapTerminalState {
-    pub program_status: Option<crate::program_status::ProgramStatus>,
+    pub metadata: Option<PaneCaptureMetadata>,
     pub pending_escape: Vec<u8>,
 }
 
@@ -826,7 +826,7 @@ impl TmuxPaneSet {
         status: CommandStatus,
         output: &[Vec<u8>],
         line_flags: bool,
-        recovered: BootstrapTerminalState,
+        mut recovered: BootstrapTerminalState,
         now_ms: u128,
     ) -> Result<Vec<u8>, TmuxPaneError> {
         let state = self
@@ -843,7 +843,10 @@ impl TmuxPaneSet {
         let effects = BootstrapOutput {
             before_sample,
             after_sample,
-            sample: recovered.program_status,
+            sample: recovered
+                .metadata
+                .as_mut()
+                .and_then(|metadata| metadata.program_status.take()),
         };
         if status == CommandStatus::Error {
             state.bootstrapped = true;
@@ -876,21 +879,34 @@ impl TmuxPaneSet {
             program_status = std::mem::take(shadow.program_status_mut());
             Some(shadow)
         };
-        let bytes = reconstruction_bytes(
+        view.process_changes(&capture_screen_bytes(
             state.metadata.alternate_on,
-            state.metadata.cursor_x,
-            state.metadata.cursor_y,
-            state.metadata.cursor_visible,
-            &state.metadata.cursor_shape,
-            CaptureOutput {
-                lines: output,
-                pending_escape: &[],
-                line_flags,
-            },
-        );
-        view.process_changes(&bytes);
+            output,
+            line_flags,
+        ));
         let replay_buffered =
             !view.screen().has_visible_non_whitespace_content() && !buffered.is_empty();
+        // The sampled cursor belongs to the captured cells. When falling back
+        // to buffered output, keep the cursor used for replay instead.
+        let (cursor_x, cursor_y, cursor_visible, cursor_shape) =
+            if let Some(metadata) = recovered.metadata.as_ref().filter(|_| !replay_buffered) {
+                (
+                    metadata.cursor_x,
+                    metadata.cursor_y,
+                    metadata.cursor_visible,
+                    metadata.cursor_shape.as_str(),
+                )
+            } else {
+                (
+                    state.metadata.cursor_x,
+                    state.metadata.cursor_y,
+                    state.metadata.cursor_visible,
+                    state.metadata.cursor_shape.as_str(),
+                )
+            };
+        let mut bytes = Vec::new();
+        append_capture_cursor(&mut bytes, cursor_x, cursor_y, cursor_visible, cursor_shape);
+        view.process_changes(&bytes);
         if replay_buffered {
             view.process_changes(&buffered);
         }
@@ -968,18 +984,16 @@ impl TmuxPaneSet {
         let mut view = View::new(rows, cols);
         view.set_virtual_terminal_colors(self.virtual_terminal_colors);
         view.inherit_application_accessibility_permission(&state.view);
-        let bytes = reconstruction_bytes(
-            metadata.alternate_on,
+        let mut bytes = capture_screen_bytes(metadata.alternate_on, output, line_flags);
+        append_capture_cursor(
+            &mut bytes,
             metadata.cursor_x,
             metadata.cursor_y,
             metadata.cursor_visible,
             &metadata.cursor_shape,
-            CaptureOutput {
-                lines: output,
-                pending_escape,
-                line_flags,
-            },
         );
+        // Restore the cursor before restoring any unfinished parser sequence.
+        bytes.extend_from_slice(pending_escape);
         view.process_changes(&bytes);
         view.discard_shadow_pty_replies();
         // Capture replaces the terminal model, but the pane and its visit
@@ -1509,30 +1523,17 @@ pub fn pending_escape_capture_command(pane_id: PaneId) -> Vec<u8> {
     format!("capture-pane -p -P -t %{}\n", pane_id.0).into_bytes()
 }
 
-struct CaptureOutput<'a> {
-    lines: &'a [Vec<u8>],
-    pending_escape: &'a [u8],
-    line_flags: bool,
-}
-
-fn reconstruction_bytes(
-    alternate_on: bool,
-    cursor_x: u32,
-    cursor_y: u32,
-    cursor_visible: bool,
-    cursor_shape: &str,
-    capture: CaptureOutput<'_>,
-) -> Vec<u8> {
+fn capture_screen_bytes(alternate_on: bool, lines: &[Vec<u8>], line_flags: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
     if alternate_on {
         bytes.extend_from_slice(b"\x1b[?1049h");
     }
     bytes.extend_from_slice(b"\x1b[2J\x1b[H");
-    for (index, line) in capture.lines.iter().enumerate() {
+    for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             bytes.extend_from_slice(b"\r\n");
         }
-        let (flags, contents) = if capture.line_flags {
+        let (flags, contents) = if line_flags {
             capture_line_flags(line)
         } else {
             (&[][..], line.as_slice())
@@ -1544,6 +1545,16 @@ fn reconstruction_bytes(
         }
         bytes.extend_from_slice(contents);
     }
+    bytes
+}
+
+fn append_capture_cursor(
+    bytes: &mut Vec<u8>,
+    cursor_x: u32,
+    cursor_y: u32,
+    cursor_visible: bool,
+    cursor_shape: &str,
+) {
     let row = cursor_y.saturating_add(1);
     let col = cursor_x.saturating_add(1);
     bytes.extend_from_slice(format!("\x1b[{row};{col}H").as_bytes());
@@ -1558,11 +1569,6 @@ fn reconstruction_bytes(
         _ => 2,
     };
     bytes.extend_from_slice(format!("\x1b[{shape} q").as_bytes());
-    // `capture-pane -P` returns only an incomplete parser sequence. Appending
-    // it last preserves that continuation without allowing cursor restoration
-    // sequences to become part of it.
-    bytes.extend_from_slice(capture.pending_escape);
-    bytes
 }
 
 fn capture_line_flags(line: &[u8]) -> (&[u8], &[u8]) {
@@ -1708,6 +1714,48 @@ mod synchronization_tests {
                 .values()
                 .all(|state| !state.view.accessibility_awaiting_presentation())
         );
+    }
+
+    #[test]
+    fn blank_bootstrap_does_not_replay_cursor_motion_from_the_captured_cursor() {
+        let topology = split_topology();
+        let mut panes = TmuxPaneSet::new(1);
+        let pane_id = PaneId(20);
+        panes.reconcile(&topology).unwrap();
+        panes.process_output(pane_id, b"\x1b[3C").unwrap();
+        let metadata = PaneCaptureMetadata {
+            pane_id,
+            left: 0,
+            top: 0,
+            width: 40,
+            height: 24,
+            dead: false,
+            cursor_x: 3,
+            cursor_y: 0,
+            cursor_visible: true,
+            cursor_shape: "default".to_owned(),
+            alternate_on: false,
+            pane_in_mode: 0,
+            history_size: 0,
+            program_status: None,
+        };
+
+        panes
+            .apply_bootstrap_capture(
+                pane_id,
+                CommandStatus::Success,
+                &[Vec::new()],
+                false,
+                BootstrapTerminalState {
+                    metadata: Some(metadata),
+                    pending_escape: Vec::new(),
+                },
+                0,
+            )
+            .unwrap();
+
+        let screen = panes.pane_view(pane_id).unwrap().live_screen();
+        assert_eq!(screen.cursor_position(), (0, 3));
     }
 
     #[test]
@@ -2245,24 +2293,6 @@ mod synchronization_tests {
         let pane_id = PaneId(20);
         let status =
             crate::program_status::ProgramStatus::from_fields(b"done", b"Sample", b"Saved");
-        panes.reconcile(&topology).unwrap();
-        panes
-            .apply_bootstrap_capture(
-                pane_id,
-                CommandStatus::Success,
-                &[b"initial".to_vec()],
-                false,
-                BootstrapTerminalState {
-                    program_status: status.clone(),
-                    pending_escape: vec![],
-                },
-                0,
-            )
-            .unwrap();
-        let lifetime = panes.surface_id(pane_id).unwrap();
-        panes.acknowledge_pending(pane_id, lifetime);
-        assert!(panes.pending_reason(pane_id).is_none());
-
         let metadata = PaneCaptureMetadata {
             pane_id,
             left: 0,
@@ -2279,6 +2309,24 @@ mod synchronization_tests {
             history_size: 0,
             program_status: status,
         };
+        panes.reconcile(&topology).unwrap();
+        panes
+            .apply_bootstrap_capture(
+                pane_id,
+                CommandStatus::Success,
+                &[b"initial".to_vec()],
+                false,
+                BootstrapTerminalState {
+                    metadata: Some(metadata.clone()),
+                    pending_escape: vec![],
+                },
+                0,
+            )
+            .unwrap();
+        let lifetime = panes.surface_id(pane_id).unwrap();
+        panes.acknowledge_pending(pane_id, lifetime);
+        assert!(panes.pending_reason(pane_id).is_none());
+
         panes
             .apply_resync_capture(&metadata, &[b"resync".to_vec()], &[], 1)
             .unwrap();

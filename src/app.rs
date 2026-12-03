@@ -1433,7 +1433,7 @@ struct PendingTmuxPaneCapture {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum BootstrapCaptureStage {
-    ProgramStatus,
+    TerminalState,
     PendingEscape,
     Screen,
 }
@@ -1693,11 +1693,12 @@ impl TmuxConnectionState {
                             && capture.stage != BootstrapCaptureStage::Screen
                         {
                             match capture.stage {
-                                BootstrapCaptureStage::ProgramStatus => {
-                                    capture.recovered.program_status = match output.as_slice() {
-                                        [line] => crate::tmux_model::parse_pane_program_status(
+                                BootstrapCaptureStage::TerminalState => {
+                                    capture.recovered.metadata = match output.as_slice() {
+                                        [line] => crate::tmux_model::parse_pane_capture_metadata(
                                             line, pane_id,
-                                        ),
+                                        )
+                                        .ok(),
                                         _ => None,
                                     };
                                     capture.stage = BootstrapCaptureStage::PendingEscape;
@@ -1723,7 +1724,7 @@ impl TmuxConnectionState {
                             step.bootstrap_retry = Some((
                                 pane_id,
                                 crate::tmux_panes::portable_capture_command(pane),
-                                connection.topology.bootstrap_samples_program_status(),
+                                connection.topology.bootstrap_samples_terminal_state(),
                             ));
                         } else {
                             // tmux can reject the entire group with one error

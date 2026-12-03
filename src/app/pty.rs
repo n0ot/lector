@@ -797,13 +797,13 @@ impl App {
         let mut announce_tmux_location = location_changed;
 
         // 2. Queue commands with their replies before synchronizing views.
-        if let Some((pane_id, command, sample_status)) = bootstrap_retry {
+        if let Some((pane_id, command, sample_terminal_state)) = bootstrap_retry {
             self.queue_tmux_bootstrap_capture(
                 connection_id,
                 pane_id,
                 command,
                 false,
-                sample_status,
+                sample_terminal_state,
             );
         }
         if request_resync {
@@ -2140,7 +2140,7 @@ impl App {
                 request.pane_id,
                 request.command,
                 capture_line_flags,
-                topology.bootstrap_samples_program_status(),
+                topology.bootstrap_samples_terminal_state(),
             );
         }
         for pane_id in pane_resync_requests {
@@ -2170,16 +2170,16 @@ impl App {
         pane_id: crate::tmux_model::PaneId,
         command: Vec<u8>,
         line_flags: bool,
-        sample_status: bool,
+        sample_terminal_state: bool,
     ) {
-        let (bytes, stage) = if sample_status {
+        let (bytes, stage) = if sample_terminal_state {
             (
                 join_tmux_command_sequence(&[
-                    crate::tmux_model::pane_program_status_command(pane_id),
+                    crate::tmux_model::pane_capture_metadata_command(pane_id),
                     crate::tmux_panes::pending_escape_capture_command(pane_id),
                     command,
                 ]),
-                BootstrapCaptureStage::ProgramStatus,
+                BootstrapCaptureStage::TerminalState,
             )
         } else {
             (command, BootstrapCaptureStage::Screen)
