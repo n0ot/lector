@@ -409,6 +409,21 @@ fn application_accessibility_toggle_restores_ordinary_reading() {
     let (mut app, mut sr, recorder, clock) = make_app();
     let mut term_out = Vec::new();
     let mut pty_out = Vec::new();
+    // Neither a plain prompt nor an unanswered handshake has an active session.
+    for queried in [false, true] {
+        if queried {
+            query_application_accessibility(&mut app, &mut sr);
+        }
+        app.handle_stdin(&mut sr, b"\x1bA", &mut pty_out, &mut term_out)
+            .unwrap();
+        app.flush_application_replies(&mut pty_out).unwrap();
+        assert!(pty_out.is_empty());
+        assert_eq!(
+            recorder.inner.borrow().speaks,
+            [("application accessibility unavailable".into(), false)]
+        );
+        recorder.inner.borrow_mut().speaks.clear();
+    }
     let token = query_application_accessibility(&mut app, &mut sr);
     let mut output = application_command(&token, "enable");
     output.extend(application_command(&token, "enable"));
@@ -425,16 +440,12 @@ fn application_accessibility_toggle_restores_ordinary_reading() {
     app.handle_stdin(&mut sr, b"\x1bA", &mut pty_out, &mut term_out)
         .unwrap();
     assert!(pty_out.is_empty());
-    let mut output = application_accessibility("query;7");
-    output.extend(application_command(&token, "enable"));
-    output.extend(application_command(&token, "set;auto=0;cursor=0"));
+    let mut output = application_command(&token, "enable");
+    output.extend(application_command(&token, "say;6d75746564"));
     output.extend_from_slice(b"ordinary reading\r\n");
     app.handle_pty(&mut sr, &output, &mut term_out).unwrap();
     app.flush_application_replies(&mut pty_out).unwrap();
-    assert_eq!(
-        pty_out,
-        application_accessibility("capabilities;7;disabled=1")
-    );
+    assert!(pty_out.is_empty());
     clock.advance_ms(u128::from(MAX_DIFF_DELAY) + 1);
     app.maybe_finalize_changes(&mut sr).unwrap();
     assert_eq!(
@@ -448,25 +459,28 @@ fn application_accessibility_toggle_restores_ordinary_reading() {
 
     app.handle_stdin(&mut sr, b"\x1bA", &mut Vec::new(), &mut term_out)
         .unwrap();
-    let new_token = query_application_accessibility(&mut app, &mut sr);
-    assert_ne!(new_token, token);
-    app.handle_pty(
-        &mut sr,
-        &application_command(&new_token, "enable"),
-        &mut term_out,
-    )
-    .unwrap();
+    app.flush_application_replies(&mut pty_out).unwrap();
+    assert!(pty_out.is_empty());
+    recorder.inner.borrow_mut().speaks.clear();
+    let mut output = application_command(&token, "say;726573756d6564");
+    output.extend_from_slice(b"visual redraw\r\n");
+    app.handle_pty(&mut sr, &output, &mut term_out).unwrap();
     clock.advance_ms(u128::from(MAX_DIFF_DELAY) + 1);
     app.maybe_finalize_changes(&mut sr).unwrap();
+    assert_eq!(recorder.inner.borrow().speaks, [("resumed".into(), false)]);
+
+    app.handle_stdin(&mut sr, b"\x1bA", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.handle_pty(&mut sr, &application_command(&token, "end"), &mut term_out)
+        .unwrap();
+    recorder.inner.borrow_mut().speaks.clear();
+    app.handle_stdin(&mut sr, b"\x1bA", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.flush_application_replies(&mut pty_out).unwrap();
+    assert!(pty_out.is_empty());
     assert_eq!(
-        recorder
-            .inner
-            .borrow()
-            .speaks
-            .iter()
-            .filter(|(text, _)| text == APPLICATION_ACCESSIBILITY_ENABLED)
-            .count(),
-        2,
+        recorder.inner.borrow().speaks,
+        [("application accessibility unavailable".into(), false)]
     );
 }
 

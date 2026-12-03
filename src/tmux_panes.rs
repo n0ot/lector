@@ -867,7 +867,6 @@ impl TmuxPaneSet {
             });
         let mut view = View::new(capture_rows, capture_cols);
         view.set_virtual_terminal_colors(self.virtual_terminal_colors);
-        view.inherit_application_accessibility_permission(&state.view);
         let mut buffered_replies = Vec::new();
         let mut program_status = crate::program_status::ProgramStatusTracker::default();
         let mut shadow = if buffered.is_empty() {
@@ -876,7 +875,6 @@ impl TmuxPaneSet {
         } else {
             let mut shadow = View::new(rows, cols);
             shadow.set_virtual_terminal_colors(self.virtual_terminal_colors);
-            shadow.inherit_application_accessibility_permission(&state.view);
             let (replies, bells) = effects.apply(&mut shadow, false);
             state.pending_bell |= bells > 0;
             buffered_replies = replies;
@@ -1001,7 +999,6 @@ impl TmuxPaneSet {
         let cols = dimension(metadata.width);
         let mut view = View::new(rows, cols);
         view.set_virtual_terminal_colors(self.virtual_terminal_colors);
-        view.inherit_application_accessibility_permission(&state.view);
         let mut bytes = capture_screen_bytes(metadata.alternate_on, output, line_flags);
         append_capture_cursor(
             &mut bytes,
@@ -2351,14 +2348,30 @@ mod synchronization_tests {
         let pane = panes.pane_view_mut(left).unwrap();
         assert_eq!(pane.application_accessibility_policy(), Default::default());
         assert_ne!(pane.query_application_accessibility_token(), token);
-        assert!(!pane.toggle_application_accessibility());
+        use crate::application_accessibility::SessionStatus;
+        assert_eq!(
+            pane.toggle_application_accessibility(),
+            SessionStatus::Unavailable
+        );
+        let token = pane.query_application_accessibility_token();
+        let activate = format!("\x1b_Lector;A11y;1;{token};enable\x1b\\");
+        panes.process_output(left, activate.as_bytes()).unwrap();
+        assert_eq!(
+            panes
+                .pane_view_mut(left)
+                .unwrap()
+                .toggle_application_accessibility(),
+            SessionStatus::Muted
+        );
         panes
             .apply_resync_capture(&metadata, &[b"resync".to_vec()], &[], 2)
             .unwrap();
-        let blocked = panes.process_output(left, QUERY).unwrap().unwrap();
         assert_eq!(
-            blocked.pty_replies,
-            b"\x1b_Lector;A11y;1;capabilities;1;disabled=1\x1b\\"
+            panes
+                .pane_view_mut(left)
+                .unwrap()
+                .toggle_application_accessibility(),
+            SessionStatus::Unavailable
         );
 
         panes.reconcile(&right_only_topology()).unwrap();
