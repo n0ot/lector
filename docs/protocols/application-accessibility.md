@@ -26,11 +26,8 @@ ESC _ Lector;A11y;1;<payload> ESC \
    `<token>;set;auto=0;cursor=1` to suppress automatic reading while retaining
    cursor tracking.
 
-A query by itself leaves ordinary reading in effect. If Lector replies
-`capabilities;<id>;disabled=1`, the user has disabled the protocol for this
-view. A missing token or missing reply also means the producer should
-continue without semantic output. Clients that send commands without
-negotiating fall back to ordinary reading.
+A query by itself leaves ordinary reading in effect. If the reply or token
+is missing, the producer continues without semantic output.
 
 Send the query after initializing the screen you intend to use. Repeated
 queries within the same context return the same token, and repeating
@@ -98,12 +95,11 @@ speech and tone settings to application feedback.
 
 The first automatic activation speaks “application accessibility enabled”
 when the view is active and focused. Press `M-A` (Alt+Shift+A or
-Option+Shift+A) to toggle application accessibility for the active view or
-tmux pane and hear its resulting state. Disabling immediately restores
-automatic reading and cursor tracking according to the user's own settings.
-Lector rejects protocol commands while disabled, including after terminal
-reset or pane resynchronization. Use the same key to re-enable negotiation.
-The producer then needs a fresh token.
+Option+Shift+A) to mute or resume that session. While muted, Lector uses
+ordinary automatic reading and cursor tracking, remembers the app’s current
+policy, and discards its semantic speech and cues. Resuming applies that
+policy immediately. The key sends nothing to the application. Without an
+activated session, Lector says “application accessibility unavailable.”
 
 The token protects against passive control sequences embedded in displayed
 files, logs, or other content. It provides no executable identity. An
@@ -126,13 +122,10 @@ invalidates the token in these cases.
 - The terminal switches between the primary and alternate screen.
 - A full reset (`RIS`, `ESC c`) or soft reset (`DECSTR`, `CSI ! p`) occurs.
 - The pane is replaced or resynchronized.
-- The user turns application accessibility off or the view closes.
+- The view closes.
 
-Resetting the terminal, switching screens, or resynchronizing the same pane
-keeps the user's setting. An enabled view can negotiate a new token across
-these transitions without repeating the activation announcement. An
-authenticated `end` returns the view to automatic negotiation so a later
-application activation can announce itself.
+Each of these transitions also ends the local mute. A later application
+must negotiate its own session before the toggle is available again.
 
 Redrawing, resetting attributes (`CSI 0 m`), erasing the display (`CSI 2 J`),
 moving the cursor, and changing ordinary modes keep the current token.

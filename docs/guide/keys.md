@@ -37,7 +37,8 @@ Two things help when you forget a key:
 Some terminal apps provide their own spoken feedback. Lector announces when
 an app first enables that feature in a terminal view. Press `M-A` to turn it
 off and return to ordinary automatic reading and cursor tracking in that view.
-Press it again to let an app negotiate access again.
+Press it again to resume the app’s current reading policy. Without an active
+application session, Lector says “application accessibility unavailable.”
 [Application accessibility protocol](../protocols/application-accessibility.md)
 
 Press `M-B` (Alt+Shift+B, or Option+Shift+B on Mac) to hear the current pane’s latest

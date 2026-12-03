@@ -263,10 +263,11 @@ pub fn handle(
     match action {
         Action::ToggleAutoRead => system::toggle_auto_read(sr),
         Action::ToggleApplicationAccessibility => {
-            let status = if view.toggle_application_accessibility() {
-                crate::application_accessibility::ENABLED_ANNOUNCEMENT
-            } else {
-                "application accessibility disabled"
+            use crate::application_accessibility::SessionStatus;
+            let status = match view.toggle_application_accessibility() {
+                SessionStatus::Enabled => crate::application_accessibility::ENABLED_ANNOUNCEMENT,
+                SessionStatus::Muted => "application accessibility disabled",
+                SessionStatus::Unavailable => "application accessibility unavailable",
             };
             sr.speak(status, false)?;
             Ok(CommandResult::Handled)

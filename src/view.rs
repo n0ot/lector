@@ -2,7 +2,7 @@ use super::{
     application_accessibility::{
         ApplicationAccessibilityCommand, ApplicationAccessibilityPolicy,
         ApplicationAccessibilitySession, ApplicationAccessibilitySpeech, SessionEvent,
-        is_protocol_message,
+        SessionStatus, is_protocol_message,
     },
     ext::{CellExt, ScreenExt},
     presentation::{
@@ -576,7 +576,7 @@ pub struct View {
     presented_accessibility_requires_snapshot_diff: bool,
     application_accessibility_session: ApplicationAccessibilitySession,
     pending_application_accessibility_announcement: Option<ViewRevision>,
-    disabled_application_accessibility_through: Option<ViewRevision>,
+    application_policy_floor: ViewRevision,
     live_application_accessibility_policy: ApplicationAccessibilityPolicy,
     presented_application_accessibility_policy: ApplicationAccessibilityPolicy,
     pending_application_speech: VecDeque<PendingApplicationSpeech>,
@@ -677,7 +677,7 @@ impl View {
             presented_accessibility_requires_snapshot_diff: false,
             application_accessibility_session: ApplicationAccessibilitySession::default(),
             pending_application_accessibility_announcement: None,
-            disabled_application_accessibility_through: None,
+            application_policy_floor: ViewRevision(0),
             live_application_accessibility_policy: ApplicationAccessibilityPolicy::default(),
             presented_application_accessibility_policy: ApplicationAccessibilityPolicy::default(),
             pending_application_speech: VecDeque::new(),
@@ -1421,11 +1421,8 @@ impl View {
             accessibility_epoch_is_current && frame.synchronized_output_closed;
         self.presented_revision_cursor_restored =
             accessibility_epoch_is_current && frame.cursor_visibility_restored;
-        let policy_is_current = self
-            .disabled_application_accessibility_through
-            .is_none_or(|revision| frame_revision > revision);
         self.presented_application_accessibility_policy =
-            if accessibility_epoch_is_current && policy_is_current {
+            if accessibility_epoch_is_current && frame_revision >= self.application_policy_floor {
                 ApplicationAccessibilityPolicy {
                     suppress_auto_read: frame.application_auto_read_suppressed,
                     suppress_cursor_tracking: frame.application_cursor_tracking_suppressed,
@@ -1560,6 +1557,11 @@ impl View {
     }
 
     pub(crate) fn application_accessibility_policy(&self) -> ApplicationAccessibilityPolicy {
+        if !self.internal_accessibility
+            && self.application_accessibility_session.status() != SessionStatus::Enabled
+        {
+            return ApplicationAccessibilityPolicy::default();
+        }
         if self.presentation_tracking {
             self.presented_application_accessibility_policy
         } else {
@@ -1578,31 +1580,19 @@ impl View {
             .to_owned()
     }
 
-    pub(crate) fn toggle_application_accessibility(&mut self) -> bool {
-        let enabled = self.application_accessibility_session.toggle();
-        if !enabled {
+    pub(crate) fn toggle_application_accessibility(&mut self) -> SessionStatus {
+        let status = self.application_accessibility_session.toggle();
+        if status == SessionStatus::Muted {
             self.pending_application_accessibility_announcement = None;
-            self.disabled_application_accessibility_through = Some(self.live_revision);
-            self.presented_application_accessibility_policy =
-                ApplicationAccessibilityPolicy::default();
-            self.clear_application_accessibility();
+            self.clear_application_speech();
         }
-        enabled
-    }
-
-    /// A new model for an existing pane inherits the user's choice. Its
-    /// parser and credential belong to a new terminal context.
-    pub(crate) fn inherit_application_accessibility_permission(&mut self, previous: &Self) {
-        self.application_accessibility_session
-            .inherit_permission(&previous.application_accessibility_session);
-        self.pending_application_accessibility_announcement = previous
-            .pending_application_accessibility_announcement
-            .map(|_| self.live_revision);
+        status
     }
 
     /// Buffered live output during tmux bootstrap is observed by a shadow
     /// parser. Keep the session that generated the replies the pane receives.
     pub(crate) fn move_application_accessibility_session_from(&mut self, shadow: &mut Self) {
+        self.live_application_accessibility_policy = shadow.live_application_accessibility_policy;
         self.application_accessibility_session =
             std::mem::take(&mut shadow.application_accessibility_session);
         self.pending_application_accessibility_announcement = shadow
@@ -1735,7 +1725,7 @@ impl View {
             let (content, truncated) = match event {
                 TerminalEvent::TerminalContextChanged => {
                     self.application_accessibility_session.reset_context();
-                    self.clear_application_accessibility();
+                    self.clear_application_accessibility(revision);
                     // A token invalidated within this batch must never be
                     // sent as the response to an earlier query.
                     replies.clear();
@@ -1761,13 +1751,14 @@ impl View {
                         self.live_application_accessibility_policy = policy;
                     }
                     Some(SessionEvent::Command(ApplicationAccessibilityCommand::Speak(speech)))
-                        if retain_speech =>
+                        if retain_speech
+                            && self.application_accessibility_session.status()
+                                == SessionStatus::Enabled =>
                     {
                         self.push_application_speech(revision, speech);
                     }
                     Some(SessionEvent::Command(ApplicationAccessibilityCommand::End)) => {
-                        self.pending_application_accessibility_announcement = None;
-                        self.clear_application_accessibility();
+                        self.clear_application_accessibility(revision);
                         replies.clear();
                     }
                     _ => {}
@@ -1804,8 +1795,15 @@ impl View {
         }
     }
 
-    fn clear_application_accessibility(&mut self) {
+    fn clear_application_accessibility(&mut self, revision: ViewRevision) {
+        self.pending_application_accessibility_announcement = None;
+        self.application_policy_floor = revision;
+        self.presented_application_accessibility_policy = ApplicationAccessibilityPolicy::default();
         self.live_application_accessibility_policy = ApplicationAccessibilityPolicy::default();
+        self.clear_application_speech();
+    }
+
+    fn clear_application_speech(&mut self) {
         self.pending_application_speech.clear();
         self.pending_application_speech_bytes = 0;
         self.application_semantic_indent_level = 0;
@@ -3914,8 +3912,8 @@ mod tests {
     }
 
     use super::{
-        PRESENTED_HISTORY_MAX_DELTA_DEPTH, PRESENTED_HISTORY_MAX_RETAINED_ROWS, View,
-        compute_row_hashes, fnv1a_64,
+        ApplicationAccessibilityPolicy, PRESENTED_HISTORY_MAX_DELTA_DEPTH,
+        PRESENTED_HISTORY_MAX_RETAINED_ROWS, SessionStatus, View, compute_row_hashes, fnv1a_64,
     };
     use crate::{
         presentation::SurfaceId,
@@ -3978,7 +3976,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_context_boundaries_invalidate_tokens_without_reannouncing() {
+    fn terminal_context_boundaries_require_a_new_activation() {
         let mut view = View::new(3, 20);
         let mut token = view.query_application_accessibility_token();
         view.process_changes(&application_command(&token, "enable"));
@@ -4001,11 +3999,15 @@ mod tests {
             let replies = std::str::from_utf8(&batch.pty_replies).unwrap();
             assert!(!replies.contains("capabilities;7;"));
             assert!(replies.contains("capabilities;8;"));
+            assert_eq!(
+                view.toggle_application_accessibility(),
+                SessionStatus::Unavailable
+            );
             let new_token = view.query_application_accessibility_token();
             assert_ne!(token, new_token);
             token = new_token;
             view.process_changes(&application_command(&token, "enable"));
-            assert!(!view.take_application_accessibility_announcement());
+            assert!(view.take_application_accessibility_announcement());
         }
     }
 
@@ -4040,7 +4042,7 @@ mod tests {
     }
 
     #[test]
-    fn user_toggle_rejects_old_policy_even_if_its_frame_is_later_presented() {
+    fn local_mute_tracks_presented_policy_and_discards_speech() {
         let mut view = View::new(3, 20);
         view.enable_presentation_tracking();
         let token = view.query_application_accessibility_token();
@@ -4055,11 +4057,28 @@ mod tests {
 
         view.process_changes(&application_command(&token, "say;6f6c64"));
         let old_frame = view.capture_live_presentation_frame(SurfaceId(1));
-        assert!(!view.toggle_application_accessibility());
+        assert_eq!(
+            view.toggle_application_accessibility(),
+            SessionStatus::Muted
+        );
         assert_eq!(view.application_accessibility_policy(), Default::default());
-        assert!(view.toggle_application_accessibility());
+        view.process_changes(&application_command(&token, "say;6d75746564"));
+        view.process_changes(&application_command(&token, "set;auto=1;cursor=0"));
         assert!(view.apply_presented_frame(old_frame));
         assert_eq!(view.application_accessibility_policy(), Default::default());
+        let frame = view.capture_live_presentation_frame(SurfaceId(1));
+        assert!(view.apply_presented_frame(frame));
+        assert_eq!(
+            view.toggle_application_accessibility(),
+            SessionStatus::Enabled
+        );
+        assert_eq!(
+            view.application_accessibility_policy(),
+            ApplicationAccessibilityPolicy {
+                suppress_auto_read: false,
+                suppress_cursor_tracking: true,
+            }
+        );
         assert!(view.take_presented_application_speech().is_empty());
         assert!(!view.take_application_accessibility_announcement());
     }

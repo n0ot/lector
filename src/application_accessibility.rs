@@ -8,7 +8,6 @@ use std::{fmt::Write, ops::Range};
 const CAPABILITIES_PREFIX: &[u8] = b"\x1b_Lector;A11y;1;capabilities;";
 const ST: &[u8] = b"\x1b\\";
 const TOKEN_CAPABILITIES: &[u8] = b";cue=blank;link=1;inline=link;token=";
-const DISABLED_CAPABILITIES: &[u8] = b";disabled=1";
 const TOKEN_BYTES: usize = 16;
 pub(crate) const ENABLED_ANNOUNCEMENT: &str = "application accessibility enabled";
 const PREFIX: &[u8] = b"Lector;A11y;1;";
@@ -49,22 +48,18 @@ impl ApplicationAccessibilitySpeech {
     }
 }
 
-/// The user can block negotiation for this view. A terminal context change
-/// discards its credential but preserves the user's choice and the enabled
-/// state, so a client can negotiate a new credential without another notice.
 #[derive(Default)]
 pub(crate) struct ApplicationAccessibilitySession {
-    permission: Permission,
     token: Option<String>,
-    authenticated: bool,
+    status: SessionStatus,
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-enum Permission {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SessionStatus {
     #[default]
-    Available,
+    Unavailable,
     Enabled,
-    Blocked,
+    Muted,
 }
 
 pub(crate) enum SessionEvent {
@@ -81,15 +76,11 @@ impl ApplicationAccessibilitySession {
     ) -> Option<SessionEvent> {
         let body = content.strip_prefix(PREFIX).filter(|_| !truncated)?;
         if let Some(id) = body.strip_prefix(b"query;").filter(|id| valid_query_id(id)) {
-            if self.permission == Permission::Blocked {
-                append_capabilities(replies, id, None);
-            } else {
-                if self.token.is_none() {
-                    self.token = new_token();
-                }
-                if let Some(token) = &self.token {
-                    append_capabilities(replies, id, Some(token));
-                }
+            if self.token.is_none() {
+                self.token = new_token();
+            }
+            if let Some(token) = &self.token {
+                append_capabilities(replies, id, token);
             }
             return None;
         }
@@ -100,46 +91,37 @@ impl ApplicationAccessibilitySession {
             .strip_prefix(self.token.as_ref()?.as_bytes())?
             .strip_prefix(b";")?;
         if body == b"enable" {
-            self.authenticated = true;
-            if self.permission == Permission::Available {
-                self.permission = Permission::Enabled;
+            if self.status == SessionStatus::Unavailable {
+                self.status = SessionStatus::Enabled;
                 return Some(SessionEvent::Activated);
             }
             return None;
         }
-        if !self.authenticated {
+        if self.status == SessionStatus::Unavailable {
             return None;
         }
         let command = parse_command(body)?;
         if matches!(command, ApplicationAccessibilityCommand::End) {
-            self.permission = Permission::Available;
             self.reset_context();
         }
         Some(SessionEvent::Command(command))
     }
 
-    pub(crate) fn inherit_permission(&mut self, previous: &Self) {
-        self.permission = previous.permission;
+    pub(crate) fn status(&self) -> SessionStatus {
+        self.status
     }
 
-    fn block(&mut self) {
-        self.permission = Permission::Blocked;
-        self.reset_context();
-    }
-
-    pub(crate) fn toggle(&mut self) -> bool {
-        if self.permission == Permission::Enabled {
-            self.block();
-            false
-        } else {
-            self.permission = Permission::Enabled;
-            true
-        }
+    pub(crate) fn toggle(&mut self) -> SessionStatus {
+        self.status = match self.status {
+            SessionStatus::Unavailable => SessionStatus::Unavailable,
+            SessionStatus::Enabled => SessionStatus::Muted,
+            SessionStatus::Muted => SessionStatus::Enabled,
+        };
+        self.status
     }
 
     pub(crate) fn reset_context(&mut self) {
-        self.token = None;
-        self.authenticated = false;
+        *self = Self::default();
     }
 }
 
@@ -259,15 +241,11 @@ fn valid_query_id(id: &[u8]) -> bool {
     !id.is_empty() && id.len() <= 32 && id.iter().all(u8::is_ascii_digit)
 }
 
-fn append_capabilities(reply: &mut Vec<u8>, id: &[u8], token: Option<&str>) {
+fn append_capabilities(reply: &mut Vec<u8>, id: &[u8], token: &str) {
     reply.extend_from_slice(CAPABILITIES_PREFIX);
     reply.extend_from_slice(id);
-    if let Some(token) = token {
-        reply.extend_from_slice(TOKEN_CAPABILITIES);
-        reply.extend_from_slice(token.as_bytes());
-    } else {
-        reply.extend_from_slice(DISABLED_CAPABILITIES);
-    }
+    reply.extend_from_slice(TOKEN_CAPABILITIES);
+    reply.extend_from_slice(token.as_bytes());
     reply.extend_from_slice(ST);
 }
 
@@ -284,8 +262,8 @@ pub(crate) fn capability_replies(replies: &[u8]) -> impl Iterator<Item = &[u8]> 
             let body = reply.strip_prefix(CAPABILITIES_PREFIX)?.strip_suffix(ST)?;
             let id_end = body.iter().position(|byte| *byte == b';')?;
             let (id, capabilities) = body.split_at(id_end);
-            let valid_capabilities = capabilities == DISABLED_CAPABILITIES
-                || capabilities
+            let valid_capabilities =
+                capabilities
                     .strip_prefix(TOKEN_CAPABILITIES)
                     .is_some_and(|token| {
                         token.len() == TOKEN_BYTES * 2
