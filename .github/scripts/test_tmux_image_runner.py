@@ -50,6 +50,28 @@ if sys.argv[1:3] == ['image', 'inspect']:
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((checkout / 'target').is_dir())
 
+    def test_default_target_belongs_to_the_physical_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first, second = root / 'a' / 'checkout', root / 'b' / 'checkout'
+            for checkout in (first, second):
+                (checkout / 'scripts').mkdir(parents=True)
+                shutil.copy(ROOT / 'scripts/test-real-tmux-docker', checkout / 'scripts')
+            alias = root / 'alias'
+            alias.symlink_to(first, target_is_directory=True)
+
+            targets = []
+            for checkout in (first, second, alias):
+                with patch(__name__ + '.ROOT', checkout):
+                    result, calls = self.run_runner()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                mounts = {arg for call in calls if call[0] == 'run'
+                          for arg in call if arg.endswith(':/work/target')}
+                self.assertEqual(len(mounts), 1)
+                targets.append(mounts.pop())
+            self.assertNotEqual(targets[0], targets[1])
+            self.assertEqual(targets[0], targets[2])
+
     def test_default_build_and_prebuilt_run_identical_test_commands(self):
         normal, normal_calls = self.run_runner(LECTOR_REAL_TMUX_PLATFORM='linux/amd64')
         prebuilt, prebuilt_calls = self.run_runner(

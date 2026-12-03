@@ -48,7 +48,7 @@ if [[ -n "$cache_dir" ]]; then
 else
     # Cargo sees every checkout at /work. Give each physical checkout its own
     # build artifacts while keeping the source download caches shared.
-    checkout_id=$(printf '%s' "$repo_dir" | git hash-object --stdin)
+    checkout_id=$(printf '%s' "$repo_dir" | git -C "$repo_dir" hash-object --stdin)
     run_args+=(
         --volume lector-real-tmux-cargo-git:/opt/cargo/git
         --volume lector-real-tmux-cargo-registry:/opt/cargo/registry
