@@ -119,7 +119,10 @@ Docker.
 
 The Docker run never uses your own tmux, its server, or its configuration.
 Your checkout is mounted read-only. The first run needs network access to
-build the image. Later runs reuse cached build output. Extra arguments are
+build the image. Docker shares Cargo downloads across checkouts. Each checkout
+reuses its own build output in a named volume derived from its physical path.
+If you set `LECTOR_REAL_TMUX_CACHE_DIR` explicitly, use a separate cache
+directory per checkout. Extra arguments are
 passed to nextest. Set `LECTOR_REAL_TMUX_PLATFORM`, for example to
 `linux/amd64`, to test another architecture under emulation.
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 dockerfile="$repo_dir/tests/docker/real-tmux.Dockerfile"
 program_status=${LECTOR_REAL_TMUX_PROGRAM_STATUS:-0}
 image=${LECTOR_REAL_TMUX_IMAGE:-lector-real-tmux:ubuntu-24.04}
@@ -46,10 +46,13 @@ if [[ -n "$cache_dir" ]]; then
         --volume "$cache_dir/target:/work/target"
     )
 else
+    # Cargo sees every checkout at /work. Give each physical checkout its own
+    # build artifacts while keeping the source download caches shared.
+    checkout_id=$(printf '%s' "$repo_dir" | git hash-object --stdin)
     run_args+=(
         --volume lector-real-tmux-cargo-git:/opt/cargo/git
         --volume lector-real-tmux-cargo-registry:/opt/cargo/registry
-        --volume lector-real-tmux-target:/work/target
+        --volume "lector-real-tmux-target-$checkout_id:/work/target"
     )
 fi
 if [[ "$program_status" == 1 ]]; then
