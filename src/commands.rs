@@ -15,6 +15,8 @@ pub enum Error {
     ScreenReader(#[from] crate::screen_reader::Error),
     #[error(transparent)]
     Speech(#[from] crate::speech::Error),
+    #[error("cannot format local time: {0}")]
+    Time(#[from] crate::spoken_time::Error),
     #[error("cannot get cell at row {row}, column {col}")]
     MissingCell { row: u16, col: u16 },
 }

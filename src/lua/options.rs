@@ -127,6 +127,7 @@ fn get_option(sr: &ScreenReader, option: &str) -> anyhow::Result<OptionValue> {
         "speech.voices" => Voices(sr.speech().voices()),
         "symbol_level" => Text(Some(sr.speech().symbol_level().to_string())),
         "legacy_escape_timeout_ms" => Integer(sr.legacy_escape_timeout_ms().into()),
+        "time_format" => Text(Some(sr.time_format().as_str().to_owned())),
         _ => {
             return get_reader_option(sr, option)
                 .ok_or_else(|| anyhow!("get option: {option}: unknown option"));
@@ -136,6 +137,18 @@ fn get_option(sr: &ScreenReader, option: &str) -> anyhow::Result<OptionValue> {
 
 fn set_option(sr: &mut ScreenReader, option: &str, value: mlua::Value) -> anyhow::Result<()> {
     use mlua::Value::*;
+    if option == "time_format" {
+        let String(value) = value else {
+            return Err(anyhow!("set option: time_format: value must be a string"));
+        };
+        let value = value
+            .to_str()
+            .map_err(|error| anyhow!("set option: time_format: {error}"))?;
+        return sr
+            .set_time_format(&value)
+            .map_err(anyhow::Error::new)
+            .context("set option: time_format");
+    }
     if option == "tones" {
         let Boolean(value) = value else {
             return Err(anyhow!("set option: tones: value must be a boolean"));
