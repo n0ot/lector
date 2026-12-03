@@ -50,6 +50,7 @@ enum Request {
     SetVolume(f32),
     SetVoice(String),
     ConfigureServer(SpeechServerSpec),
+    DiscoverVoices(mpsc::SyncSender<std::result::Result<OptionState, String>>),
     Start(mpsc::SyncSender<std::result::Result<(), String>>),
 }
 
@@ -71,6 +72,7 @@ impl Request {
             | Self::SetVolume(_)
             | Self::SetVoice(_)
             | Self::ConfigureServer(_)
+            | Self::DiscoverVoices(_)
             | Self::Start(_) => 0,
         }
     }
@@ -428,17 +430,13 @@ impl Mailbox {
         Ok(())
     }
 
-    fn enqueue_start(
-        &self,
-        completed: mpsc::SyncSender<std::result::Result<(), String>>,
-    ) -> DriverResult<()> {
+    fn enqueue_fence(&self, request: Request) -> DriverResult<()> {
         let mut state = self.lock()?;
         if state.shutdown {
             return Err(anyhow!("speech worker has shut down"));
         }
-        // Configuration and speech emitted while init.lua was loading must be
-        // observed before this activation fence.
-        state.requests.push_back(Request::Start(completed));
+        // Activation and explicit queries must observe previously queued work.
+        state.requests.push_back(request);
         drop(state);
         self.available.notify_one();
         Ok(())
@@ -645,6 +643,19 @@ impl Driver for BoundedAsyncDriver {
             .unwrap_or_default()
     }
 
+    fn voice_option_state(&mut self) -> DriverResult<OptionState> {
+        let snapshot = self.option_state();
+        if !snapshot.voice_discovery_pending {
+            return Ok(snapshot);
+        }
+        let (send, receive) = mpsc::sync_channel(1);
+        self.mailbox.enqueue_fence(Request::DiscoverVoices(send))?;
+        receive
+            .recv_timeout(Duration::from_secs(15))
+            .map_err(|error| anyhow!("wait for speech voice discovery: {error}"))?
+            .map_err(anyhow::Error::msg)
+    }
+
     fn set_rate_option(&mut self, rate: f32) -> DriverResult<SetOptionOutcome> {
         if !rate_is_normalized(rate) {
             return Err(anyhow!("speech rate must be between 0 and 100 inclusive"));
@@ -738,7 +749,7 @@ impl Driver for BoundedAsyncDriver {
 
     fn start(&mut self) -> DriverResult<()> {
         let (completed_tx, completed_rx) = mpsc::sync_channel(1);
-        self.mailbox.enqueue_start(completed_tx)?;
+        self.mailbox.enqueue_fence(Request::Start(completed_tx))?;
         completed_rx
             .recv_timeout(Duration::from_secs(15))
             .map_err(|error| anyhow!("wait for speech backend startup: {error}"))?
@@ -826,6 +837,13 @@ fn run_worker(
                 driver.set_voice_option(&voice_id).map(|_| ())
             }
             NextRequest::Request(Request::ConfigureServer(spec)) => driver.configure_server(spec),
+            NextRequest::Request(Request::DiscoverVoices(completed)) => {
+                let result = driver
+                    .voice_option_state()
+                    .map_err(|error| format!("{error:#}"));
+                let _ = completed.send(result);
+                Ok(())
+            }
             NextRequest::Request(Request::Start(completed)) => {
                 let result = driver.start();
                 ordered_utterances.store(driver.supports_ordered_utterances(), Ordering::Release);

@@ -69,6 +69,8 @@ pub struct OptionState {
     pub voice_status: CapabilityStatus,
     pub voice_selection_status: CapabilityStatus,
     pub voices: Option<Vec<VoiceInfo>>,
+    /// The current host supports voice discovery and has not been queried yet.
+    pub voice_discovery_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,6 +258,12 @@ pub trait Driver {
             rate_status: CapabilityStatus::Supported,
             ..OptionState::default()
         }
+    }
+
+    /// Resolve optional voice metadata on explicit access. Ordinary speech and
+    /// navigation use the nonblocking option snapshot.
+    fn voice_option_state(&mut self) -> DriverResult<OptionState> {
+        Ok(self.option_state())
     }
 
     /// Capability-aware option assignment. Callers decide how an unavailable
@@ -491,10 +499,12 @@ impl Speech {
         Self::new(Box::new(SilentDriver))
     }
 
-    pub(crate) fn configuration_candidate(&self) -> (Speech, Rc<RefCell<ConfiguredSpeechOptions>>) {
+    pub(crate) fn configuration_candidate(
+        &mut self,
+    ) -> Result<(Speech, Rc<RefCell<ConfiguredSpeechOptions>>)> {
         let configured = Rc::new(RefCell::new(ConfiguredSpeechOptions::default()));
         let driver = ConfigurationDriver {
-            state: self.driver.option_state(),
+            state: self.driver.voice_option_state().map_err(Error::Driver)?,
             fallback_rate: self.driver.get_rate(),
             configured: Rc::clone(&configured),
         };
@@ -506,7 +516,7 @@ impl Speech {
         candidate.symbol_level = self.symbol_level;
         candidate.paragraph_pause = self.paragraph_pause;
         candidate.tones = self.tones;
-        (candidate, configured)
+        Ok((candidate, configured))
     }
 
     pub(crate) fn apply_configured_options(
@@ -866,12 +876,12 @@ impl Speech {
         Ok(())
     }
 
-    pub fn voice(&self) -> Option<VoiceInfo> {
-        self.driver.option_state().voice
+    pub fn voice(&mut self) -> Option<VoiceInfo> {
+        self.driver.voice_option_state().ok()?.voice
     }
 
-    pub fn voices(&self) -> Option<Vec<VoiceInfo>> {
-        self.driver.option_state().voices
+    pub fn voices(&mut self) -> Option<Vec<VoiceInfo>> {
+        self.driver.voice_option_state().ok()?.voices
     }
 
     pub fn set_voice_option(&mut self, voice_id: &str) -> Result<SetOptionOutcome> {
@@ -879,7 +889,11 @@ impl Speech {
         if state.voice_selection_status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
         }
-        if let Some(voices) = state.voices
+        if let Some(voices) = self
+            .driver
+            .voice_option_state()
+            .map_err(Error::Driver)?
+            .voices
             && !voices.iter().any(|voice| voice.id == voice_id)
         {
             return Err(Error::Driver(anyhow::anyhow!(

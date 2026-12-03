@@ -683,18 +683,7 @@ impl Supervisor {
                 Err(error) => warn_option_failure("reading volume", &error),
             }
         }
-        if capabilities.voices.list {
-            match process.host.list_voices() {
-                Ok(voices) => state.voices = Some(voices),
-                Err(error) => warn_option_failure("listing voices", &error),
-            }
-        }
-        if capabilities.voices.current {
-            match process.host.current_voice() {
-                Ok(current) => state.voice = current.voice,
-                Err(error) => warn_option_failure("reading the current voice", &error),
-            }
-        }
+        state.voice_discovery_pending = capabilities.voices.list || capabilities.voices.current;
         self.option_state = state;
         self.publish_reader_state();
     }
@@ -1177,6 +1166,30 @@ impl Driver for Supervisor {
             self.session_rate = applied;
         }
         Ok(applied)
+    }
+
+    fn voice_option_state(&mut self) -> DriverResult<OptionState> {
+        if !std::mem::take(&mut self.option_state.voice_discovery_pending) {
+            return Ok(self.option_state());
+        }
+        let process = self
+            .active
+            .as_mut()
+            .expect("voice discovery requires an active host");
+        let capabilities = process.host.capabilities().clone();
+        if capabilities.voices.list {
+            match process.host.list_voices() {
+                Ok(voices) => self.option_state.voices = Some(voices),
+                Err(error) => warn_option_failure("listing voices", &error),
+            }
+        }
+        if capabilities.voices.current {
+            match process.host.current_voice() {
+                Ok(current) => self.option_state.voice = current.voice,
+                Err(error) => warn_option_failure("reading the current voice", &error),
+            }
+        }
+        Ok(self.option_state())
     }
 
     fn option_state(&self) -> OptionState {
@@ -2049,7 +2062,12 @@ mod tests {
         );
         harness.supervisor.start().unwrap();
 
-        let options = harness.supervisor.option_state();
+        assert_eq!(
+            active.lock().unwrap().calls,
+            [Call::SetVoice("voice-a".to_owned())]
+        );
+        let options = harness.supervisor.voice_option_state().unwrap();
+        assert_eq!(harness.supervisor.voice_option_state().unwrap(), options);
         assert_eq!(options.rate_status, CapabilityStatus::Unsupported);
         assert_eq!(options.rate, None);
         assert_eq!(options.pitch_status, CapabilityStatus::Unsupported);

@@ -74,6 +74,12 @@ lector.o.speech.voice = "voice-id"
   end
   ```
 
+Lector applies a configured voice before the first announcement. It asks the
+running speech server for its voice list and current voice the first time you
+read or change a voice setting, or when you reload your configuration. That
+operation waits for the server. Subsequent reads use the cached information
+until the server restarts or is replaced.
+
 Not every engine supports every setting. If the engine cannot report a
 setting, reading it gives `nil`. Assigning a setting the engine does not
 support, a rate outside 0 to 100, or an unknown voice raises an error and
