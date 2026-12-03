@@ -21,6 +21,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Keep voice metadata RPCs out of the initial speech and rapid navigation burst.
+// This deadline only gates optional work during the worker's existing idle poll.
+const VOICE_DISCOVERY_QUIET: Duration = Duration::from_millis(250);
+
+struct VoiceDiscovery {
+    after: Instant,
+    current: bool,
+}
+
 const CRASH_WINDOW: Duration = Duration::from_secs(30);
 const MAX_EVENTS: usize = 32;
 const MAX_PENDING_SPEECH_BYTES: usize = 256 * 1024;
@@ -379,6 +388,7 @@ pub struct Supervisor {
     desired_voice: Option<String>,
     pending_voice: Option<String>,
     option_state: OptionState,
+    voice_discovery: Option<VoiceDiscovery>,
     pending_speech: VecDeque<PendingSpeech>,
     pending_speech_bytes: usize,
     pending_speech_paused: bool,
@@ -433,6 +443,7 @@ impl Supervisor {
             desired_voice: None,
             pending_voice: None,
             option_state: OptionState::default(),
+            voice_discovery: None,
             pending_speech: VecDeque::new(),
             pending_speech_bytes: 0,
             pending_speech_paused: false,
@@ -587,6 +598,7 @@ impl Supervisor {
 
     fn clear_active(&mut self) -> Option<ManagedProcess> {
         self.option_state = OptionState::default();
+        self.voice_discovery = None;
         let old = self.active.take();
         self.publish_reader_state();
         old
@@ -683,9 +695,37 @@ impl Supervisor {
                 Err(error) => warn_option_failure("reading volume", &error),
             }
         }
-        state.voice_discovery_pending = capabilities.voices.list || capabilities.voices.current;
+        state.voice_list_pending = capabilities.voices.list;
+        self.voice_discovery =
+            (capabilities.voices.list || capabilities.voices.current).then(|| VoiceDiscovery {
+                after: (self.now)() + VOICE_DISCOVERY_QUIET,
+                current: capabilities.voices.current,
+            });
         self.option_state = state;
         self.publish_reader_state();
+    }
+
+    /// Return to queued speech and controls between the two metadata RPCs.
+    fn discover_next_voice_option(&mut self) -> DriverResult<()> {
+        let Some(discovery) = &mut self.voice_discovery else {
+            return Ok(());
+        };
+        if (self.now)() < discovery.after {
+            return Ok(());
+        }
+        let list = std::mem::take(&mut self.option_state.voice_list_pending);
+        if !list || !discovery.current {
+            self.voice_discovery = None;
+        }
+        if list {
+            self.option_state.voices =
+                Some(self.call_host("list voices", |host| host.list_voices())?);
+        } else {
+            self.option_state.voice = self
+                .call_host("read current voice", |host| host.current_voice())?
+                .voice;
+        }
+        Ok(())
     }
 
     fn startup(&mut self) -> DriverResult<()> {
@@ -815,18 +855,18 @@ impl Supervisor {
         Ok(())
     }
 
-    fn call_host(
+    fn call_host<T>(
         &mut self,
         operation: &'static str,
-        call: impl FnOnce(&mut dyn Host) -> DriverResult<()>,
-    ) -> DriverResult<()> {
+        call: impl FnOnce(&mut dyn Host) -> DriverResult<T>,
+    ) -> DriverResult<T> {
         self.ensure_available()?;
         let result = {
             let process = self.active.as_mut().expect("active checked above");
             call(process.host.as_mut())
         };
         let Err(error) = result else {
-            return Ok(());
+            return result;
         };
         if !is_transport_failure(&error) {
             return Err(error);
@@ -1042,6 +1082,9 @@ impl Driver for Supervisor {
             self.pending_speech_bytes = 0;
             self.pending_speech_paused = false;
         }
+        if let Some(discovery) = &mut self.voice_discovery {
+            discovery.after = (self.now)() + VOICE_DISCOVERY_QUIET;
+        }
         self.call_managed("speak", |manager, host| {
             manager.submit_with_cues(host, id.clone(), text.to_owned(), interrupt, boundary, cues)
         })
@@ -1117,7 +1160,8 @@ impl Driver for Supervisor {
         }
         let result = self.call_managed("event", SpeechManager::poll);
         self.publish_reader_state();
-        result
+        result?;
+        self.discover_next_voice_option()
     }
 
     fn get_rate(&self) -> f32 {
@@ -1166,30 +1210,6 @@ impl Driver for Supervisor {
             self.session_rate = applied;
         }
         Ok(applied)
-    }
-
-    fn voice_option_state(&mut self) -> DriverResult<OptionState> {
-        if !std::mem::take(&mut self.option_state.voice_discovery_pending) {
-            return Ok(self.option_state());
-        }
-        let process = self
-            .active
-            .as_mut()
-            .expect("voice discovery requires an active host");
-        let capabilities = process.host.capabilities().clone();
-        if capabilities.voices.list {
-            match process.host.list_voices() {
-                Ok(voices) => self.option_state.voices = Some(voices),
-                Err(error) => warn_option_failure("listing voices", &error),
-            }
-        }
-        if capabilities.voices.current {
-            match process.host.current_voice() {
-                Ok(current) => self.option_state.voice = current.voice,
-                Err(error) => warn_option_failure("reading the current voice", &error),
-            }
-        }
-        Ok(self.option_state())
     }
 
     fn option_state(&self) -> OptionState {
@@ -1361,6 +1381,7 @@ mod tests {
         capabilities: crate::speech::protocol::SpeechCapabilities,
         voices: Vec<VoiceInfo>,
         current_voice: Option<VoiceInfo>,
+        list_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
     }
 
     impl Default for FakeState {
@@ -1378,6 +1399,7 @@ mod tests {
                 capabilities: Default::default(),
                 voices: Vec::new(),
                 current_voice: None,
+                list_gate: None,
             }
         }
     }
@@ -1465,6 +1487,12 @@ mod tests {
         fn list_voices(&mut self) -> DriverResult<Vec<VoiceInfo>> {
             let mut state = self.state.lock().unwrap();
             state.calls.push(Call::ListVoices);
+            if let Some((entered, release)) = state.list_gate.take() {
+                entered.send(()).unwrap();
+                release
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("release voice lookup");
+            }
             Ok(state.voices.clone())
         }
 
@@ -2062,12 +2090,16 @@ mod tests {
         );
         harness.supervisor.start().unwrap();
 
+        harness.supervisor.poll().unwrap();
+        assert!(harness.supervisor.option_state().voice_list_pending);
         assert_eq!(
             active.lock().unwrap().calls,
             [Call::SetVoice("voice-a".to_owned())]
         );
-        let options = harness.supervisor.voice_option_state().unwrap();
-        assert_eq!(harness.supervisor.voice_option_state().unwrap(), options);
+        harness.advance(VOICE_DISCOVERY_QUIET);
+        harness.supervisor.poll().unwrap();
+        harness.supervisor.poll().unwrap();
+        let options = harness.supervisor.option_state();
         assert_eq!(options.rate_status, CapabilityStatus::Unsupported);
         assert_eq!(options.rate, None);
         assert_eq!(options.pitch_status, CapabilityStatus::Unsupported);
@@ -2090,6 +2122,78 @@ mod tests {
             active.lock().unwrap().calls,
             [Call::SetVoice("voice-a".to_owned()), Call::ListVoices,]
         );
+    }
+
+    #[test]
+    fn voice_queries_yield_between_reads_and_discard_work_for_a_replaced_host() {
+        let mut harness = Harness::new();
+        let first = fake_state();
+        first.lock().unwrap().capabilities.voices.list = true;
+        first.lock().unwrap().capabilities.voices.current = true;
+        harness.push_driver(Arc::clone(&first));
+        harness.supervisor.start().unwrap();
+        harness.advance(VOICE_DISCOVERY_QUIET);
+        harness.supervisor.poll().unwrap();
+        assert_eq!(harness.supervisor.option_state().voices, Some(Vec::new()));
+        assert!(!first.lock().unwrap().calls.contains(&Call::GetVoice));
+
+        let second = fake_state();
+        second.lock().unwrap().capabilities.voices.current = true;
+        harness.push_driver(Arc::clone(&second));
+        harness
+            .supervisor
+            .configure_server(SpeechServerSpec::Native)
+            .unwrap();
+        assert!(harness.supervisor.option_state().voices.is_none());
+        harness.advance(VOICE_DISCOVERY_QUIET);
+        harness.supervisor.poll().unwrap();
+        harness.supervisor.poll().unwrap();
+        assert_eq!(
+            second
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|call| **call == Call::GetVoice)
+                .count(),
+            1
+        );
+        assert!(!first.lock().unwrap().calls.contains(&Call::GetVoice));
+    }
+
+    #[test]
+    fn stalled_voice_discovery_leaves_foreground_settings_and_speech_nonblocking() {
+        let harness = Harness::new();
+        let host = fake_state();
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        {
+            let mut state = host.lock().unwrap();
+            state.capabilities.voices.list = true;
+            state.capabilities.voices.select = true;
+            state.list_gate = Some((entered, gate));
+        }
+        harness.push_driver(host);
+        let worker = crate::speech::worker::BoundedAsyncDriver::new(harness.supervisor).unwrap();
+        let mut speech = crate::speech::Speech::new(Box::new(worker));
+        speech.start().unwrap();
+        *harness.now.lock().unwrap() += VOICE_DISCOVERY_QUIET;
+        started
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker entered voice lookup");
+        assert!(speech.voices().is_none());
+        assert!(speech.voice().is_none());
+        assert!(
+            speech
+                .set_voice_option("sample")
+                .unwrap_err()
+                .to_string()
+                .contains("loading")
+        );
+        let (candidate, _) = speech.configuration_candidate();
+        assert!(candidate.voices().is_none());
+        speech.speak("sample", true).unwrap();
+        release.send(()).unwrap();
     }
 
     #[test]

@@ -292,9 +292,9 @@ impl ScreenReader {
     }
 
     pub(crate) fn lua_reload_candidate(
-        &mut self,
-    ) -> Result<(ScreenReader, Rc<RefCell<speech::ConfiguredSpeechOptions>>)> {
-        let (speech, configured_speech_options) = self.speech.configuration_candidate()?;
+        &self,
+    ) -> (ScreenReader, Rc<RefCell<speech::ConfiguredSpeechOptions>>) {
+        let (speech, configured_speech_options) = self.speech.configuration_candidate();
         let mut candidate = ScreenReader::new(speech);
         candidate.options = self.options.clone();
         candidate.clipboard = self.clipboard.clone();
@@ -307,7 +307,7 @@ impl ScreenReader {
             .unwrap_or_else(|| self.speech_server_spec.clone());
         candidate.lua_startup_speech_server_spec = self.lua_startup_speech_server_spec.clone();
         candidate.lua_reload_staging = true;
-        Ok((candidate, configured_speech_options))
+        (candidate, configured_speech_options)
     }
 
     pub(crate) fn startup_lua_speech_server_spec(&self) -> &SpeechServerSpec {

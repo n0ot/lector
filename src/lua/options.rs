@@ -13,19 +13,6 @@ use anyhow::{Context, anyhow};
 use mlua::{Error, IntoLua, Lua, Result, Value};
 
 pub(super) fn get(access: &ReaderAccess, name: &str) -> Result<OptionValue> {
-    match name {
-        "speech.voice" => {
-            return access.with_mut(|sr| {
-                Ok(OptionValue::Text(
-                    sr.speech_mut().voice().map(|voice| voice.id),
-                ))
-            });
-        }
-        "speech.voices" => {
-            return access.with_mut(|sr| Ok(OptionValue::Voices(sr.speech_mut().voices())));
-        }
-        _ => {}
-    }
     access.with(|sr| get_option(sr, name).map_err(Error::external))
 }
 
@@ -136,6 +123,8 @@ fn get_option(sr: &ScreenReader, option: &str) -> anyhow::Result<OptionValue> {
         "speech.pitch" => Number(sr.speech().pitch()),
         "speech.volume" => Number(sr.speech().volume()),
         "speech.paragraph_pause_ms" => Integer(sr.speech().paragraph_pause_ms()),
+        "speech.voice" => Text(sr.speech().voice().map(|voice| voice.id)),
+        "speech.voices" => Voices(sr.speech().voices()),
         "symbol_level" => Text(Some(sr.speech().symbol_level().to_string())),
         "legacy_escape_timeout_ms" => Integer(sr.legacy_escape_timeout_ms().into()),
         "time_format" => Text(Some(sr.time_format().as_str().to_owned())),

@@ -104,7 +104,7 @@ pub(crate) fn reload_configuration(screen_reader: &mut ScreenReader) -> anyhow::
         ));
     }
 
-    let (mut candidate, configured_speech_options) = screen_reader.lua_reload_candidate()?;
+    let (mut candidate, configured_speech_options) = screen_reader.lua_reload_candidate();
     let lua = install_configuration_context(&mut candidate)
         .context("create replacement Lua configuration context")?;
     enter(&lua, &mut candidate, || {
@@ -801,7 +801,7 @@ mod tests {
                 voice: Some(current.clone()),
                 voice_status: CapabilityStatus::Supported,
                 voice_selection_status: CapabilityStatus::Supported,
-                voice_discovery_pending: false,
+                voice_list_pending: false,
                 voices: Some(vec![current, voice("voice-b", "Voice B")]),
             },
             rates: Rc::clone(&rates),
@@ -1280,7 +1280,7 @@ mod tests {
         assert!(super::enter(&old, &mut reader, || alias.call::<()>(())).is_err());
         assert!(alias.call::<()>(()).is_err());
         assert!(!reader.help_mode());
-        let (mut candidate, _) = reader.lua_reload_candidate().unwrap();
+        let (mut candidate, _) = reader.lua_reload_candidate();
         let candidate_lua = super::install_configuration_context(&mut candidate).unwrap();
         super::enter(&candidate_lua, &mut candidate, || {
             candidate_lua.load("lector.o.help_mode = true").exec()

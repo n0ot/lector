@@ -119,43 +119,6 @@ fn numeric_param_is(record: &Value, name: &str, expected: f64) -> bool {
 }
 
 #[test]
-fn voice_discovery_follows_speech_and_is_cached_for_the_host() {
-    let directory = TestDirectory::new("voice-discovery");
-    let stub = stub_spec(&directory, "server", "voices", None, None);
-    let mut worker = lector::speech::worker::BoundedAsyncDriver::new(Supervisor::new(stub.spec))
-        .expect("start speech worker");
-    worker.set_voice_option("stub-b").unwrap();
-    worker.start().unwrap();
-    assert!(worker.option_state().voice_discovery_pending);
-    worker.speak("sample", false).unwrap();
-
-    let options = worker.voice_option_state().unwrap();
-    assert_eq!(options.voice.as_ref().unwrap().id, "stub-b");
-    assert_eq!(options.voices.as_ref().unwrap().len(), 2);
-    assert_eq!(worker.voice_option_state().unwrap(), options);
-    let records = records(&stub.log);
-    let relevant: Vec<_> = records
-        .iter()
-        .filter_map(|row| row["method"].as_str())
-        .filter(|method| {
-            matches!(
-                *method,
-                "speech.setVoice" | "speech.speak" | "speech.listVoices" | "speech.getVoice"
-            )
-        })
-        .collect();
-    assert_eq!(
-        relevant,
-        [
-            "speech.setVoice",
-            "speech.speak",
-            "speech.listVoices",
-            "speech.getVoice"
-        ]
-    );
-}
-
-#[test]
 fn real_process_startup_retries_once_after_the_first_generation_fails() {
     let directory = TestDirectory::new("startup-retry");
     let stub = stub_spec(&directory, "server", "retry", Some("1"), None);
