@@ -879,15 +879,19 @@ impl TmuxPaneSet {
             program_status = std::mem::take(shadow.program_status_mut());
             Some(shadow)
         };
+        let capture_is_alternate = recovered
+            .metadata
+            .as_ref()
+            .map_or(state.metadata.alternate_on, |sample| sample.alternate_on);
         view.process_changes(&capture_screen_bytes(
-            state.metadata.alternate_on,
+            capture_is_alternate,
             output,
             line_flags,
         ));
         let replay_buffered =
             !view.screen().has_visible_non_whitespace_content() && !buffered.is_empty();
-        // The sampled cursor belongs to the captured cells. When falling back
-        // to buffered output, keep the cursor used for replay instead.
+        // The sampled screen and cursor belong to the captured cells. Replay
+        // from the inventory screen and cursor if no visible cells were captured.
         let (cursor_x, cursor_y, cursor_visible, cursor_shape) =
             if let Some(metadata) = recovered.metadata.as_ref().filter(|_| !replay_buffered) {
                 (
@@ -905,6 +909,13 @@ impl TmuxPaneSet {
                 )
             };
         let mut bytes = Vec::new();
+        if replay_buffered && capture_is_alternate != state.metadata.alternate_on {
+            bytes.extend_from_slice(if state.metadata.alternate_on {
+                b"\x1b[?1049h"
+            } else {
+                b"\x1b[?1049l"
+            });
+        }
         append_capture_cursor(&mut bytes, cursor_x, cursor_y, cursor_visible, cursor_shape);
         view.process_changes(&bytes);
         if replay_buffered {
@@ -1756,6 +1767,52 @@ mod synchronization_tests {
 
         let screen = panes.pane_view(pane_id).unwrap().live_screen();
         assert_eq!(screen.cursor_position(), (0, 3));
+    }
+
+    #[test]
+    fn bootstrap_restores_the_screen_mode_sampled_with_the_captured_cells() {
+        let topology = split_topology();
+        let mut panes = TmuxPaneSet::new(1);
+        let pane_id = PaneId(20);
+        panes.reconcile(&topology).unwrap();
+        let metadata = PaneCaptureMetadata {
+            pane_id,
+            left: 0,
+            top: 0,
+            width: 40,
+            height: 24,
+            dead: false,
+            cursor_x: 6,
+            cursor_y: 0,
+            cursor_visible: true,
+            cursor_shape: "default".to_owned(),
+            alternate_on: true,
+            pane_in_mode: 0,
+            history_size: 0,
+            program_status: None,
+        };
+
+        panes
+            .apply_bootstrap_capture(
+                pane_id,
+                CommandStatus::Success,
+                &[b"sample".to_vec()],
+                false,
+                BootstrapTerminalState {
+                    metadata: Some(metadata),
+                    pending_escape: Vec::new(),
+                },
+                0,
+            )
+            .unwrap();
+
+        let pane = panes.pane_view(pane_id).unwrap();
+        assert!(pane.live_screen().alternate_screen());
+        assert!(pane.contents_full().contains("sample"));
+        panes.process_output(pane_id, b"\x1b[?1049l").unwrap();
+        let pane = panes.pane_view(pane_id).unwrap();
+        assert!(!pane.live_screen().alternate_screen());
+        assert!(!pane.contents_full().contains("sample"));
     }
 
     #[test]
