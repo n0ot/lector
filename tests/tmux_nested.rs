@@ -6,10 +6,9 @@ use lector::{
     tmux_model::INVENTORY_REPLY_COUNT,
     views,
 };
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     cell::{Cell, RefCell},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc,
@@ -2079,9 +2078,8 @@ fn destroyed_ordinary_parent_pane_releases_its_gateway_detector() {
 struct RealNestedHarness {
     receiver: mpsc::Receiver<Vec<u8>>,
     writer: Box<dyn Write + Send>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: std::process::Child,
     read_thread: Option<thread::JoinHandle<()>>,
-    _master: Box<dyn MasterPty + Send>,
     outer_socket: PathBuf,
     inner_socket: PathBuf,
 }
@@ -2097,56 +2095,31 @@ impl RealNestedHarness {
         let suffix = format!("{}-{unique}", std::process::id());
         let outer_socket = socket_dir.join(format!("no-{suffix}.sock"));
         let inner_socket = socket_dir.join(format!("ni-{suffix}.sock"));
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut command = CommandBuilder::new("tmux");
-        command.args([
-            "-S",
-            outer_socket.to_str().unwrap(),
-            "-f",
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/tmux-prefix.conf"
-            ),
-            "-CC",
-            "new-session",
-            "-s",
-            "nested-outer",
-            "/bin/sh",
-        ]);
-        command.env("TERM", "xterm-256color");
-        let child = pair.slave.spawn_command(command).unwrap();
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let read_thread = thread::spawn(move || {
-            let mut buffer = [0_u8; 4096];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) => {
-                        if sender.send(buffer[..count].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.raw_os_error() == Some(5) => break,
-                    Err(error) => panic!("read nested tmux PTY: {error}"),
-                }
-            }
-        });
+        // The child control client still runs in an actual outer pane PTY.
+        let super::RealTmuxControlStream {
+            child,
+            writer,
+            receiver,
+            reader,
+        } = super::spawn_real_tmux_control_stream(
+            &outer_socket,
+            &[
+                "-f",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/fixtures/tmux-prefix.conf"
+                ),
+                "new-session",
+                "-s",
+                "nested-outer",
+                "/bin/sh",
+            ],
+        );
         Self {
             receiver,
             writer,
             child,
-            read_thread: Some(read_thread),
-            _master: pair.master,
+            read_thread: Some(reader),
             outer_socket,
             inner_socket,
         }

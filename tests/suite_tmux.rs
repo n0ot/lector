@@ -123,6 +123,67 @@ fn real_tmux_fixture_client(socket: &std::path::Path) -> String {
     clients[0].to_owned()
 }
 
+// The plain control client uses the same records as -CC, with framing
+// supplied by the fixture. Use this when the control client's terminal is
+// outside the behavior under test. The actual pane PTYs are unchanged.
+struct RealTmuxControlStream {
+    child: std::process::Child,
+    writer: Box<dyn std::io::Write + Send>,
+    receiver: mpsc::Receiver<Vec<u8>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+fn spawn_real_tmux_control_stream(
+    socket: &std::path::Path,
+    args: &[&str],
+) -> RealTmuxControlStream {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("tmux")
+        .arg("-S")
+        .arg(socket)
+        .arg("-C")
+        .args(args)
+        .env("TERM", "xterm-256color")
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start tmux control stream");
+    let writer = Box::new(child.stdin.take().expect("tmux control stdin"));
+    let mut stdout = child.stdout.take().expect("tmux control stdout");
+    let (sender, receiver) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        if sender.send(b"\x1bP1000p".to_vec()).is_err() {
+            return;
+        }
+        let mut bytes = [0; 4096];
+        loop {
+            match stdout.read(&mut bytes) {
+                Ok(0) => {
+                    let _ = sender.send(b"\x1b\\".to_vec());
+                    return;
+                }
+                Ok(count) => {
+                    if sender.send(bytes[..count].to_vec()).is_err() {
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => panic!("read tmux control stream: {error}"),
+            }
+        }
+    });
+    RealTmuxControlStream {
+        child,
+        writer,
+        receiver,
+        reader,
+    }
+}
+
 fn serialize_real_tmux_test() -> MutexGuard<'static, ()> {
     assert_eq!(
         std::env::var_os("LECTOR_REAL_TMUX_CONTAINER").as_deref(),

@@ -8,10 +8,9 @@ use lector::{
     tmux_model::{INVENTORY_REPLY_COUNT, PaneId, SessionId, WindowId},
     views,
 };
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     cell::{Cell, RefCell},
-    io::{Read, Write},
+    io::Write,
     path::PathBuf,
     rc::Rc,
     sync::mpsc,
@@ -819,7 +818,6 @@ fn real_tmux_ignores_background_activity_and_reports_pane_bells() {
         &[
             "-f",
             "/dev/null",
-            "-CC",
             "new-session",
             "-s",
             &session,
@@ -1626,44 +1624,18 @@ struct RealTmuxClient {
     physical: Vec<u8>,
     writer: Box<dyn Write + Send>,
     receiver: mpsc::Receiver<Vec<u8>>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
+    child: std::process::Child,
     reader: Option<thread::JoinHandle<()>>,
-    _master: Box<dyn portable_pty::MasterPty + Send>,
 }
 
 impl RealTmuxClient {
     fn start(socket: &std::path::Path, args: &[&str]) -> Self {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
-        let mut command = CommandBuilder::new("tmux");
-        command.args(["-S", socket.to_str().unwrap()]);
-        command.args(args);
-        command.env("TERM", "xterm-256color");
-        command.env_remove("TMUX");
-        command.env_remove("TMUX_PANE");
-        let child = pair.slave.spawn_command(command).unwrap();
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
-        let (sender, receiver) = mpsc::channel();
-        let reader = thread::spawn(move || {
-            let mut buffer = [0; 4096];
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(count) if sender.send(buffer[..count].to_vec()).is_err() => break,
-                    Ok(_) => {}
-                    Err(error) if error.raw_os_error() == Some(5) => break,
-                    Err(error) => panic!("read control PTY: {error}"),
-                }
-            }
-        });
+        let super::RealTmuxControlStream {
+            child,
+            writer,
+            receiver,
+            reader,
+        } = super::spawn_real_tmux_control_stream(socket, args);
         let recorder = Recorder::default();
         let stack = views::ViewStack::new(Box::new(views::PtyView::new(24, 80)));
         Self {
@@ -1675,12 +1647,11 @@ impl RealTmuxClient {
             receiver,
             child,
             reader: Some(reader),
-            _master: pair.master,
         }
     }
 
     fn attach(socket: &std::path::Path, session: &str) -> Self {
-        Self::start(socket, &["-CC", "attach", "-t", session])
+        Self::start(socket, &["attach", "-t", session])
     }
 
     fn drive(&mut self, case: &str, done: impl FnMut(&mut App) -> bool) {

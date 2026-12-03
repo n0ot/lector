@@ -12,14 +12,12 @@ use lector::{
     tmux_panes::LayoutPane,
     views,
 };
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::{
     cell::Cell,
-    io::{Read, Write},
+    io::Write,
     path::PathBuf,
     rc::Rc,
     sync::mpsc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 use terminput::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -745,14 +743,6 @@ fn real_tmux_byte_echo_paste_mouse_resize_and_output_flood_harness() {
     std::fs::create_dir_all(&socket_dir).unwrap();
     let socket = socket_dir.join(format!("input-{}-{unique}.sock", std::process::id()));
     let session = format!("lector_input_{}_{unique}", std::process::id());
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .unwrap();
     let child_program = concat!(
         "/usr/bin/perl -e '$|=1; system q(stty raw -echo); print q(READY); ",
         "$m=0; while (sysread(STDIN,$c,1)) { $n=ord($c); ",
@@ -761,39 +751,22 @@ fn real_tmux_byte_echo_paste_mouse_resize_and_output_flood_harness() {
         "elsif ($n==33) { print q(F) x 131072; } ",
         "else { printf qq(%02x), $n; } }'",
     );
-    let mut command = CommandBuilder::new("tmux");
-    command.args([
-        "-S",
-        socket.to_str().unwrap(),
-        "-f",
-        "/dev/null",
-        "-CC",
-        "new-session",
-        "-s",
-        &session,
-        child_program,
-    ]);
-    command.env("TERM", "xterm-256color");
-    let mut child = pair.slave.spawn_command(command).unwrap();
-    drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().unwrap();
-    let mut writer = pair.master.take_writer().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let read_thread = thread::spawn(move || {
-        let mut buffer = [0_u8; 8192];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if sender.send(buffer[..count].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(error) if error.raw_os_error() == Some(5) => break,
-                Err(error) => panic!("read real tmux input PTY: {error}"),
-            }
-        }
-    });
+    let super::RealTmuxControlStream {
+        mut child,
+        mut writer,
+        receiver,
+        reader: read_thread,
+    } = super::spawn_real_tmux_control_stream(
+        &socket,
+        &[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-s",
+            &session,
+            child_program,
+        ],
+    );
 
     let stack = views::ViewStack::new(Box::new(views::PtyView::new(24, 80)));
     let mut app = App::new(stack).unwrap();
@@ -986,7 +959,9 @@ fn real_tmux_byte_echo_paste_mouse_resize_and_output_flood_harness() {
         &mut app,
         &mut sr,
         &receiver,
-        writer.as_mut(),
+        // The fixture killed the server. The pipe carries the exit reply and
+        // closes, so there is no control client to accept queued commands.
+        &mut std::io::sink(),
         &mut physical,
         |app| app.tmux_connection_count() == 0,
     );
