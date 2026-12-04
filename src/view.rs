@@ -1140,10 +1140,13 @@ impl View {
             // later prompt switches back to ordinary diff-based reading.
             self.prepare_accessible_document_comparison();
         }
-        if frozen {
+        if self.presentation_tracking || frozen {
             // The parser may already be drawing a newer frame. Advance the
             // speech baseline only to the snapshot whose render receipt has
-            // completed, never to that newer live engine state.
+            // completed, never to that newer live engine state. Under
+            // presentation tracking, `committed_snapshot` already maintains
+            // the exact presented frame and history in both Frozen and
+            // caught-up Live states.
             self.prev_screen = self.committed_snapshot.clone();
         } else {
             let visible_offset = self.review_scrollback;
@@ -1530,14 +1533,19 @@ impl View {
     }
 
     pub fn snapshot_with_history(&mut self) -> TerminalSnapshot {
-        if matches!(
-            self.accessibility_read_state,
-            AccessibilityReadState::Frozen { .. }
-        ) {
+        if self.accessibility_uses_committed_snapshot() {
             self.committed_snapshot.clone()
         } else {
             self.engine.snapshot_with_history()
         }
+    }
+
+    fn accessibility_uses_committed_snapshot(&self) -> bool {
+        self.presentation_tracking
+            || matches!(
+                self.accessibility_read_state,
+                AccessibilityReadState::Frozen { .. }
+            )
     }
 
     fn publish_synchronized_output(
@@ -3594,10 +3602,17 @@ impl View {
         if self.text_caches.document.current.valid {
             return;
         }
+        let use_committed = self.accessibility_uses_committed_snapshot();
         let mut cache = std::mem::take(&mut self.text_caches.document.current);
         cache.refresh(|out, links| {
-            self.snapshot_with_history()
-                .physical_contents_with_links_into(true, out, links);
+            if use_committed {
+                self.committed_snapshot
+                    .physical_contents_with_links_into(true, out, links);
+            } else {
+                self.engine
+                    .snapshot_with_history()
+                    .physical_contents_with_links_into(true, out, links);
+            }
         });
         self.text_caches.document.current = cache;
     }
@@ -3805,6 +3820,16 @@ fn snapshot_at_scrollback(snapshot: &TerminalSnapshot, scrollback: usize) -> Ter
 /// uncovered on the physical terminal.
 fn fit_snapshot_to_geometry(snapshot: &mut TerminalSnapshot, geometry: TerminalGeometry) {
     let cols = usize::from(geometry.cols);
+    if snapshot.geometry == geometry
+        && snapshot.rows.len() == usize::from(geometry.rows)
+        && snapshot.rows.iter().all(|row| {
+            row.cells.len() == cols && !row.cells.last().is_some_and(crate::terminal::Cell::is_wide)
+        })
+    {
+        snapshot.cursor.row = snapshot.cursor.row.min(geometry.rows.saturating_sub(1));
+        snapshot.cursor.col = snapshot.cursor.col.min(geometry.cols.saturating_sub(1));
+        return;
+    }
     let rows = Arc::make_mut(&mut snapshot.rows);
     for row in rows.iter_mut() {
         let cells = Arc::make_mut(&mut row.cells);
@@ -3913,11 +3938,12 @@ mod tests {
 
     use super::{
         ApplicationAccessibilityPolicy, PRESENTED_HISTORY_MAX_DELTA_DEPTH,
-        PRESENTED_HISTORY_MAX_RETAINED_ROWS, SessionStatus, View, compute_row_hashes, fnv1a_64,
+        PRESENTED_HISTORY_MAX_RETAINED_ROWS, SessionStatus, View, compute_row_hashes,
+        fit_snapshot_to_geometry, fnv1a_64,
     };
     use crate::{
         presentation::SurfaceId,
-        terminal::{HistoryPosition, SemanticKind as Osc133Kind, Viewport},
+        terminal::{HistoryPosition, SemanticKind as Osc133Kind, TerminalGeometry, Viewport},
     };
     use std::sync::Arc;
 
@@ -5664,5 +5690,112 @@ mod tests {
         view.process_changes(b"\x1B[H\x1B[2J> ");
         assert_eq!(view.screen().cursor_position(), (0, 2));
         assert!(!view.position_at_or_before_active_semantic_input((0, 3)));
+    }
+
+    #[test]
+    fn presentation_tracked_finalize_and_document_cache_avoid_full_history_ffi_and_preserve_diffs()
+    {
+        let mut tracked = View::new_with_scrollback(2, 12, 4);
+        let mut standalone = View::new_with_scrollback(2, 12, 4);
+        let seed = b"r0\r\nr1\r\nr2\r\nr3\r\nr4";
+        tracked.process_changes(seed);
+        standalone.process_changes(seed);
+        tracked.finalize_changes(1);
+        tracked.enable_presentation_tracking();
+        standalone.finalize_changes(1);
+
+        // Steady-state caught-up Live path (with scrolled-back review viewport).
+        tracked.set_accessible_scrollback(2);
+        standalone.set_accessible_scrollback(2);
+        let chunk_one = b"\r\nr5\r\nr6";
+        tracked.process_changes(chunk_one);
+        standalone.process_changes(chunk_one);
+        let frame_one = tracked.capture_live_presentation_frame(SurfaceId(1));
+        assert!(tracked.apply_presented_frame(frame_one));
+
+        tracked.engine.reset_snapshot_refresh_counts();
+        tracked.prepare_document_contents_cache();
+        standalone.prepare_document_contents_cache();
+        assert_eq!(
+            tracked.document_contents_cached(),
+            standalone.document_contents_cached()
+        );
+        tracked.finalize_changes(2);
+        standalone.finalize_changes(2);
+        assert_eq!(
+            tracked.engine.history_snapshot_extract_count(),
+            0,
+            "caught-up presentation-tracked finalize/cache must not extract history via FFI"
+        );
+        assert_eq!(tracked.prev_screen(), standalone.prev_screen());
+        assert_eq!(tracked.scrollback(), standalone.scrollback());
+        assert_eq!(tracked.scrollback(), 4);
+        assert_eq!(
+            tracked.snapshot_with_history(),
+            standalone.snapshot_with_history()
+        );
+        assert_eq!(tracked.engine.history_snapshot_extract_count(), 0);
+
+        // Frozen parser-ahead path (partial receipt behind live revision).
+        tracked.process_changes(b"\r\nr7");
+        standalone.process_changes(b"\r\nr7");
+        let frame_two = tracked.capture_live_presentation_frame(SurfaceId(1));
+        tracked.process_changes(b"\r\nr8");
+        assert!(tracked.apply_presented_frame(frame_two));
+
+        tracked.engine.reset_snapshot_refresh_counts();
+        tracked.prepare_document_contents_cache();
+        standalone.prepare_document_contents_cache();
+        assert_eq!(
+            tracked.document_contents_cached(),
+            standalone.document_contents_cached()
+        );
+        tracked.finalize_changes(3);
+        standalone.finalize_changes(3);
+        assert_eq!(
+            tracked.engine.history_snapshot_extract_count(),
+            0,
+            "frozen presentation-tracked finalize/cache must not extract history via FFI"
+        );
+        assert_eq!(tracked.prev_screen(), standalone.prev_screen());
+        assert_eq!(
+            tracked.prev_screen().history_origin,
+            standalone.prev_screen().history_origin
+        );
+        assert_eq!(
+            tracked.prev_screen().scrollback_extent,
+            standalone.prev_screen().scrollback_extent
+        );
+    }
+
+    #[test]
+    fn fit_snapshot_to_geometry_preserves_arc_identity_when_geometry_matches() {
+        let mut view = View::new(3, 6);
+        view.process_changes("a界b\r\nsecond".as_bytes());
+        let mut snapshot = view.snapshot_with_history();
+        let original_rows = Arc::clone(&snapshot.rows);
+        let original_cells: Vec<_> = snapshot
+            .rows
+            .iter()
+            .map(|row| Arc::clone(&row.cells))
+            .collect();
+
+        let geometry = snapshot.geometry;
+        fit_snapshot_to_geometry(&mut snapshot, geometry);
+
+        assert!(Arc::ptr_eq(&snapshot.rows, &original_rows));
+        for (row, original) in snapshot.rows.iter().zip(&original_cells) {
+            assert!(Arc::ptr_eq(&row.cells, original));
+        }
+
+        // Non-matching geometry still resizes and clears a split wide lead cell.
+        let mut shrunk = snapshot.clone();
+        shrunk.cursor.row = 2;
+        shrunk.cursor.col = 5;
+        fit_snapshot_to_geometry(&mut shrunk, TerminalGeometry::from_cells(2, 2));
+        assert_eq!(shrunk.rows.len(), 2);
+        assert_eq!(shrunk.rows[0].cells.len(), 2);
+        assert!(!shrunk.rows[0].cells[1].is_wide());
+        assert_eq!(shrunk.cursor_position(), (1, 1));
     }
 }
