@@ -2515,13 +2515,33 @@ impl App {
     }
 
     fn queue_due_tmux_pane_resyncs(&mut self) -> Result<()> {
+        if !self.tmux_connections.iter().any(|connection| {
+            connection
+                .pane_flow
+                .values()
+                .any(|flow| flow.resync_after_ms.is_some())
+        }) {
+            return Ok(());
+        }
+        let now_ms = self.clock.now_ms();
+        if !self.tmux_connections.iter().any(|connection| {
+            connection.pane_flow.values().any(|flow| {
+                matches!(
+                    flow.status,
+                    TmuxFlowStatus::Resynchronizing | TmuxFlowStatus::ResyncFailed
+                ) && flow
+                    .resync_after_ms
+                    .is_some_and(|deadline| deadline <= now_ms)
+            })
+        }) {
+            return Ok(());
+        }
         let active_gateway_path = self.live_tmux_gateway_carriers();
         let presented_connection = self
             .view_stack
             .presented_tmux_connection_mut()
             .filter(|view| !view.is_showing_portal())
             .map(|view| view.connection_id());
-        let now_ms = self.clock.now_ms();
         let presented_panes = self
             .tmux_connections
             .iter()

@@ -165,533 +165,6 @@ fn consume_application_accessibility(
     Ok(policy)
 }
 
-#[cfg(test)]
-mod stabilization_tests {
-    use super::{
-        App, DIFF_DELAY, MIN_ADAPTIVE_DIFF_DELAY, PresentedUpdateStatus, StabilizationBurst,
-        StabilizationCommitReason, StabilizationDecision, StabilizationProfile,
-        stabilization_decision, stabilization_input_is_recent,
-    };
-    use crate::{
-        output_scheduler::OutputSchedulerConfig,
-        presentation::{SurfaceId, ViewId},
-        terminal::ScreenIdentity,
-        views::{MessageView, PtyView, ViewStack},
-    };
-
-    fn app_with_presented_update(bytes: &[u8]) -> App {
-        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
-        let mut app = App::new(stack).expect("create app");
-        app.enable_output_scheduler(OutputSchedulerConfig::default());
-        let view = app.view_stack.root_mut().model();
-        view.process_changes(bytes);
-        let frame = view.capture_live_presentation_frame(SurfaceId(1));
-        assert!(view.apply_presented_frame(frame));
-        app
-    }
-
-    fn burst(first_output_ms: u128, last_output_ms: u128, delay_ms: u16) -> StabilizationBurst {
-        StabilizationBurst {
-            first_output_ms,
-            last_output_ms,
-            delay_ms,
-        }
-    }
-
-    #[test]
-    fn desktop_opener_pending_work_uses_deadlines_and_reports_failure_after_review_closes() {
-        use crate::{screen_reader::ScreenReader, speech};
-        use std::{cell::RefCell, rc::Rc, sync::mpsc};
-        struct Recorder(Rc<RefCell<Vec<String>>>);
-        impl speech::Driver for Recorder {
-            fn speak(&mut self, text: &str, _: bool) -> anyhow::Result<()> {
-                self.0.borrow_mut().push(text.to_owned());
-                Ok(())
-            }
-            fn stop(&mut self) -> anyhow::Result<()> {
-                Ok(())
-            }
-            fn get_rate(&self) -> f32 {
-                1.0
-            }
-            fn set_rate(&mut self, _: f32) -> anyhow::Result<()> {
-                Ok(())
-            }
-        }
-        let mut app = App::new(ViewStack::new(Box::new(PtyView::new(4, 20)))).unwrap();
-        let spoken = Rc::new(RefCell::new(Vec::new()));
-        let mut sr = ScreenReader::new(speech::Speech::new(Box::new(Recorder(spoken.clone()))));
-        let (release, wait) = mpsc::channel();
-        let now = app.clock.now_ms();
-        app.url_opener
-            .open_with("https://example.test", now, move |_| {
-                wait.recv().unwrap();
-                Err("modeled opener failure".into())
-            })
-            .unwrap();
-        assert!(!app.has_overlay());
-        assert_eq!(app.url_opener.next_poll_ms(), Some(now + 50));
-        assert!(
-            app.scheduled_output_timeout()
-                .is_some_and(|timeout| timeout <= std::time::Duration::from_millis(50))
-        );
-        release.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while app.url_opener.next_poll_ms().is_some() {
-            app.handle_tick(&mut sr, &mut Vec::new(), &mut Vec::new())
-                .unwrap();
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
-        assert!(
-            spoken
-                .borrow()
-                .iter()
-                .any(|text| text.contains("modeled opener failure"))
-        );
-    }
-
-    #[test]
-    fn application_transaction_blocks_every_commit_reason_and_deadline() {
-        let update = PresentedUpdateStatus {
-            synchronized_output_closed: true,
-            completes_linear_output_record: true,
-            ..PresentedUpdateStatus::default()
-        };
-        let decision = stabilization_decision(400, burst(100, 390, 30), update, true);
-        assert_eq!(
-            decision,
-            StabilizationDecision::BlockedByApplicationTransaction
-        );
-        assert_eq!(decision.deadline_ms(400), None);
-    }
-
-    #[test]
-    fn synchronized_output_close_commits_immediately() {
-        let update = PresentedUpdateStatus {
-            synchronized_output_closed: true,
-            ..PresentedUpdateStatus::default()
-        };
-        assert_eq!(
-            stabilization_decision(100, burst(100, 100, 30), update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::SynchronizedOutput)
-        );
-    }
-
-    #[test]
-    fn ordinary_output_uses_the_quiet_fallback() {
-        let update = PresentedUpdateStatus::default();
-        assert_eq!(
-            stabilization_decision(129, burst(100, 100, 30), update, false),
-            StabilizationDecision::WaitUntil(130)
-        );
-        assert_eq!(
-            stabilization_decision(130, burst(100, 100, 30), update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::QuietWindow)
-        );
-    }
-
-    #[test]
-    fn exact_commit_reasons_have_stable_precedence_over_fallback_timers() {
-        let mut update = PresentedUpdateStatus {
-            synchronized_output_closed: true,
-            completes_linear_output_record: true,
-            ..PresentedUpdateStatus::default()
-        };
-        let current_burst = burst(100, 190, 30);
-        assert_eq!(
-            stabilization_decision(200, current_burst, update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::SynchronizedOutput)
-        );
-        update.synchronized_output_closed = false;
-        assert_eq!(
-            stabilization_decision(200, current_burst, update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::LinearOutputRecord)
-        );
-        update.completes_linear_output_record = false;
-        assert_eq!(
-            stabilization_decision(200, current_burst, update, false),
-            StabilizationDecision::WaitUntil(220)
-        );
-    }
-
-    #[test]
-    fn parser_continuation_ignores_quiet_and_commits_only_at_the_hard_boundary() {
-        let update = PresentedUpdateStatus {
-            parser_continuation: true,
-            ..PresentedUpdateStatus::default()
-        };
-        assert_eq!(
-            stabilization_decision(399, burst(100, 120, 8), update, false),
-            StabilizationDecision::WaitUntil(400)
-        );
-        assert_eq!(
-            stabilization_decision(400, burst(100, 120, 8), update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::HardDeadline)
-        );
-    }
-
-    #[test]
-    fn ordinary_quiet_and_hard_deadlines_commit_at_their_exact_boundaries() {
-        let update = PresentedUpdateStatus {
-            adaptive_quiet_trainable: true,
-            ..PresentedUpdateStatus::default()
-        };
-        let quiet_burst = burst(100, 120, 30);
-        assert_eq!(
-            stabilization_decision(149, quiet_burst, update, false),
-            StabilizationDecision::WaitUntil(150)
-        );
-        let quiet = stabilization_decision(150, quiet_burst, update, false);
-        assert_eq!(
-            quiet,
-            StabilizationDecision::Commit(StabilizationCommitReason::QuietWindow)
-        );
-        assert!(
-            StabilizationCommitReason::QuietWindow.trains_adaptive_quiet(update),
-            "only an ordinary quiet commit should train"
-        );
-
-        let hard_burst = burst(100, 395, 30);
-        assert_eq!(
-            stabilization_decision(399, hard_burst, update, false),
-            StabilizationDecision::WaitUntil(400)
-        );
-        assert_eq!(
-            stabilization_decision(400, hard_burst, update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::HardDeadline)
-        );
-    }
-
-    #[test]
-    fn quiet_wins_at_a_shared_boundary_and_only_quiet_commits_train() {
-        let update = PresentedUpdateStatus {
-            adaptive_quiet_trainable: true,
-            ..PresentedUpdateStatus::default()
-        };
-        assert_eq!(
-            stabilization_decision(400, burst(100, 370, 30), update, false),
-            StabilizationDecision::Commit(StabilizationCommitReason::QuietWindow)
-        );
-        assert!(!StabilizationCommitReason::SynchronizedOutput.trains_adaptive_quiet(update));
-        assert!(!StabilizationCommitReason::HardDeadline.trains_adaptive_quiet(update));
-        assert!(StabilizationCommitReason::QuietWindow.trains_adaptive_quiet(update));
-        assert!(stabilization_input_is_recent(400, Some(100)));
-        assert!(!stabilization_input_is_recent(401, Some(100)));
-    }
-
-    #[test]
-    fn quiet_single_write_bursts_reduce_the_fallback_delay_gradually() {
-        let mut profile = StabilizationProfile::default();
-        let mut now = 0;
-        for _ in 0..40 {
-            profile.observe_output(now, None, true);
-            profile.finish_burst(now + u128::from(profile.delay_ms), now, true);
-            now += 1_000;
-        }
-        assert!(profile.delay_ms < DIFF_DELAY);
-        assert!(profile.delay_ms >= MIN_ADAPTIVE_DIFF_DELAY);
-    }
-
-    #[test]
-    fn a_late_continuation_raises_the_learned_quiet_window_immediately() {
-        let mut profile = StabilizationProfile {
-            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
-            ..StabilizationProfile::default()
-        };
-        profile.observe_output(100, None, true);
-        profile.finish_burst(108, 100, true);
-
-        profile.observe_output(125, None, true);
-
-        assert_eq!(profile.delay_ms, 29);
-        assert_eq!(profile.learned_floor_ms, 29);
-    }
-
-    #[test]
-    fn a_nontraining_late_burst_cannot_retain_a_provisional_delay_raise() {
-        let mut profile = StabilizationProfile {
-            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
-            ..StabilizationProfile::default()
-        };
-        profile.observe_output(100, None, true);
-        profile.finish_burst(108, 100, true);
-
-        profile.observe_output(125, None, false);
-        assert_eq!(profile.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
-        profile.finish_burst(155, 125, false);
-
-        // A burst may look ordinary at first and become structural later. Its
-        // provisional protection applies to the in-flight burst only and is
-        // rolled back when the complete classifier rejects training.
-        profile.observe_output(1_000, None, true);
-        profile.finish_burst(1_008, 1_000, true);
-        profile.observe_output(1_025, None, true);
-        assert!(profile.delay_ms > MIN_ADAPTIVE_DIFF_DELAY);
-        profile.observe_output(1_026, None, false);
-        profile.finish_burst(1_056, 1_026, false);
-        assert_eq!(profile.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
-        assert_eq!(profile.learned_floor_ms, MIN_ADAPTIVE_DIFF_DELAY);
-    }
-
-    #[test]
-    fn mixed_bursts_remain_nontraining_in_either_batch_order() {
-        fn seeded_profile() -> StabilizationProfile {
-            let mut profile = StabilizationProfile {
-                delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
-                ..StabilizationProfile::default()
-            };
-            profile.observe_output(100, None, true);
-            profile.finish_burst(108, 100, true);
-            profile
-        }
-
-        let mut nontraining_first = seeded_profile();
-        nontraining_first.observe_output(125, None, false);
-        nontraining_first.observe_output(126, None, true);
-        nontraining_first.finish_burst(156, 126, true);
-        assert_eq!(nontraining_first.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
-        assert_eq!(nontraining_first.learned_floor_ms, MIN_ADAPTIVE_DIFF_DELAY);
-
-        let mut nontraining_last = seeded_profile();
-        nontraining_last.observe_output(125, None, true);
-        assert!(nontraining_last.delay_ms > MIN_ADAPTIVE_DIFF_DELAY);
-        nontraining_last.observe_output(126, None, false);
-        // The cumulative presented summary can end in an ordinary-looking
-        // state. Burst-local eligibility must still reject both the earlier
-        // title/structural gap and the provisional late-continuation raise.
-        nontraining_last.finish_burst(156, 126, true);
-        assert_eq!(nontraining_last.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
-        assert_eq!(nontraining_last.learned_floor_ms, MIN_ADAPTIVE_DIFF_DELAY);
-    }
-
-    #[test]
-    fn a_new_input_does_not_misclassify_the_next_response_as_a_continuation() {
-        let mut profile = StabilizationProfile {
-            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
-            ..StabilizationProfile::default()
-        };
-        profile.observe_output(100, Some(90), true);
-        profile.finish_burst(108, 100, true);
-
-        profile.observe_output(125, Some(120), true);
-
-        assert_eq!(profile.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
-    }
-
-    #[test]
-    fn presented_update_status_collects_each_accessibility_commit_hint() {
-        let mut linear = app_with_presented_update(b"line\r\n");
-        let status = linear.active_presented_update_status();
-        assert!(status.context.is_some());
-        assert!(status.finalization_pending);
-        assert!(status.completes_linear_output_record);
-
-        let mut explicit = app_with_presented_update(b"\x1b[?2026hworking\x1b[?2026l");
-        let status = explicit.active_presented_update_status();
-        assert!(status.finalization_pending);
-        assert!(status.synchronized_output_closed);
-
-        let mut prompt = app_with_presented_update(b"\x1b]133;A\x07prompt");
-        let status = prompt.active_presented_update_status();
-        assert!(status.finalization_pending);
-        assert!(!status.synchronized_output_closed);
-
-        let mut continuation = app_with_presented_update(b"visible\x1b[");
-        let status = continuation.active_presented_update_status();
-        assert!(status.finalization_pending);
-        assert!(status.parser_continuation);
-        assert!(!status.adaptive_quiet_trainable);
-    }
-
-    #[test]
-    fn shell_semantics_do_not_hide_a_completed_linear_output_record() {
-        let mut app = app_with_presented_update(
-            b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\nsecond\r\n",
-        );
-        let status = app.active_presented_update_status();
-
-        assert!(status.completes_linear_output_record);
-    }
-
-    #[test]
-    fn fragmented_shell_semantics_do_not_hide_a_completed_linear_output_record() {
-        let mut app = app_with_presented_update(b"\x1b]133;A\x07$ \x1b]133;B\x07");
-        {
-            let view = app.view_stack.root_mut().model();
-            view.finalize_changes(0);
-            for bytes in [
-                b"run\r\n\x1b[?2004l\r".as_slice(),
-                b"\x01\x1b[0 q\x02\x1b]2;run\x07\x1b]133;C;\x07".as_slice(),
-                b"first\r\nsecond\r\n".as_slice(),
-            ] {
-                view.process_changes(bytes);
-                let frame = view.capture_live_presentation_frame(SurfaceId(1));
-                assert!(view.apply_presented_frame(frame));
-            }
-        }
-
-        let update = app
-            .view_stack
-            .root_mut()
-            .model()
-            .accessibility_update_summary();
-        assert!(
-            update.has_linear_output_report(),
-            "fragmented semantic stream lost linear provenance: {update:?}"
-        );
-        assert!(
-            update.completes_linear_output_record(),
-            "fragmented semantic stream lost its completed record: {update:?}"
-        );
-        let status = app.active_presented_update_status();
-        assert!(status.completes_linear_output_record);
-    }
-
-    #[test]
-    fn presented_update_status_is_inactive_without_a_presented_active_base() {
-        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
-        let mut unscheduled = App::new(stack).expect("create app");
-        assert_eq!(
-            unscheduled.active_presented_update_status(),
-            PresentedUpdateStatus::default()
-        );
-
-        let mut overlay = app_with_presented_update(b"line\r\n");
-        overlay
-            .view_stack
-            .push(Box::new(MessageView::new(4, 20, "notice", "foreground")));
-        assert_eq!(
-            overlay.active_presented_update_status(),
-            PresentedUpdateStatus::default()
-        );
-    }
-
-    #[test]
-    fn nontraining_bursts_keep_the_legacy_quiet_window() {
-        let mut profile = StabilizationProfile {
-            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
-            ..StabilizationProfile::default()
-        };
-
-        profile.observe_output(100, None, true);
-        assert_eq!(
-            profile.burst().expect("trainable burst").delay_ms,
-            MIN_ADAPTIVE_DIFF_DELAY
-        );
-        profile.observe_output(101, None, false);
-        assert_eq!(profile.burst().expect("mixed burst").delay_ms, DIFF_DELAY);
-        profile.finish_burst(131, 101, false);
-
-        profile.observe_output(200, None, false);
-        assert_eq!(
-            profile.burst().expect("structural burst").delay_ms,
-            DIFF_DELAY
-        );
-    }
-
-    #[test]
-    fn stabilization_profile_owns_and_clears_its_burst_deadlines() {
-        let mut profile = StabilizationProfile::default();
-        profile.observe_output(100, None, true);
-        profile.observe_output(125, None, true);
-
-        let burst = profile.burst().expect("active burst");
-        assert_eq!(burst.first_output_ms, 100);
-        assert_eq!(burst.last_output_ms, 125);
-        assert_eq!(burst.delay_ms, DIFF_DELAY);
-
-        profile.finish_burst(155, 125, true);
-        assert_eq!(profile.burst(), None);
-
-        profile.rebase_burst_deadline(200);
-        profile.observe_output(225, None, true);
-        let burst = profile.burst().expect("rebased burst");
-        assert_eq!((burst.first_output_ms, burst.last_output_ms), (200, 225));
-        profile.cancel_burst_context();
-        assert_eq!(profile.burst(), None);
-
-        profile.observe_output(300, None, true);
-        profile.reset_context();
-        assert_eq!(profile.burst(), None);
-        profile.observe_output(400, None, true);
-        let burst = profile.burst().expect("new context burst");
-        assert_eq!((burst.first_output_ms, burst.last_output_ms), (400, 400));
-        assert_eq!(burst.delay_ms, DIFF_DELAY);
-    }
-
-    #[test]
-    fn retired_profile_churn_is_pruned_before_burst_cancellation() {
-        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
-        let mut app = App::new(stack).expect("create app");
-        let mut retained_capacity_ceiling = None;
-        let root_id = app.view_stack.root_mut().model().view_id();
-        for screen in [ScreenIdentity::Primary, ScreenIdentity::Alternate] {
-            let mut profile = StabilizationProfile::default();
-            profile.observe_output(1, None, true);
-            app.stabilization_profiles.insert(
-                super::AccessibilityContext {
-                    view_id: root_id,
-                    screen,
-                },
-                profile,
-            );
-        }
-
-        for generation in 0..32_u64 {
-            for offset in 0..128_u64 {
-                let mut profile = StabilizationProfile::default();
-                profile.observe_output(generation.saturating_add(2).into(), None, true);
-                app.stabilization_profiles.insert(
-                    super::AccessibilityContext {
-                        view_id: ViewId(
-                            u64::MAX
-                                .saturating_sub(generation.saturating_mul(128))
-                                .saturating_sub(offset),
-                        ),
-                        screen: ScreenIdentity::Primary,
-                    },
-                    profile,
-                );
-            }
-
-            let expanded_capacity = app.stabilization_profiles.capacity();
-            app.prune_retired_accessibility_views();
-            assert_eq!(
-                app.stabilization_profiles.len(),
-                2,
-                "only the two live root-screen profiles may reach the cancellation scan"
-            );
-            let maximum_reasonable_capacity =
-                app.stabilization_profiles.len().saturating_mul(4).max(16);
-            assert!(
-                app.stabilization_profiles.capacity()
-                    <= maximum_reasonable_capacity.saturating_mul(2),
-                "profile storage retained capacity {} for only {} live profiles",
-                app.stabilization_profiles.capacity(),
-                app.stabilization_profiles.len()
-            );
-            assert!(
-                app.stabilization_profiles.capacity() < expanded_capacity,
-                "pruning retired profiles must release their backing storage"
-            );
-            let ceiling =
-                *retained_capacity_ceiling.get_or_insert(app.stabilization_profiles.capacity());
-            assert!(
-                app.stabilization_profiles.capacity() <= ceiling,
-                "repeated retired-view churn must not grow retained profile storage"
-            );
-        }
-
-        app.cancel_stabilization_bursts();
-        assert!(
-            app.stabilization_profiles
-                .values()
-                .all(|profile| profile.burst().is_none())
-        );
-    }
-}
-
 fn speak_application_cursor_line(sr: &mut ScreenReader, view: &View) -> Result<()> {
     sr.speak_application_cursor_line(view)?;
     Ok(())
@@ -3271,7 +2744,38 @@ impl App {
             .is_some_and(OutputScheduler::application_synchronization_holds_output)
     }
 
-    pub fn scheduled_output_timeout(&mut self) -> Option<time::Duration> {
+    fn next_wake_deadline_ms(&mut self, now_ms: u128) -> Option<u128> {
+        let presented_transition_ready = (self.pending_view_announcement
+            || self.pending_tmux_location_announcement.is_some())
+            && self.accessibility_announcement_ready();
+        let pending_read_ready = self.pending_active_view_read.is_some()
+            && self.pending_active_view_read == self.presented_accessibility_view
+            && self.logical_accessibility_view_is_presented();
+        let color_wait_pending = self
+            .startup_probe_broker
+            .as_ref()
+            .is_some_and(|broker| broker.color_wait_pending(now_ms));
+        let pending_tmux_command_ready = if color_wait_pending {
+            self.pending_tmux_commands
+                .iter()
+                .take_while(|command| {
+                    !matches!(command.kind, PendingTmuxCommandKind::ColorReport(_))
+                })
+                .next()
+                .is_some()
+        } else {
+            !self.pending_tmux_commands.is_empty()
+        };
+        if presented_transition_ready
+            || pending_read_ready
+            || pending_tmux_command_ready
+            || !self.pending_tmux_background_output.is_empty()
+            || self.view_stack.active_mut().wants_tick()
+            || !self.pending_direct_gateway_input.is_empty()
+        {
+            return Some(0);
+        }
+
         let output_deadline = self
             .output_scheduler
             .as_ref()
@@ -3297,7 +2801,6 @@ impl App {
             .map(|last_at| last_at.saturating_add(self.pending_input_timeout_ms));
         let lua_automation_deadline = self.lua_automation_deadline_ms();
         let presented_update = self.active_presented_update_status();
-        let now_ms = self.clock.now_ms();
         let accessibility_blocked = self.application_transaction_blocks_stabilization(
             presented_update.application_transaction_open,
         );
@@ -3312,7 +2815,7 @@ impl App {
         } else {
             None
         };
-        let deadline = output_deadline
+        output_deadline
             .into_iter()
             .chain(gateway_deadline)
             .chain(pane_resync_deadline)
@@ -3347,7 +2850,12 @@ impl App {
                     .map(|release| release.release_at_ms)
                     .min(),
             )
-            .min()?;
+            .min()
+    }
+
+    pub fn scheduled_output_timeout(&mut self) -> Option<time::Duration> {
+        let now_ms = self.clock.now_ms();
+        let deadline = self.next_wake_deadline_ms(now_ms)?;
         let remaining = deadline.saturating_sub(now_ms);
         Some(time::Duration::from_millis(
             remaining.try_into().unwrap_or(u64::MAX),
@@ -3485,73 +2993,9 @@ impl App {
     }
 
     pub fn wants_tick(&mut self) -> bool {
-        let presented_transition_ready = (self.pending_view_announcement
-            || self.pending_tmux_location_announcement.is_some())
-            && self.accessibility_announcement_ready();
-        let pending_read_ready = self.pending_active_view_read.is_some()
-            && self.pending_active_view_read == self.presented_accessibility_view
-            && self.logical_accessibility_view_is_presented();
-        let color_wait_pending = self
-            .startup_probe_broker
-            .as_ref()
-            .is_some_and(|broker| broker.color_wait_pending(self.clock.now_ms()));
-        let pending_tmux_command_ready = if color_wait_pending {
-            self.pending_tmux_commands
-                .iter()
-                .take_while(|command| {
-                    !matches!(command.kind, PendingTmuxCommandKind::ColorReport(_))
-                })
-                .next()
-                .is_some()
-        } else {
-            !self.pending_tmux_commands.is_empty()
-        };
-        self.url_opener
-            .next_poll_ms()
-            .is_some_and(|deadline| deadline <= self.clock.now_ms())
-            || presented_transition_ready
-            || pending_read_ready
-            || !self.pending_tmux_background_output.is_empty()
-            || self.view_stack.active_mut().wants_tick()
-            || pending_tmux_command_ready
-            || !self.pending_direct_gateway_input.is_empty()
-            || self
-                .lua_automation_deadline_ms()
-                .is_some_and(|deadline| deadline <= self.clock.now_ms())
-            || self
-                .tmux_termination_deadline_ms
-                .is_some_and(|deadline| deadline <= self.clock.now_ms())
-            || self.nested_tmux_gateways.values().any(|gateway| {
-                gateway
-                    .termination_deadline_ms
-                    .is_some_and(|deadline| deadline <= self.clock.now_ms())
-            })
-            || self
-                .pending_force_abandon
-                .as_ref()
-                .is_some_and(|pending| pending.deadline_ms <= self.clock.now_ms())
-            || self
-                .pending_graceful_teardown
-                .as_ref()
-                .and_then(|pending| pending.awaiting_deadline_ms)
-                .is_some_and(|deadline| deadline <= self.clock.now_ms())
-            || self.tmux_connections.iter().any(|connection| {
-                connection.pane_flow.values().any(|flow| {
-                    !flow.resync_requested
-                        && flow
-                            .resync_after_ms
-                            .is_some_and(|deadline| deadline <= self.clock.now_ms())
-                })
-            })
-            || self
-                .output_scheduler
-                .as_ref()
-                .and_then(OutputScheduler::next_deadline_ms)
-                .is_some_and(|deadline| deadline <= self.clock.now_ms())
-            || self
-                .deferred_kitty_releases
-                .iter()
-                .any(|release| release.release_at_ms <= self.clock.now_ms())
+        let now_ms = self.clock.now_ms();
+        self.next_wake_deadline_ms(now_ms)
+            .is_some_and(|deadline| deadline <= now_ms)
     }
 
     pub fn has_overlay(&self) -> bool {
@@ -3821,5 +3265,803 @@ impl App {
             ))),
             term_out,
         )
+    }
+}
+
+#[cfg(test)]
+mod stabilization_tests {
+    use super::{
+        App, DIFF_DELAY, MIN_ADAPTIVE_DIFF_DELAY, PresentedUpdateStatus, StabilizationBurst,
+        StabilizationCommitReason, StabilizationDecision, StabilizationProfile,
+        stabilization_decision, stabilization_input_is_recent,
+    };
+    use crate::{
+        output_scheduler::OutputSchedulerConfig,
+        presentation::{SurfaceId, ViewId},
+        terminal::ScreenIdentity,
+        views::{MessageView, PtyView, ViewStack},
+    };
+
+    fn app_with_presented_update(bytes: &[u8]) -> App {
+        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
+        let mut app = App::new(stack).expect("create app");
+        app.enable_output_scheduler(OutputSchedulerConfig::default());
+        let view = app.view_stack.root_mut().model();
+        view.process_changes(bytes);
+        let frame = view.capture_live_presentation_frame(SurfaceId(1));
+        assert!(view.apply_presented_frame(frame));
+        app
+    }
+
+    fn burst(first_output_ms: u128, last_output_ms: u128, delay_ms: u16) -> StabilizationBurst {
+        StabilizationBurst {
+            first_output_ms,
+            last_output_ms,
+            delay_ms,
+        }
+    }
+
+    #[test]
+    fn desktop_opener_pending_work_uses_deadlines_and_reports_failure_after_review_closes() {
+        use crate::{screen_reader::ScreenReader, speech};
+        use std::{cell::RefCell, rc::Rc, sync::mpsc};
+        struct Recorder(Rc<RefCell<Vec<String>>>);
+        impl speech::Driver for Recorder {
+            fn speak(&mut self, text: &str, _: bool) -> anyhow::Result<()> {
+                self.0.borrow_mut().push(text.to_owned());
+                Ok(())
+            }
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn get_rate(&self) -> f32 {
+                1.0
+            }
+            fn set_rate(&mut self, _: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let mut app = App::new(ViewStack::new(Box::new(PtyView::new(4, 20)))).unwrap();
+        let spoken = Rc::new(RefCell::new(Vec::new()));
+        let mut sr = ScreenReader::new(speech::Speech::new(Box::new(Recorder(spoken.clone()))));
+        let (release, wait) = mpsc::channel();
+        let now = app.clock.now_ms();
+        app.url_opener
+            .open_with("https://example.test", now, move |_| {
+                wait.recv().unwrap();
+                Err("modeled opener failure".into())
+            })
+            .unwrap();
+        assert!(!app.has_overlay());
+        assert_eq!(app.url_opener.next_poll_ms(), Some(now + 50));
+        assert!(
+            app.scheduled_output_timeout()
+                .is_some_and(|timeout| timeout <= std::time::Duration::from_millis(50))
+        );
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while app.url_opener.next_poll_ms().is_some() {
+            app.handle_tick(&mut sr, &mut Vec::new(), &mut Vec::new())
+                .unwrap();
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(
+            spoken
+                .borrow()
+                .iter()
+                .any(|text| text.contains("modeled opener failure"))
+        );
+    }
+
+    #[test]
+    fn application_transaction_blocks_every_commit_reason_and_deadline() {
+        let update = PresentedUpdateStatus {
+            synchronized_output_closed: true,
+            completes_linear_output_record: true,
+            ..PresentedUpdateStatus::default()
+        };
+        let decision = stabilization_decision(400, burst(100, 390, 30), update, true);
+        assert_eq!(
+            decision,
+            StabilizationDecision::BlockedByApplicationTransaction
+        );
+        assert_eq!(decision.deadline_ms(400), None);
+    }
+
+    #[test]
+    fn synchronized_output_close_commits_immediately() {
+        let update = PresentedUpdateStatus {
+            synchronized_output_closed: true,
+            ..PresentedUpdateStatus::default()
+        };
+        assert_eq!(
+            stabilization_decision(100, burst(100, 100, 30), update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::SynchronizedOutput)
+        );
+    }
+
+    #[test]
+    fn ordinary_output_uses_the_quiet_fallback() {
+        let update = PresentedUpdateStatus::default();
+        assert_eq!(
+            stabilization_decision(129, burst(100, 100, 30), update, false),
+            StabilizationDecision::WaitUntil(130)
+        );
+        assert_eq!(
+            stabilization_decision(130, burst(100, 100, 30), update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::QuietWindow)
+        );
+    }
+
+    #[test]
+    fn exact_commit_reasons_have_stable_precedence_over_fallback_timers() {
+        let mut update = PresentedUpdateStatus {
+            synchronized_output_closed: true,
+            completes_linear_output_record: true,
+            ..PresentedUpdateStatus::default()
+        };
+        let current_burst = burst(100, 190, 30);
+        assert_eq!(
+            stabilization_decision(200, current_burst, update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::SynchronizedOutput)
+        );
+        update.synchronized_output_closed = false;
+        assert_eq!(
+            stabilization_decision(200, current_burst, update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::LinearOutputRecord)
+        );
+        update.completes_linear_output_record = false;
+        assert_eq!(
+            stabilization_decision(200, current_burst, update, false),
+            StabilizationDecision::WaitUntil(220)
+        );
+    }
+
+    #[test]
+    fn parser_continuation_ignores_quiet_and_commits_only_at_the_hard_boundary() {
+        let update = PresentedUpdateStatus {
+            parser_continuation: true,
+            ..PresentedUpdateStatus::default()
+        };
+        assert_eq!(
+            stabilization_decision(399, burst(100, 120, 8), update, false),
+            StabilizationDecision::WaitUntil(400)
+        );
+        assert_eq!(
+            stabilization_decision(400, burst(100, 120, 8), update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::HardDeadline)
+        );
+    }
+
+    #[test]
+    fn ordinary_quiet_and_hard_deadlines_commit_at_their_exact_boundaries() {
+        let update = PresentedUpdateStatus {
+            adaptive_quiet_trainable: true,
+            ..PresentedUpdateStatus::default()
+        };
+        let quiet_burst = burst(100, 120, 30);
+        assert_eq!(
+            stabilization_decision(149, quiet_burst, update, false),
+            StabilizationDecision::WaitUntil(150)
+        );
+        let quiet = stabilization_decision(150, quiet_burst, update, false);
+        assert_eq!(
+            quiet,
+            StabilizationDecision::Commit(StabilizationCommitReason::QuietWindow)
+        );
+        assert!(
+            StabilizationCommitReason::QuietWindow.trains_adaptive_quiet(update),
+            "only an ordinary quiet commit should train"
+        );
+
+        let hard_burst = burst(100, 395, 30);
+        assert_eq!(
+            stabilization_decision(399, hard_burst, update, false),
+            StabilizationDecision::WaitUntil(400)
+        );
+        assert_eq!(
+            stabilization_decision(400, hard_burst, update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::HardDeadline)
+        );
+    }
+
+    #[test]
+    fn quiet_wins_at_a_shared_boundary_and_only_quiet_commits_train() {
+        let update = PresentedUpdateStatus {
+            adaptive_quiet_trainable: true,
+            ..PresentedUpdateStatus::default()
+        };
+        assert_eq!(
+            stabilization_decision(400, burst(100, 370, 30), update, false),
+            StabilizationDecision::Commit(StabilizationCommitReason::QuietWindow)
+        );
+        assert!(!StabilizationCommitReason::SynchronizedOutput.trains_adaptive_quiet(update));
+        assert!(!StabilizationCommitReason::HardDeadline.trains_adaptive_quiet(update));
+        assert!(StabilizationCommitReason::QuietWindow.trains_adaptive_quiet(update));
+        assert!(stabilization_input_is_recent(400, Some(100)));
+        assert!(!stabilization_input_is_recent(401, Some(100)));
+    }
+
+    #[test]
+    fn quiet_single_write_bursts_reduce_the_fallback_delay_gradually() {
+        let mut profile = StabilizationProfile::default();
+        let mut now = 0;
+        for _ in 0..40 {
+            profile.observe_output(now, None, true);
+            profile.finish_burst(now + u128::from(profile.delay_ms), now, true);
+            now += 1_000;
+        }
+        assert!(profile.delay_ms < DIFF_DELAY);
+        assert!(profile.delay_ms >= MIN_ADAPTIVE_DIFF_DELAY);
+    }
+
+    #[test]
+    fn a_late_continuation_raises_the_learned_quiet_window_immediately() {
+        let mut profile = StabilizationProfile {
+            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
+            ..StabilizationProfile::default()
+        };
+        profile.observe_output(100, None, true);
+        profile.finish_burst(108, 100, true);
+
+        profile.observe_output(125, None, true);
+
+        assert_eq!(profile.delay_ms, 29);
+        assert_eq!(profile.learned_floor_ms, 29);
+    }
+
+    #[test]
+    fn a_nontraining_late_burst_cannot_retain_a_provisional_delay_raise() {
+        let mut profile = StabilizationProfile {
+            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
+            ..StabilizationProfile::default()
+        };
+        profile.observe_output(100, None, true);
+        profile.finish_burst(108, 100, true);
+
+        profile.observe_output(125, None, false);
+        assert_eq!(profile.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
+        profile.finish_burst(155, 125, false);
+
+        // A burst may look ordinary at first and become structural later. Its
+        // provisional protection applies to the in-flight burst only and is
+        // rolled back when the complete classifier rejects training.
+        profile.observe_output(1_000, None, true);
+        profile.finish_burst(1_008, 1_000, true);
+        profile.observe_output(1_025, None, true);
+        assert!(profile.delay_ms > MIN_ADAPTIVE_DIFF_DELAY);
+        profile.observe_output(1_026, None, false);
+        profile.finish_burst(1_056, 1_026, false);
+        assert_eq!(profile.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
+        assert_eq!(profile.learned_floor_ms, MIN_ADAPTIVE_DIFF_DELAY);
+    }
+
+    #[test]
+    fn mixed_bursts_remain_nontraining_in_either_batch_order() {
+        fn seeded_profile() -> StabilizationProfile {
+            let mut profile = StabilizationProfile {
+                delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
+                ..StabilizationProfile::default()
+            };
+            profile.observe_output(100, None, true);
+            profile.finish_burst(108, 100, true);
+            profile
+        }
+
+        let mut nontraining_first = seeded_profile();
+        nontraining_first.observe_output(125, None, false);
+        nontraining_first.observe_output(126, None, true);
+        nontraining_first.finish_burst(156, 126, true);
+        assert_eq!(nontraining_first.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
+        assert_eq!(nontraining_first.learned_floor_ms, MIN_ADAPTIVE_DIFF_DELAY);
+
+        let mut nontraining_last = seeded_profile();
+        nontraining_last.observe_output(125, None, true);
+        assert!(nontraining_last.delay_ms > MIN_ADAPTIVE_DIFF_DELAY);
+        nontraining_last.observe_output(126, None, false);
+        // The cumulative presented summary can end in an ordinary-looking
+        // state. Burst-local eligibility must still reject both the earlier
+        // title/structural gap and the provisional late-continuation raise.
+        nontraining_last.finish_burst(156, 126, true);
+        assert_eq!(nontraining_last.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
+        assert_eq!(nontraining_last.learned_floor_ms, MIN_ADAPTIVE_DIFF_DELAY);
+    }
+
+    #[test]
+    fn a_new_input_does_not_misclassify_the_next_response_as_a_continuation() {
+        let mut profile = StabilizationProfile {
+            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
+            ..StabilizationProfile::default()
+        };
+        profile.observe_output(100, Some(90), true);
+        profile.finish_burst(108, 100, true);
+
+        profile.observe_output(125, Some(120), true);
+
+        assert_eq!(profile.delay_ms, MIN_ADAPTIVE_DIFF_DELAY);
+    }
+
+    #[test]
+    fn presented_update_status_collects_each_accessibility_commit_hint() {
+        let mut linear = app_with_presented_update(b"line\r\n");
+        let status = linear.active_presented_update_status();
+        assert!(status.context.is_some());
+        assert!(status.finalization_pending);
+        assert!(status.completes_linear_output_record);
+
+        let mut explicit = app_with_presented_update(b"\x1b[?2026hworking\x1b[?2026l");
+        let status = explicit.active_presented_update_status();
+        assert!(status.finalization_pending);
+        assert!(status.synchronized_output_closed);
+
+        let mut prompt = app_with_presented_update(b"\x1b]133;A\x07prompt");
+        let status = prompt.active_presented_update_status();
+        assert!(status.finalization_pending);
+        assert!(!status.synchronized_output_closed);
+
+        let mut continuation = app_with_presented_update(b"visible\x1b[");
+        let status = continuation.active_presented_update_status();
+        assert!(status.finalization_pending);
+        assert!(status.parser_continuation);
+        assert!(!status.adaptive_quiet_trainable);
+    }
+
+    #[test]
+    fn shell_semantics_do_not_hide_a_completed_linear_output_record() {
+        let mut app = app_with_presented_update(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07first\r\nsecond\r\n",
+        );
+        let status = app.active_presented_update_status();
+
+        assert!(status.completes_linear_output_record);
+    }
+
+    #[test]
+    fn fragmented_shell_semantics_do_not_hide_a_completed_linear_output_record() {
+        let mut app = app_with_presented_update(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        {
+            let view = app.view_stack.root_mut().model();
+            view.finalize_changes(0);
+            for bytes in [
+                b"run\r\n\x1b[?2004l\r".as_slice(),
+                b"\x01\x1b[0 q\x02\x1b]2;run\x07\x1b]133;C;\x07".as_slice(),
+                b"first\r\nsecond\r\n".as_slice(),
+            ] {
+                view.process_changes(bytes);
+                let frame = view.capture_live_presentation_frame(SurfaceId(1));
+                assert!(view.apply_presented_frame(frame));
+            }
+        }
+
+        let update = app
+            .view_stack
+            .root_mut()
+            .model()
+            .accessibility_update_summary();
+        assert!(
+            update.has_linear_output_report(),
+            "fragmented semantic stream lost linear provenance: {update:?}"
+        );
+        assert!(
+            update.completes_linear_output_record(),
+            "fragmented semantic stream lost its completed record: {update:?}"
+        );
+        let status = app.active_presented_update_status();
+        assert!(status.completes_linear_output_record);
+    }
+
+    #[test]
+    fn presented_update_status_is_inactive_without_a_presented_active_base() {
+        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
+        let mut unscheduled = App::new(stack).expect("create app");
+        assert_eq!(
+            unscheduled.active_presented_update_status(),
+            PresentedUpdateStatus::default()
+        );
+
+        let mut overlay = app_with_presented_update(b"line\r\n");
+        overlay
+            .view_stack
+            .push(Box::new(MessageView::new(4, 20, "notice", "foreground")));
+        assert_eq!(
+            overlay.active_presented_update_status(),
+            PresentedUpdateStatus::default()
+        );
+    }
+
+    #[test]
+    fn nontraining_bursts_keep_the_legacy_quiet_window() {
+        let mut profile = StabilizationProfile {
+            delay_ms: MIN_ADAPTIVE_DIFF_DELAY,
+            ..StabilizationProfile::default()
+        };
+
+        profile.observe_output(100, None, true);
+        assert_eq!(
+            profile.burst().expect("trainable burst").delay_ms,
+            MIN_ADAPTIVE_DIFF_DELAY
+        );
+        profile.observe_output(101, None, false);
+        assert_eq!(profile.burst().expect("mixed burst").delay_ms, DIFF_DELAY);
+        profile.finish_burst(131, 101, false);
+
+        profile.observe_output(200, None, false);
+        assert_eq!(
+            profile.burst().expect("structural burst").delay_ms,
+            DIFF_DELAY
+        );
+    }
+
+    #[test]
+    fn stabilization_profile_owns_and_clears_its_burst_deadlines() {
+        let mut profile = StabilizationProfile::default();
+        profile.observe_output(100, None, true);
+        profile.observe_output(125, None, true);
+
+        let burst = profile.burst().expect("active burst");
+        assert_eq!(burst.first_output_ms, 100);
+        assert_eq!(burst.last_output_ms, 125);
+        assert_eq!(burst.delay_ms, DIFF_DELAY);
+
+        profile.finish_burst(155, 125, true);
+        assert_eq!(profile.burst(), None);
+
+        profile.rebase_burst_deadline(200);
+        profile.observe_output(225, None, true);
+        let burst = profile.burst().expect("rebased burst");
+        assert_eq!((burst.first_output_ms, burst.last_output_ms), (200, 225));
+        profile.cancel_burst_context();
+        assert_eq!(profile.burst(), None);
+
+        profile.observe_output(300, None, true);
+        profile.reset_context();
+        assert_eq!(profile.burst(), None);
+        profile.observe_output(400, None, true);
+        let burst = profile.burst().expect("new context burst");
+        assert_eq!((burst.first_output_ms, burst.last_output_ms), (400, 400));
+        assert_eq!(burst.delay_ms, DIFF_DELAY);
+    }
+
+    #[test]
+    fn retired_profile_churn_is_pruned_before_burst_cancellation() {
+        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
+        let mut app = App::new(stack).expect("create app");
+        let mut retained_capacity_ceiling = None;
+        let root_id = app.view_stack.root_mut().model().view_id();
+        for screen in [ScreenIdentity::Primary, ScreenIdentity::Alternate] {
+            let mut profile = StabilizationProfile::default();
+            profile.observe_output(1, None, true);
+            app.stabilization_profiles.insert(
+                super::AccessibilityContext {
+                    view_id: root_id,
+                    screen,
+                },
+                profile,
+            );
+        }
+
+        for generation in 0..32_u64 {
+            for offset in 0..128_u64 {
+                let mut profile = StabilizationProfile::default();
+                profile.observe_output(generation.saturating_add(2).into(), None, true);
+                app.stabilization_profiles.insert(
+                    super::AccessibilityContext {
+                        view_id: ViewId(
+                            u64::MAX
+                                .saturating_sub(generation.saturating_mul(128))
+                                .saturating_sub(offset),
+                        ),
+                        screen: ScreenIdentity::Primary,
+                    },
+                    profile,
+                );
+            }
+
+            let expanded_capacity = app.stabilization_profiles.capacity();
+            app.prune_retired_accessibility_views();
+            assert_eq!(
+                app.stabilization_profiles.len(),
+                2,
+                "only the two live root-screen profiles may reach the cancellation scan"
+            );
+            let maximum_reasonable_capacity =
+                app.stabilization_profiles.len().saturating_mul(4).max(16);
+            assert!(
+                app.stabilization_profiles.capacity()
+                    <= maximum_reasonable_capacity.saturating_mul(2),
+                "profile storage retained capacity {} for only {} live profiles",
+                app.stabilization_profiles.capacity(),
+                app.stabilization_profiles.len()
+            );
+            assert!(
+                app.stabilization_profiles.capacity() < expanded_capacity,
+                "pruning retired profiles must release their backing storage"
+            );
+            let ceiling =
+                *retained_capacity_ceiling.get_or_insert(app.stabilization_profiles.capacity());
+            assert!(
+                app.stabilization_profiles.capacity() <= ceiling,
+                "repeated retired-view churn must not grow retained profile storage"
+            );
+        }
+
+        app.cancel_stabilization_bursts();
+        assert!(
+            app.stabilization_profiles
+                .values()
+                .all(|profile| profile.burst().is_none())
+        );
+    }
+}
+
+#[cfg(test)]
+mod wake_deadline_tests {
+    use super::{
+        App, Clock, DeferredKittyRelease, ExpectedTmuxReply, ForwardedInputTarget,
+        GracefulTeardownMode, PendingDirectGatewayInput, PendingForceAbandon,
+        PendingGracefulTeardown, PendingTmuxCommand, PendingTmuxCommandKind,
+    };
+    use crate::{
+        output_scheduler::OutputSchedulerConfig,
+        presentation::SurfaceId,
+        screen_reader::ScreenReader,
+        speech,
+        terminal_protocol::{ProbePolicy, StartupProbeBroker},
+        tmux_model::PaneId,
+        views::{PtyView, ViewStack},
+    };
+    use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
+
+    struct CountingClock {
+        now_ms: Rc<Cell<u128>>,
+        reads: Rc<Cell<usize>>,
+    }
+
+    impl Clock for CountingClock {
+        fn now_ms(&self) -> u128 {
+            self.reads.set(self.reads.get().saturating_add(1));
+            self.now_ms.get()
+        }
+    }
+
+    struct SilentDriver;
+    impl speech::Driver for SilentDriver {
+        fn speak(&mut self, _: &str, _: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn stop(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn get_rate(&self) -> f32 {
+            1.0
+        }
+        fn set_rate(&mut self, _: f32) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn make_app(initial_ms: u128) -> (App, Rc<Cell<u128>>, Rc<Cell<usize>>) {
+        let now_ms = Rc::new(Cell::new(initial_ms));
+        let reads = Rc::new(Cell::new(0));
+        let clock = CountingClock {
+            now_ms: Rc::clone(&now_ms),
+            reads: Rc::clone(&reads),
+        };
+        let stack = ViewStack::new(Box::new(PtyView::new(4, 20)));
+        let app = App::new_with_clock(stack, Box::new(clock)).expect("create app");
+        (app, now_ms, reads)
+    }
+
+    fn assert_wake_agreement(
+        app: &mut App,
+        reads: &Cell<usize>,
+        expected_timeout: Option<Duration>,
+    ) {
+        reads.set(0);
+        let timeout = app.scheduled_output_timeout();
+        assert_eq!(
+            reads.get(),
+            1,
+            "scheduled_output_timeout must read clock once"
+        );
+        assert_eq!(timeout, expected_timeout);
+
+        reads.set(0);
+        let wants_tick = app.wants_tick();
+        assert_eq!(reads.get(), 1, "wants_tick must read clock once");
+        assert_eq!(wants_tick, timeout == Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn wake_helpers_agree_across_idle_future_due_and_immediate_states() {
+        let (mut app, now_ms, reads) = make_app(100);
+
+        // Idle state.
+        assert_wake_agreement(&mut app, &reads, None);
+
+        // Future pending-input deadline -> sleeps until boundary, then triggers at == and >.
+        app.pending_input_last_at = Some(100);
+        app.pending_input_timeout_ms = 30;
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(30)));
+        now_ms.set(129);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(1)));
+        now_ms.set(130);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        now_ms.set(135);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.pending_input_last_at = None;
+        assert_wake_agreement(&mut app, &reads, None);
+
+        // Immediate tmux background output overrides future deadlines and stays at ZERO.
+        app.pending_force_abandon = Some(PendingForceAbandon {
+            connection_id: 1,
+            deadline_ms: 200,
+        });
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(65)));
+        app.pending_tmux_background_output
+            .enqueue((1, PaneId(1)), b"bg");
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.pending_tmux_background_output.drain_next(1024);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(65)));
+        now_ms.set(200);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.pending_force_abandon = None;
+        assert_wake_agreement(&mut app, &reads, None);
+
+        // Pending direct gateway input wakes immediately even when idle otherwise.
+        app.pending_direct_gateway_input
+            .push_back(PendingDirectGatewayInput {
+                connection_id: 1,
+                bytes: b"x".to_vec(),
+            });
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.pending_direct_gateway_input.clear();
+
+        // Pending view announcement and deferred Kitty release agree across boundary.
+        app.pending_view_announcement = true;
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.pending_view_announcement = false;
+        app.deferred_kitty_releases.push_back(DeferredKittyRelease {
+            target: ForwardedInputTarget::RootPty,
+            kitty_keyboard_flags: 1,
+            bytes: b"\x1b[97;1:3u".to_vec(),
+            release_at_ms: 250,
+        });
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(50)));
+        now_ms.set(250);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.deferred_kitty_releases.clear();
+
+        // Graceful teardown and tmux termination deadlines agree.
+        app.pending_graceful_teardown = Some(PendingGracefulTeardown {
+            remaining: Default::default(),
+            awaiting: Some(1),
+            awaiting_deadline_ms: Some(300),
+            mode: GracefulTeardownMode::Interactive,
+        });
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(50)));
+        now_ms.set(300);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.pending_graceful_teardown = None;
+
+        app.tmux_termination_deadline_ms = Some(340);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(40)));
+        now_ms.set(340);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        app.tmux_termination_deadline_ms = None;
+        assert_wake_agreement(&mut app, &reads, None);
+    }
+
+    #[test]
+    fn wake_helpers_agree_for_stabilization_url_opener_and_color_probe_wait() {
+        let (mut app, now_ms, reads) = make_app(1_000);
+        app.enable_output_scheduler(OutputSchedulerConfig::default());
+        let mut sr = ScreenReader::new(speech::Speech::new(Box::new(SilentDriver)));
+
+        // Stabilization deadline: future wait until quiet boundary, then immediate at deadline.
+        {
+            let view = app.view_stack.root_mut().model();
+            view.process_changes(b"partial");
+            let frame = view.capture_live_presentation_frame(SurfaceId(1));
+            assert!(view.apply_presented_frame(frame));
+        }
+        let view_id = app.view_stack.root_mut().model().view_id();
+        let screen = app.view_stack.root_mut().model().screen().screen;
+        app.presented_accessibility_view = Some(view_id);
+        app.note_accessibility_update(
+            super::AccessibilityContext { view_id, screen },
+            1_000,
+            false,
+            true,
+        );
+        let expected_delay = u128::from(super::DIFF_DELAY);
+        assert_wake_agreement(
+            &mut app,
+            &reads,
+            Some(Duration::from_millis(
+                expected_delay.try_into().expect("delay fits u64"),
+            )),
+        );
+        now_ms.set(1_000 + expected_delay);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        assert!(app.maybe_finalize_changes(&mut sr).unwrap());
+        assert_wake_agreement(&mut app, &reads, None);
+
+        // Pending URL opener poll deadline.
+        let (release, wait) = mpsc::channel();
+        app.url_opener
+            .open_with("https://example.test", now_ms.get(), move |_| {
+                let _ = wait.recv();
+                Ok(())
+            })
+            .unwrap();
+        assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(50)));
+        now_ms.set(now_ms.get() + 50);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+        release.send(()).unwrap();
+        let poll_limit = std::time::Instant::now() + Duration::from_secs(2);
+        while app.url_opener.next_poll_ms().is_some() {
+            app.handle_tick(&mut sr, &mut Vec::new(), &mut Vec::new())
+                .unwrap();
+            assert!(std::time::Instant::now() < poll_limit);
+            std::thread::yield_now();
+        }
+        assert_wake_agreement(&mut app, &reads, None);
+
+        // Startup probe color wait queues only ColorReport until its deadline elapses.
+        let mut broker = StartupProbeBroker::new(
+            app.physical_profile.clone(),
+            ProbePolicy::safe(),
+            now_ms.get(),
+        );
+        let _ = broker.startup_queries();
+        let color_deadline = broker
+            .color_wait_deadline_ms()
+            .expect("color wait deadline armed");
+        app.startup_probe_broker = Some(broker);
+        app.pending_tmux_commands.push_back(PendingTmuxCommand {
+            connection_id: 1,
+            bytes: b"send-keys\n".to_vec(),
+            expected_replies: vec![ExpectedTmuxReply::UserCommand {
+                description: "send-keys".into(),
+                show_success: false,
+            }],
+            kind: PendingTmuxCommandKind::ColorReport(PaneId(1)),
+        });
+        assert!(color_deadline > now_ms.get());
+        assert_wake_agreement(
+            &mut app,
+            &reads,
+            Some(Duration::from_millis(
+                (color_deadline - now_ms.get())
+                    .try_into()
+                    .expect("color deadline fits u64"),
+            )),
+        );
+        now_ms.set(color_deadline);
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
+
+        // Ordinary tmux command wakes immediately even while color wait is active.
+        let broker_now = now_ms.get() + 500;
+        now_ms.set(broker_now);
+        let mut fresh_broker = StartupProbeBroker::new(
+            app.physical_profile.clone(),
+            ProbePolicy::safe(),
+            broker_now,
+        );
+        let _ = fresh_broker.startup_queries();
+        app.startup_probe_broker = Some(fresh_broker);
+        app.pending_tmux_commands.clear();
+        app.pending_tmux_commands.push_back(PendingTmuxCommand {
+            connection_id: 1,
+            bytes: b"list-panes\n".to_vec(),
+            expected_replies: vec![ExpectedTmuxReply::UserCommand {
+                description: "list-panes".into(),
+                show_success: false,
+            }],
+            kind: PendingTmuxCommandKind::Ordinary,
+        });
+        assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
     }
 }

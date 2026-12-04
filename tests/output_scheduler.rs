@@ -1383,6 +1383,8 @@ fn lector_overlay_is_not_frozen_by_application_synchronization_intent() {
     let contents = oracle.normalized_snapshot().contents();
     assert!(contents.contains("responsive overlay"), "{contents:?}");
 
+    app.handle_tick(&mut reader, &mut Vec::new(), &mut physical)
+        .expect("announce the presented overlay");
     assert_eq!(
         app.scheduled_output_timeout(),
         Some(std::time::Duration::from_millis(36)),
