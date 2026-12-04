@@ -78,14 +78,14 @@ impl ReviewView {
         Self::new_with_identity(source, title, ViewKind::TableSetup)
     }
 
-    fn new_with_identity(source: &mut View, title: impl Into<String>, kind: ViewKind) -> Self {
-        // Review opens at the source's independent review cursor, not at the
-        // source application's cursor. render() exposes this as the overlay's
-        // application cursor so normal cursor tracking starts from that point.
-        let snapshot = source.snapshot_with_history();
-        let (navigation, navigation_capture) = source.capture_review_navigation(&snapshot);
-        let (document, cursor, viewport_top) = ReviewDocument::capture(source);
-        let (rows, cols) = source.size();
+    fn from_document(
+        (rows, cols): (u16, u16),
+        title: impl Into<String>,
+        kind: ViewKind,
+        document: ReviewDocument,
+        (cursor, viewport_top): (HistoryPosition, usize),
+        (navigation, navigation_capture): (SharedNavigation, NavigationCapture),
+    ) -> Self {
         let mut review = Self {
             view: View::new(rows, cols),
             title: title.into(),
@@ -106,12 +106,29 @@ impl ReviewView {
             table_setup: None,
             name_prompt: None,
         };
-        review.ensure_cursor_visible();
         review.render();
         if kind == ViewKind::Review {
             review.queue_cursor_feedback(None);
         }
         review
+    }
+
+    fn new_with_identity(source: &mut View, title: impl Into<String>, kind: ViewKind) -> Self {
+        // Review opens at the source's independent review cursor, not at the
+        // source application's cursor. render() exposes this as the overlay's
+        // application cursor so normal cursor tracking starts from that point.
+        let snapshot = source.snapshot_with_history();
+        let navigation = source.capture_review_navigation(&snapshot);
+        let (document, cursor, viewport_top) =
+            ReviewDocument::capture_with_snapshot(source, snapshot);
+        Self::from_document(
+            source.size(),
+            title,
+            kind,
+            document,
+            (cursor, viewport_top),
+            navigation,
+        )
     }
 
     pub(crate) fn new_generated(
@@ -122,13 +139,18 @@ impl ReviewView {
         navigation: SharedNavigation,
         cursor: HistoryPosition,
     ) -> Self {
-        let mut source = View::new(rows, cols);
-        let mut review = Self::new_with_identity(&mut source, title, ViewKind::Review);
-        review.view.take_presented_application_speech();
-        review.navigation = navigation;
-        review.replace_generated_document(document, cursor);
-        review.queue_cursor_feedback(None);
-        review
+        let cursor = document.clamp(cursor);
+        let navigation_capture = navigation
+            .borrow_mut()
+            .capture(0, document.row_count(), true);
+        Self::from_document(
+            (rows, cols),
+            title,
+            ViewKind::Review,
+            document,
+            (cursor, cursor.row),
+            (navigation, navigation_capture),
+        )
     }
 
     pub(crate) fn document_cursor(&self) -> HistoryPosition {
@@ -2798,5 +2820,38 @@ mod tests {
             ViewAction::Redraw
         ));
         assert_eq!(view.viewport_top, 0);
+    }
+
+    #[test]
+    fn generated_review_opens_directly_at_clamped_cursor_without_stale_speech() {
+        use crate::review::{document::ReviewDocument, navigation::SharedNavigation};
+        let (document, _) = ReviewDocument::from_lines(
+            &[
+                "line zero".into(),
+                "wrapped 界  second entry".into(),
+                "third line".into(),
+            ],
+            12,
+        );
+        let mut view = ReviewView::new_generated(
+            2,
+            12,
+            "Generated",
+            document,
+            SharedNavigation::default(),
+            HistoryPosition { row: 2, col: 4 },
+        );
+        assert_eq!(view.cursor, HistoryPosition { row: 2, col: 4 });
+        assert_eq!(view.viewport_top, 2);
+        let speech = view.view.take_presented_application_speech();
+        assert_eq!(speech.len(), 1);
+        assert!(speech[0].text.contains("second entry"));
+
+        let (_, mut sr, _) = setup(b"");
+        assert!(matches!(
+            input(&mut view, &mut sr, b"w"),
+            ViewAction::Redraw
+        ));
+        assert_eq!(view.cursor, HistoryPosition { row: 2, col: 7 });
     }
 }
