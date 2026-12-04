@@ -173,7 +173,7 @@ pub(crate) struct TableModel {
     top: u16,
     bottom: u16,
     columns: Vec<Column>,
-    row_columns: BTreeMap<u16, Vec<Column>>,
+    row_spans: BTreeMap<u16, Vec<Range<u16>>>,
     header_row: Option<u16>,
     delimiter: Option<char>,
 }
@@ -220,8 +220,8 @@ impl TableState {
         self.model.columns.get(self.current_col)
     }
 
-    pub(crate) fn column_for_row(&self, row: u16) -> Option<&Column> {
-        self.model.columns_for_row(row).get(self.current_col)
+    pub(crate) fn cell_bounds_for_row(&self, row: u16) -> Option<Range<u16>> {
+        self.model.cell_bounds_for_row(row, self.current_col)
     }
 }
 
@@ -238,7 +238,7 @@ impl TableModel {
             top,
             bottom,
             columns,
-            row_columns: BTreeMap::new(),
+            row_spans: BTreeMap::new(),
             header_row,
             delimiter,
         }
@@ -260,14 +260,32 @@ impl TableModel {
         self.header_row
     }
 
-    pub(crate) fn columns_for_row(&self, row: u16) -> &[Column] {
-        self.row_columns
-            .get(&row)
-            .map_or(self.columns.as_slice(), Vec::as_slice)
+    pub(crate) fn cell_bounds_for_row(&self, row: u16, col_idx: usize) -> Option<Range<u16>> {
+        if let Some(spans) = self.row_spans.get(&row) {
+            return spans.get(col_idx).cloned();
+        }
+        self.columns
+            .get(col_idx)
+            .map(|col| col.start..col.end.saturating_add(1))
     }
 
     pub(crate) fn column_for_row_col(&self, row: u16, col: u16) -> usize {
-        column_in_slice(self.columns_for_row(row), col)
+        if let Some(spans) = self.row_spans.get(&row) {
+            if let Some(idx) = spans
+                .iter()
+                .position(|span| !span.is_empty() && col >= span.start && col < span.end)
+            {
+                return idx;
+            }
+            if let Some(idx) = spans
+                .iter()
+                .position(|span| span.is_empty() && col == span.start)
+            {
+                return idx;
+            }
+            return 0;
+        }
+        column_in_slice(&self.columns, col)
     }
 
     pub fn clamp_row(&self, row: u16) -> u16 {
@@ -598,7 +616,7 @@ mod tests {
                 top: 4,
                 bottom: 8,
                 columns: vec![Column { start: 0, end: 2 }, Column { start: 3, end: 7 }],
-                row_columns: BTreeMap::new(),
+                row_spans: BTreeMap::new(),
                 header_row: Some(4),
                 delimiter: None,
             },
@@ -623,7 +641,7 @@ mod tests {
                 top: 0,
                 bottom: 2,
                 columns: vec![Column { start: 0, end: 2 }, Column { start: 3, end: 5 }],
-                row_columns: BTreeMap::new(),
+                row_spans: BTreeMap::new(),
                 header_row: Some(0),
                 delimiter: None,
             },
@@ -888,5 +906,24 @@ mod tests {
         let fixed_model = detect(&fixed_view, 1).expect("detect fixed table with banner");
         assert!(fixed_model.is_skippable_row(&fixed_view, 2));
         assert_eq!(fixed_model.next_data_row(&fixed_view, 1), Some(3));
+    }
+
+    #[test]
+    fn fixed_width_header_fallback_never_skips_numeric_first_row() {
+        let view = view_with_lines(3, 16, &["1  2", "x  3", "----"]);
+        let model = detect(&view, 0).expect("detect numeric-first fixed-width table");
+        assert_eq!(model.header_row(), None);
+        assert_eq!(model.nearest_data_row(&view, 0), Some(0));
+        assert_eq!(model.next_data_row(&view, 0), Some(1));
+        assert_eq!(model.cell_text(&view, 0, 0), "1");
+        assert_eq!(model.cell_text(&view, 1, 0), "x");
+    }
+
+    #[test]
+    fn manual_detection_rejects_soft_wrapped_header_row() {
+        let wrapped = view_with_lines(4, 10, &["alpha   beta", "gamma   delta"]);
+        assert!(wrapped.screen().row_wrapped(0));
+        assert!(detect_manual_from_header(&wrapped, 0, &[8]).is_none());
+        assert!(detect_manual_from_header(&wrapped, 1, &[8]).is_none());
     }
 }

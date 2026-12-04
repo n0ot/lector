@@ -401,27 +401,19 @@ pub(crate) fn detect(view: &View, row: u16) -> Option<TableModel> {
     let top = u16::try_from(detected.top).ok()?;
     let bottom = u16::try_from(detected.bottom).ok()?;
     let header_row = detected.header_row.map(u16::try_from).transpose().ok()?;
-    let (columns, row_columns, delimiter) = match detected.kind {
+    let (columns, row_spans, delimiter) = match detected.kind {
         DetectedTableKind::Pipe {
             delimiter,
             columns,
             rows,
         } => {
-            let mut row_columns = BTreeMap::new();
+            let mut row_spans = BTreeMap::new();
             for pipe_row in rows {
                 if let Ok(row_u16) = u16::try_from(pipe_row.row) {
-                    let cols = pipe_row
-                        .cell_spans
-                        .into_iter()
-                        .map(|span| Column {
-                            start: span.start,
-                            end: span.end.saturating_sub(1).max(span.start),
-                        })
-                        .collect();
-                    row_columns.insert(row_u16, cols);
+                    row_spans.insert(row_u16, pipe_row.cell_spans);
                 }
             }
-            (columns, row_columns, Some(delimiter))
+            (columns, row_spans, Some(delimiter))
         }
         DetectedTableKind::FixedWidth { columns, .. } => (columns, BTreeMap::new(), None),
     };
@@ -429,7 +421,7 @@ pub(crate) fn detect(view: &View, row: u16) -> Option<TableModel> {
         top,
         bottom,
         columns,
-        row_columns,
+        row_spans,
         header_row,
         delimiter,
     })
@@ -470,6 +462,9 @@ pub(crate) fn detect_manual_from_header(
 
     let mut cache = RowCache::new(view);
     let header_idx = usize::from(header_row);
+    if cache.is_soft_wrapped_part(header_idx) {
+        return None;
+    }
     let mut top = header_idx;
     while top > 0 && row_is_manual_table_row(&mut cache, top - 1) {
         top -= 1;
@@ -489,7 +484,7 @@ pub(crate) fn detect_manual_from_header(
         top: u16::try_from(top).ok()?,
         bottom: u16::try_from(bottom).ok()?,
         columns,
-        row_columns: BTreeMap::new(),
+        row_spans: BTreeMap::new(),
         header_row: Some(header_row),
         delimiter: None,
     })
@@ -1241,7 +1236,8 @@ fn detect_fixed_width_header_row<S: TableSource + ?Sized>(
     }
 
     (top..=bottom)
-        .find(|&row| row_is_fixed_width_structural(cache, row) && cache.get(row).has_letters)
+        .find(|&row| row_is_fixed_width_structural(cache, row))
+        .filter(|&row| cache.get(row).has_letters)
 }
 
 fn column_has_content<S: TableSource + ?Sized>(

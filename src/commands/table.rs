@@ -109,11 +109,12 @@ fn enter_mode_with_model(
     let preferred_column = model.column_for_row_col(anchor_row, old_position.1);
     let current_col = model.nearest_non_empty_col(view, entry_row, preferred_column);
     let state = TableState::new(model, current_col);
-    let column = state
-        .column_for_row(entry_row)
-        .or_else(|| state.current_column())
+    let start_col = state
+        .cell_bounds_for_row(entry_row)
+        .map(|span| span.start)
+        .or_else(|| state.current_column().map(|col| col.start()))
         .expect("detected tables always contain a current column");
-    view.set_review_cursor_position((entry_row, column.start()));
+    view.set_review_cursor_position((entry_row, start_col));
 
     let old_mode = sr.table_session_mut().enter_table(state.clone());
     sr.hook_on_mode_change(old_mode, sr.input_mode())?;
@@ -474,8 +475,8 @@ fn character_read_with_cue(
     }
     let Some((start, end)) = current_cell_text_bounds(sr, view).or_else(|| {
         let row = view.review_cursor_position().0;
-        let column = sr.table_session().navigation()?.column_for_row(row)?;
-        Some((column.start(), column.end()))
+        let span = sr.table_session().navigation()?.cell_bounds_for_row(row)?;
+        (!span.is_empty()).then(|| (span.start, span.end - 1))
     }) else {
         sr.speak_review_readback("", &[], cue)?;
         return Ok(CommandResult::Handled);
@@ -529,9 +530,12 @@ fn ensure_state(sr: &mut ScreenReader, view: &mut View) -> bool {
 
 fn move_to_cell(view: &mut View, state: &TableState, row: u16) {
     let row = state.model().clamp_row(row);
-    if let Some(column) = state.column_for_row(row) {
-        let target_col =
-            first_text_col(view, row, column.start(), column.end()).unwrap_or(column.start());
+    if let Some(span) = state.cell_bounds_for_row(row) {
+        let target_col = if span.is_empty() {
+            span.start
+        } else {
+            first_text_col(view, row, span.start, span.end - 1).unwrap_or(span.start)
+        };
         view.set_review_cursor_position((row, target_col));
     }
 }
@@ -539,9 +543,13 @@ fn move_to_cell(view: &mut View, state: &TableState, row: u16) {
 fn current_cell_text_bounds(sr: &ScreenReader, view: &View) -> Option<(u16, u16)> {
     let state = sr.table_session().navigation()?;
     let row = view.review_cursor_position().0;
-    let column = state.column_for_row(row)?;
-    let start = first_text_col(view, row, column.start(), column.end())?;
-    let end = last_text_col(view, row, column.start(), column.end())?;
+    let span = state.cell_bounds_for_row(row)?;
+    if span.is_empty() {
+        return None;
+    }
+    let span_end = span.end - 1;
+    let start = first_text_col(view, row, span.start, span_end)?;
+    let end = last_text_col(view, row, span.start, span_end)?;
     Some((start, end))
 }
 
@@ -726,5 +734,32 @@ mod tests {
         output.borrow_mut().clear();
         super::header_read(&mut sr, &mut view).unwrap();
         assert_eq!(output.borrow().as_slice(), ["B"]);
+    }
+
+    #[test]
+    fn zero_width_empty_pipe_cell_reads_empty_not_delimiter() {
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(4, 20);
+        view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a||c|");
+        view.set_review_cursor_position((2, 1));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        output.borrow_mut().clear();
+
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
+        // Header auto-read speaks "B", while the empty `||` cell speaks nothing.
+        assert_eq!(output.borrow().as_slice(), ["B"]);
+
+        output.borrow_mut().clear();
+        super::cell_read(&mut sr, &mut view).unwrap();
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        character_read(&mut sr, &mut view).unwrap();
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        output.borrow_mut().clear();
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["C", "c"]);
     }
 }

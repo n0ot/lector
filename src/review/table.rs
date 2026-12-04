@@ -1013,6 +1013,26 @@ mod tests {
         assert_eq!(table.text(c2), "d");
     }
 
+    #[test]
+    fn fixed_width_header_fallback_keeps_numeric_first_row_as_data() {
+        let doc = document_crlf(&["1  2", "x  3", "----"]);
+        let table = ReviewTable::detect(&doc, HistoryPosition { row: 0, col: 0 })
+            .expect("detect numeric-first fixed-width table");
+        assert_eq!(table.dimensions(), (2, 2));
+        assert!(table.is_structural_row(2));
+        let first = table
+            .cell_at(HistoryPosition { row: 0, col: 0 })
+            .expect("row 0 col 0");
+        assert_eq!(table.row_number(first), Some(1));
+        assert_eq!(table.label(first), "column 1");
+        assert_eq!(table.text(first), "1");
+        let second = table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("row 1 col 0");
+        assert_eq!(table.row_number(second), Some(2));
+        assert_eq!(table.text(second), "x");
+    }
+
     fn document_crlf(lines: &[&str]) -> ReviewDocument {
         let joined = lines.join("\r\n");
         ReviewDocument::from_text(12, 120, joined.as_bytes())
