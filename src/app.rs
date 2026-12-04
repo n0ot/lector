@@ -3143,9 +3143,14 @@ impl App {
         if report.synchronization_timed_out {
             self.pending_synchronization_timeout_stabilization = true;
         }
+        let preserve_flushed_effects = !self.scene_renderer.capabilities().inline_terminal_effects;
         for completed in &report.completed_renders {
-            self.scene_renderer.confirm(&completed.predicted);
-            self.presented_scene = completed.predicted.clone();
+            let mut predicted = completed.predicted.clone();
+            if preserve_flushed_effects {
+                predicted.preserve_terminal_effects_from(&self.presented_scene);
+            }
+            self.scene_renderer.confirm(&predicted);
+            self.presented_scene = predicted;
             self.view_stack
                 .apply_presented_bundle(&completed.accessibility);
             self.confirm_presented_tmux_pane(completed.accessibility.active_tmux_pane);
@@ -3172,7 +3177,11 @@ impl App {
             .presented_bell_count
             .saturating_add(u64::try_from(report.completed_bells).unwrap_or(u64::MAX));
         for (index, completed) in report.completed_effects.iter().enumerate() {
+            // Scheduled renders disable inline OSC 2/7 emissions, so every
+            // completed effect reflects physical write order and must update
+            // both presentation shadows together.
             self.presented_scene.apply_terminal_effect(&completed.event);
+            self.scene_renderer.apply_terminal_effect(&completed.event);
             if index >= report.effects_before_last_render
                 && let PresentedLocation::Terminal { view_id, title, .. } =
                     &mut self.presented_accessibility_location

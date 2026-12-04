@@ -963,6 +963,15 @@ impl PresentedScene {
         }
     }
 
+    /// Preserves terminal-wide OSC title and working-directory state from a
+    /// previously flushed presentation when adopting a render that omitted
+    /// inline terminal effects.
+    pub(crate) fn preserve_terminal_effects_from(&mut self, previous: &Self) {
+        self.title.clone_from(&previous.title);
+        self.working_directory
+            .clone_from(&previous.working_directory);
+    }
+
     pub fn images(&self) -> &[PresentedImage] {
         &self.images
     }
@@ -2077,6 +2086,10 @@ impl IncrementalVtRenderer {
         self.full.set_capabilities(capabilities);
     }
 
+    pub(crate) const fn capabilities(&self) -> RenderCapabilities {
+        self.capabilities
+    }
+
     /// Confirm that every byte in the preceding batch reached the physical
     /// terminal. Until confirmation, the next render uses the full fallback.
     pub fn confirm(&mut self, presented: &PresentedScene) {
@@ -2087,6 +2100,14 @@ impl IncrementalVtRenderer {
     /// suspend/resume, external corruption, or renderer exception.
     pub fn invalidate(&mut self) {
         self.confirmed = None;
+    }
+
+    /// Synchronizes the confirmed presentation shadow when standalone terminal
+    /// effects flush independently of a cell render.
+    pub(crate) fn apply_terminal_effect(&mut self, event: &TerminalEvent) {
+        if let Some(confirmed) = &mut self.confirmed {
+            confirmed.apply_terminal_effect(event);
+        }
     }
 
     pub const fn last_strategy(&self) -> RenderStrategy {
@@ -3597,7 +3618,103 @@ impl PhysicalTerminalLifecycle {
 
 #[cfg(test)]
 mod tests {
-    use super::{PixelFormat, SceneImageUpload, SurfaceId, write_kitty_upload};
+    use super::{
+        CursorOwner, GhosttyEngine, GridPoint, IncrementalVtRenderer, OutputTransaction,
+        PixelFormat, PresentedScene, RenderBatch, RenderCapabilities, RenderOracle, RenderStrategy,
+        RendererBackend, Scene, SceneDamage, SceneImageUpload, SceneSurface, SurfaceId,
+        TerminalEvent, TerminalGeometry, write_kitty_upload,
+    };
+
+    fn single_pane_scene(engine: &GhosttyEngine) -> Scene {
+        let snapshot = engine.normalized_snapshot();
+        let mut scene = Scene::new(snapshot.geometry);
+        scene.effects.title.clone_from(&snapshot.title);
+        scene
+            .effects
+            .working_directory
+            .clone_from(&snapshot.working_directory);
+        scene.panes.push(SceneSurface::new(
+            SurfaceId(1),
+            GridPoint::new(0, 0),
+            snapshot,
+        ));
+        scene.cursor_owner = CursorOwner::Pane(SurfaceId(1));
+        scene
+    }
+
+    #[test]
+    fn standalone_title_and_cwd_effects_preserve_incremental_confirmation() {
+        let geometry = TerminalGeometry::from_cells(4, 24);
+        let mut source = GhosttyEngine::new(geometry.rows, geometry.cols).expect("source engine");
+        source
+            .resize_with_geometry(geometry)
+            .expect("set source geometry");
+        source.advance(b"prompt$ ").expect("prime source");
+
+        let initial_scene = single_pane_scene(&source);
+        let mut renderer = IncrementalVtRenderer::new(RenderCapabilities {
+            inline_terminal_effects: false,
+            ..RenderCapabilities::default()
+        });
+        let blank = PresentedScene::blank(geometry);
+        let initial = renderer
+            .render(&initial_scene, &SceneDamage::Full, &blank)
+            .expect("render initial full frame");
+        let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+        oracle
+            .verify("standalone-effect-initial", &initial.predicted, &initial)
+            .expect("verify initial frame");
+        renderer.confirm(&initial.predicted);
+        let mut presented = initial.predicted;
+
+        source
+            .advance(b"\x1b]2;work title\x07\x1b]7;file://localhost/work\x1b\\")
+            .expect("advance source with standalone osc");
+        for event in [
+            TerminalEvent::TitleChanged("work title".into()),
+            TerminalEvent::WorkingDirectoryChanged("file://localhost/work".into()),
+        ] {
+            presented.apply_terminal_effect(&event);
+            renderer.apply_terminal_effect(&event);
+        }
+        let osc_scene = single_pane_scene(&source);
+        let osc_intended = PresentedScene::compose(&osc_scene).expect("compose osc state");
+        oracle
+            .verify(
+                "standalone-effect-osc",
+                &osc_intended,
+                &RenderBatch::new(
+                    vec![OutputTransaction::new(
+                        b"\x1b]2;work title\x1b\\\x1b]7;file://localhost/work\x1b\\",
+                    )],
+                    osc_intended.clone(),
+                ),
+            )
+            .expect("verify standalone osc bytes");
+
+        let update = source.advance(b"X").expect("small text edit");
+        let next_scene = single_pane_scene(&source);
+        let damage =
+            SceneDamage::from_terminal_damage(&next_scene.panes[0], &update.damage, geometry);
+        let next_batch = renderer
+            .render(&next_scene, &damage, &presented)
+            .expect("render small text update");
+        assert_eq!(renderer.last_strategy(), RenderStrategy::Incremental);
+        let next_intended = PresentedScene::compose(&next_scene).expect("compose next state");
+        oracle
+            .verify("standalone-effect-next-text", &next_intended, &next_batch)
+            .expect("verify incremental update after standalone effects");
+
+        // An invalidated renderer must not fabricate confirmation from effects alone.
+        renderer.invalidate();
+        renderer.apply_terminal_effect(&TerminalEvent::TitleChanged("unconfirmed".into()));
+        assert!(renderer.confirmed.is_none());
+        let fallback_batch = renderer
+            .render(&next_scene, &damage, &next_batch.predicted)
+            .expect("render after invalidation");
+        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        assert!(!fallback_batch.transactions.is_empty());
+    }
 
     #[test]
     fn kitty_upload_preserves_standard_base64_binary_payloads() {

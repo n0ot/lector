@@ -1,14 +1,17 @@
 use lector::{
     app::App,
     harness::Harness,
+    output_scheduler::OutputSchedulerConfig,
     presentation::{
         CursorOwner, FullSceneVtRenderer, GridPoint, GridRect, IncrementalVtRenderer,
-        PresentedScene, RenderCapabilities, RenderOracle, RenderStrategy, RendererBackend, Scene,
-        SceneDamage, SceneImagePlacement, SceneOverlay, SceneSurface, SurfaceId,
+        OutputTransaction, PresentedScene, RenderBatch, RenderCapabilities, RenderOracle,
+        RenderStrategy, RendererBackend, Scene, SceneDamage, SceneImagePlacement, SceneOverlay,
+        SceneSurface, SurfaceId,
     },
     screen_reader::ScreenReader,
     speech,
     terminal::{GhosttyEngine, TerminalDamage, TerminalGeometry, UpdateSummary},
+    terminal_protocol::PhysicalTerminalProfile,
     views,
 };
 use std::io::{self, Write};
@@ -633,4 +636,91 @@ fn incremental_transactions_track_sgr_hyperlinks_modes_effects_and_sync_wrapper(
         .expect("render unchanged damage");
     assert_eq!(renderer.last_strategy(), RenderStrategy::Noop);
     assert!(noop.transactions.is_empty());
+}
+
+#[test]
+fn scheduled_standalone_title_and_cwd_flushes_keep_incremental_rendering() {
+    const STANDALONE_OSC: &[u8] =
+        b"\x1b]2;prompt title\x1b\\\x1b]7;file://localhost/tmp/work\x1b\\";
+
+    let geometry = TerminalGeometry::from_cells(6, 32);
+    let speech = speech::Speech::new(Box::new(SilentDriver));
+    let mut reader = ScreenReader::new(speech);
+    let stack = views::ViewStack::new(Box::new(views::PtyView::new(geometry.rows, geometry.cols)));
+    let mut app = App::new(stack).expect("create application");
+    app.set_physical_profile(PhysicalTerminalProfile {
+        synchronized_output: true,
+        ..PhysicalTerminalProfile::conservative(geometry)
+    });
+    app.enable_output_scheduler(OutputSchedulerConfig {
+        latency_budget_ms: 0,
+        write_budget_bytes: STANDALONE_OSC.len(),
+        ..OutputSchedulerConfig::default()
+    });
+
+    let mut term_out = Vec::new();
+    let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+    let drain_all = |app: &mut App, out: &mut Vec<u8>| {
+        while app.debug_scheduled_output_pending_bytes() > 0 {
+            app.drain_scheduled_output(out, true)
+                .expect("drain scheduled output");
+        }
+    };
+
+    app.handle_pty(&mut reader, b"prompt$ ", &mut term_out)
+        .expect("queue initial prompt");
+    drain_all(&mut app, &mut term_out);
+    oracle
+        .verify(
+            "scheduled-osc-initial",
+            app.presented_scene(),
+            &RenderBatch::new(
+                vec![OutputTransaction::new(std::mem::take(&mut term_out))],
+                app.presented_scene().clone(),
+            ),
+        )
+        .expect("verify initial scheduled presentation");
+
+    // Queue standalone OSC 2 and OSC 7 updates with no cell changes. Because
+    // synchronized output is active on the outer terminal, the render still
+    // needs a 2026 frame while the exact write budget flushes only the effects.
+    app.handle_pty(
+        &mut reader,
+        b"\x1b]2;prompt title\x07\x1b]7;file://localhost/tmp/work\x1b\\",
+        &mut term_out,
+    )
+    .expect("queue standalone title and working directory effects");
+    let effect_report = app
+        .drain_scheduled_output(&mut term_out, false)
+        .expect("flush standalone effects");
+    assert_eq!(effect_report.completed_effects.len(), 2);
+    assert!(effect_report.completed_renders.is_empty());
+    assert_eq!(term_out, STANDALONE_OSC);
+
+    // Queue a small text update before the unstarted render starts. The
+    // renderer's confirmed shadow must match presented_scene so no FullFallback occurs.
+    app.handle_pty(&mut reader, b"ls", &mut term_out)
+        .expect("queue small text update after standalone effect flush");
+    assert_ne!(
+        app.debug_last_render_strategy(),
+        RenderStrategy::FullFallback
+    );
+
+    drain_all(&mut app, &mut term_out);
+    assert!(!term_out.windows(4).any(|window| window == b"\x1b[2J"));
+    assert_eq!(app.presented_scene().title(), Some("prompt title"));
+    assert_eq!(
+        app.presented_scene().working_directory(),
+        Some("file://localhost/tmp/work")
+    );
+    oracle
+        .verify(
+            "scheduled-osc-after-text",
+            app.presented_scene(),
+            &RenderBatch::new(
+                vec![OutputTransaction::new(term_out)],
+                app.presented_scene().clone(),
+            ),
+        )
+        .expect("verify title, working directory, and cells after incremental update");
 }
