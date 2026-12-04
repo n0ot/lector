@@ -2,7 +2,7 @@ use lector::{
     app::{App, Clock, DIFF_DELAY, MAX_DIFF_DELAY, MAX_PENDING_TERMINAL_INPUT_BYTES},
     lua,
     output_scheduler::OutputSchedulerConfig,
-    presentation::{PresentedScene, RenderStrategy},
+    presentation::{OutputTransaction, PresentedScene, RenderBatch, RenderOracle, RenderStrategy},
     screen_reader::ScreenReader,
     speech,
     terminal::{Color, GhosttyEngine, TerminalGeometry},
@@ -9048,4 +9048,348 @@ fn bindings_close_and_reopen_before_flush_retains_cursor_and_marks() {
             .contains("open the HTTP")
     );
     assert!(pty.is_empty());
+}
+
+#[derive(Default)]
+struct EffectFlushGate {
+    bytes: Vec<u8>,
+    block_non_effects: bool,
+}
+
+impl Write for EffectFlushGate {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.block_non_effects && !bytes.starts_with(b"\x1b]") {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn drain_all_scheduled(app: &mut App, writer: &mut dyn Write) {
+    while app.debug_scheduled_output_pending_bytes() > 0 {
+        app.drain_scheduled_output(writer, true)
+            .expect("drain scheduled output");
+    }
+}
+
+fn verify_scheduled_oracle(case_name: &str, oracle: &mut RenderOracle, app: &App, bytes: Vec<u8>) {
+    oracle
+        .verify(
+            case_name,
+            app.presented_scene(),
+            &RenderBatch::new(
+                vec![OutputTransaction::new(bytes)],
+                app.presented_scene().clone(),
+            ),
+        )
+        .unwrap_or_else(|error| panic!("{case_name}: {error}"));
+}
+
+#[test]
+fn standalone_title_and_cwd_flushes_keep_incremental_rendering() {
+    for (label, pty_osc, expected_osc, expected_title, expected_cwd) in [
+        (
+            "title",
+            b"\x1b]2;prompt-title\x07".as_slice(),
+            b"\x1b]2;prompt-title\x1b\\".as_slice(),
+            Some("prompt-title"),
+            None,
+        ),
+        (
+            "cwd",
+            b"\x1b]7;file://localhost/tmp/project\x1b\\".as_slice(),
+            b"\x1b]7;file://localhost/tmp/project\x1b\\".as_slice(),
+            None,
+            Some("file://localhost/tmp/project"),
+        ),
+    ] {
+        let (mut app, mut sr, _recorder, _clock) = make_app();
+        let geometry = TerminalGeometry::from_cells(24, 80);
+        app.set_physical_profile(PhysicalTerminalProfile {
+            synchronized_output: true,
+            ..PhysicalTerminalProfile::conservative(geometry)
+        });
+        app.enable_output_scheduler(OutputSchedulerConfig {
+            latency_budget_ms: 0,
+            write_budget_bytes: expected_osc.len(),
+            ..OutputSchedulerConfig::default()
+        });
+
+        let mut term_out = Vec::new();
+        let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+
+        app.handle_pty(&mut sr, b"prompt$ ", &mut term_out)
+            .expect("queue initial prompt");
+        drain_all_scheduled(&mut app, &mut term_out);
+        verify_scheduled_oracle(
+            &format!("app-standalone-{label}-initial"),
+            &mut oracle,
+            &app,
+            std::mem::take(&mut term_out),
+        );
+
+        app.handle_pty(&mut sr, pty_osc, &mut term_out)
+            .expect("queue standalone osc effect");
+        let effect_report = app
+            .drain_scheduled_output(&mut term_out, false)
+            .expect("flush standalone osc effect");
+        assert_eq!(effect_report.completed_effects.len(), 1);
+        assert!(effect_report.completed_renders.is_empty());
+        assert_eq!(term_out, expected_osc);
+
+        app.handle_pty(&mut sr, b"ok", &mut term_out)
+            .expect("queue small text update after effect flush");
+        assert_ne!(
+            app.debug_last_render_strategy(),
+            RenderStrategy::FullFallback
+        );
+
+        drain_all_scheduled(&mut app, &mut term_out);
+        assert!(!term_out.windows(4).any(|window| window == b"\x1b[2J"));
+        assert_eq!(app.presented_scene().title(), expected_title);
+        assert_eq!(app.presented_scene().working_directory(), expected_cwd);
+        verify_scheduled_oracle(
+            &format!("app-standalone-{label}-final"),
+            &mut oracle,
+            &app,
+            term_out,
+        );
+    }
+}
+
+#[test]
+fn mixed_render_and_effect_flushes_preserve_shadow_and_oracle_equivalence() {
+    // Part 1: an effect flushing after a completed render in the same drain.
+    {
+        const POST_OSC: &[u8] = b"\x1b]2;post-title-padding-for-budget-0123456789abcdef\x1b\\\x1b]7;file://localhost/tmp/post-directory-0123456789abcdef\x1b\\";
+        let (mut app, mut sr, _recorder, _clock) = make_app();
+        let geometry = TerminalGeometry::from_cells(24, 80);
+        app.set_physical_profile(PhysicalTerminalProfile {
+            synchronized_output: true,
+            ..PhysicalTerminalProfile::conservative(geometry)
+        });
+        app.enable_output_scheduler(OutputSchedulerConfig {
+            latency_budget_ms: 0,
+            write_budget_bytes: POST_OSC.len(),
+            ..OutputSchedulerConfig::default()
+        });
+
+        let mut writer = FlushGateWriter::default();
+        let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+
+        app.handle_pty(&mut sr, b"base", &mut writer)
+            .expect("queue baseline");
+        drain_all_scheduled(&mut app, &mut writer);
+        verify_scheduled_oracle(
+            "mixed-post-initial",
+            &mut oracle,
+            &app,
+            std::mem::take(&mut writer.bytes),
+        );
+
+        app.handle_pty(&mut sr, b" one", &mut writer)
+            .expect("queue first render");
+        writer.block_flush = true;
+        let blocked = app
+            .drain_scheduled_output(&mut writer, true)
+            .expect("hold first render on flush fence");
+        assert!(blocked.blocked);
+        assert!(blocked.completed_renders.is_empty());
+        assert_eq!(app.debug_scheduled_output_pending_bytes(), 0);
+
+        app.handle_pty(
+            &mut sr,
+            b"\x1b]2;post-title-padding-for-budget-0123456789abcdef\x07\x1b]7;file://localhost/tmp/post-directory-0123456789abcdef\x1b\\ two",
+            &mut writer,
+        )
+        .expect("queue post-render effects and second render");
+
+        writer.block_flush = false;
+        app.notify_scheduled_output_writable();
+        let mixed = app
+            .drain_scheduled_output(&mut writer, false)
+            .expect("flush prior render followed by effects");
+        assert_eq!(mixed.completed_renders.len(), 1);
+        assert_eq!(mixed.completed_effects.len(), 2);
+
+        app.handle_pty(&mut sr, b"!", &mut writer)
+            .expect("queue small text update after mixed post-render flush");
+        assert_ne!(
+            app.debug_last_render_strategy(),
+            RenderStrategy::FullFallback
+        );
+
+        drain_all_scheduled(&mut app, &mut writer);
+        assert!(!writer.bytes.windows(4).any(|window| window == b"\x1b[2J"));
+        verify_scheduled_oracle(
+            "mixed-post-final",
+            &mut oracle,
+            &app,
+            std::mem::take(&mut writer.bytes),
+        );
+    }
+
+    // Part 2: effects preceding a newer render whose model reverted to baseline
+    // without re-emitting those effects still keep physical and confirmed
+    // shadows synchronized with the actual OSC bytes written before the render.
+    {
+        let (mut app, mut sr, mut gate, mut oracle) =
+            prepare_transient_effect_with_reverted_render("mixed-pre");
+
+        gate.block_non_effects = false;
+        let mixed = app
+            .drain_scheduled_output(&mut gate, true)
+            .expect("flush pre-render transient effects and newer render together");
+        assert_eq!(mixed.completed_effects.len(), 2);
+        assert_eq!(mixed.completed_renders.len(), 1);
+        assert_eq!(app.presented_scene().title(), Some("transient"));
+        assert_eq!(
+            app.presented_scene().working_directory(),
+            Some("file://localhost/tmp/transient")
+        );
+
+        assert_incremental_repair_to_steady(
+            &mut app,
+            &mut sr,
+            &mut gate,
+            &mut oracle,
+            "mixed-pre-final",
+        );
+    }
+}
+
+fn prepare_transient_effect_with_reverted_render(
+    label: &str,
+) -> (App, ScreenReader, EffectFlushGate, RenderOracle) {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let geometry = TerminalGeometry::from_cells(24, 80);
+    app.set_physical_profile(PhysicalTerminalProfile {
+        synchronized_output: true,
+        ..PhysicalTerminalProfile::conservative(geometry)
+    });
+    app.enable_output_scheduler(OutputSchedulerConfig {
+        latency_budget_ms: 0,
+        ..OutputSchedulerConfig::default()
+    });
+
+    let mut gate = EffectFlushGate::default();
+    let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+
+    app.handle_pty(
+        &mut sr,
+        b"\x1b]2;steady\x07\x1b]7;file://localhost/tmp/steady\x1b\\init",
+        &mut gate,
+    )
+    .expect("queue steady baseline");
+    drain_all_scheduled(&mut app, &mut gate);
+    verify_scheduled_oracle(
+        &format!("{label}-initial"),
+        &mut oracle,
+        &app,
+        std::mem::take(&mut gate.bytes),
+    );
+
+    app.handle_pty(
+        &mut sr,
+        b"\x1b]2;transient\x07\x1b]7;file://localhost/tmp/transient\x1b\\A",
+        &mut gate,
+    )
+    .expect("queue transient effects and unstarted render");
+    gate.block_non_effects = true;
+    let partial = app
+        .drain_scheduled_output(&mut gate, false)
+        .expect("write transient effects while blocking render");
+    assert!(partial.blocked);
+    assert!(partial.completed_effects.is_empty());
+    assert!(partial.completed_renders.is_empty());
+
+    // Revert to steady title/CWD before the transient effects flush so no new
+    // steady effects are queued while the newer render carries steady metadata.
+    app.handle_pty(
+        &mut sr,
+        b"\x1b]2;steady\x07\x1b]7;file://localhost/tmp/steady\x1b\\B",
+        &mut gate,
+    )
+    .expect("revert to steady title/cwd before effect flush receipt");
+
+    (app, sr, gate, oracle)
+}
+
+fn assert_incremental_repair_to_steady(
+    app: &mut App,
+    sr: &mut ScreenReader,
+    gate: &mut EffectFlushGate,
+    oracle: &mut RenderOracle,
+    label: &str,
+) {
+    app.handle_pty(sr, b"C", gate)
+        .expect("queue incremental repair update");
+    assert_ne!(
+        app.debug_last_render_strategy(),
+        RenderStrategy::FullFallback
+    );
+
+    drain_all_scheduled(app, gate);
+    assert!(!gate.bytes.windows(4).any(|window| window == b"\x1b[2J"));
+    assert_eq!(app.presented_scene().title(), Some("steady"));
+    assert_eq!(
+        app.presented_scene().working_directory(),
+        Some("file://localhost/tmp/steady")
+    );
+    verify_scheduled_oracle(label, oracle, app, std::mem::take(&mut gate.bytes));
+}
+
+#[test]
+fn subsequent_render_only_receipt_preserves_flushed_title_and_cwd() {
+    let (mut app, mut sr, mut gate, mut oracle) =
+        prepare_transient_effect_with_reverted_render("two-drain");
+
+    // Drain 1: flush only the transient effects while the newer render stays blocked.
+    let drain1 = app
+        .drain_scheduled_output(&mut gate, true)
+        .expect("flush transient effects before render-only receipt");
+    assert_eq!(drain1.completed_effects.len(), 2);
+    assert!(drain1.completed_renders.is_empty());
+    assert!(drain1.blocked);
+    assert_eq!(app.presented_scene().title(), Some("transient"));
+    assert_eq!(
+        app.presented_scene().working_directory(),
+        Some("file://localhost/tmp/transient")
+    );
+
+    // Drain 2: flush the render-only receipt alone. Both presented_scene and
+    // scene_renderer.confirmed must retain the physically flushed transient
+    // title/CWD rather than adopting unemitted steady metadata.
+    gate.block_non_effects = false;
+    let drain2 = app
+        .drain_scheduled_output(&mut gate, true)
+        .expect("flush render-only receipt");
+    assert!(drain2.completed_effects.is_empty());
+    assert_eq!(drain2.completed_renders.len(), 1);
+    assert_eq!(app.presented_scene().title(), Some("transient"));
+    assert_eq!(
+        app.presented_scene().working_directory(),
+        Some("file://localhost/tmp/transient")
+    );
+    verify_scheduled_oracle(
+        "two-drain-after-render-only",
+        &mut oracle,
+        &app,
+        std::mem::take(&mut gate.bytes),
+    );
+
+    // Drain 3: the following text update must stay incremental and repair the
+    // physical terminal back to steady title/CWD.
+    assert_incremental_repair_to_steady(
+        &mut app,
+        &mut sr,
+        &mut gate,
+        &mut oracle,
+        "two-drain-after-repair-text",
+    );
 }
