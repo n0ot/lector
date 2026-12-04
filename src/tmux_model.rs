@@ -122,6 +122,23 @@ impl Pane {
         self.pane_in_mode = metadata.pane_in_mode;
         self.history_size = metadata.history_size;
     }
+
+    /// Returns whether this pane's capture-tracked fields already match `metadata`.
+    #[must_use]
+    pub fn matches_capture_metadata(&self, metadata: &PaneCaptureMetadata) -> bool {
+        self.left == metadata.left
+            && self.top == metadata.top
+            && self.width == metadata.width
+            && self.height == metadata.height
+            && self.dead == metadata.dead
+            && self.cursor_x == metadata.cursor_x
+            && self.cursor_y == metadata.cursor_y
+            && self.cursor_visible == metadata.cursor_visible
+            && self.cursor_shape == metadata.cursor_shape
+            && self.alternate_on == metadata.alternate_on
+            && self.pane_in_mode == metadata.pane_in_mode
+            && self.history_size == metadata.history_size
+    }
 }
 
 /// Pane-local state sampled immediately around an authoritative capture.
@@ -568,8 +585,16 @@ impl TmuxTopology {
     }
 
     #[must_use]
-    pub(crate) fn accepts_notification(name: &[u8]) -> bool {
-        NotificationKind::parse(name).is_some()
+    pub(crate) fn notification_noop_outcome(&self, name: &[u8]) -> Option<ReconcileOutcome> {
+        match NotificationKind::parse(name) {
+            None => Some(ReconcileOutcome::Ignored),
+            Some(NotificationKind::SessionsChanged | NotificationKind::PaneModeChanged)
+                if self.needs_resync() =>
+            {
+                Some(ReconcileOutcome::ResyncRequired)
+            }
+            Some(_) => None,
+        }
     }
 
     pub fn apply_notification(

@@ -1352,11 +1352,18 @@ impl TmuxConnectionState {
                                     && capture.output.is_some()
                                     && capture.metadata.capture_basis_matches(&post_metadata) =>
                             {
-                                if connection.topology.pane(post_metadata.pane_id).is_some()
-                                    && Arc::make_mut(&mut connection.topology)
-                                        .update_pane_capture_metadata(&post_metadata)
-                                        .is_ok()
+                                let metadata_ok = match connection
+                                    .topology
+                                    .pane(post_metadata.pane_id)
+                                    .map(|pane| pane.matches_capture_metadata(&post_metadata))
                                 {
+                                    Some(true) => true,
+                                    Some(false) => Arc::make_mut(&mut connection.topology)
+                                        .update_pane_capture_metadata(&post_metadata)
+                                        .is_ok(),
+                                    None => false,
+                                };
+                                if metadata_ok {
                                     step.pane_resync_result = Some(TmuxPaneResyncResult::Success(
                                         post_metadata,
                                         capture.output.expect("capture output checked above"),
@@ -1642,37 +1649,41 @@ impl TmuxConnectionState {
                         name == b"config-error",
                         String::from_utf8_lossy(&arguments).into_owned(),
                     ));
-                } else if !crate::tmux_model::TmuxTopology::accepts_notification(&name) {
-                    // Unmodeled notifications never alter topology; avoid
-                    // snapshotting keys or cloning a shared Arc<TmuxTopology>.
                 } else {
                     let inventory_phase = connection.inventory_phase;
-                    let previous_panes = connection
-                        .topology
-                        .panes()
-                        .keys()
-                        .copied()
-                        .collect::<Vec<_>>();
-                    let previous_windows = connection
-                        .topology
-                        .windows()
-                        .keys()
-                        .copied()
-                        .collect::<Vec<_>>();
-                    let outcome = Arc::make_mut(&mut connection.topology)
-                        .apply_notification(&name, &arguments)?;
-                    if outcome == crate::tmux_model::ReconcileOutcome::Applied {
-                        step.destroyed_gateway_panes.extend(
-                            previous_panes
-                                .into_iter()
-                                .filter(|pane_id| connection.topology.pane(*pane_id).is_none()),
-                        );
-                        step.destroyed_gateway_windows.extend(
-                            previous_windows.into_iter().filter(|window_id| {
-                                connection.topology.window(*window_id).is_none()
-                            }),
-                        );
-                    }
+                    let outcome = if let Some(outcome) =
+                        connection.topology.notification_noop_outcome(&name)
+                    {
+                        outcome
+                    } else {
+                        let previous_panes = connection
+                            .topology
+                            .panes()
+                            .keys()
+                            .copied()
+                            .collect::<Vec<_>>();
+                        let previous_windows = connection
+                            .topology
+                            .windows()
+                            .keys()
+                            .copied()
+                            .collect::<Vec<_>>();
+                        let outcome = Arc::make_mut(&mut connection.topology)
+                            .apply_notification(&name, &arguments)?;
+                        if outcome == crate::tmux_model::ReconcileOutcome::Applied {
+                            step.destroyed_gateway_panes.extend(
+                                previous_panes
+                                    .into_iter()
+                                    .filter(|pane_id| connection.topology.pane(*pane_id).is_none()),
+                            );
+                            step.destroyed_gateway_windows.extend(
+                                previous_windows.into_iter().filter(|window_id| {
+                                    connection.topology.window(*window_id).is_none()
+                                }),
+                            );
+                        }
+                        outcome
+                    };
                     if inventory_phase == TmuxInventoryPhase::InFlight
                         && outcome != crate::tmux_model::ReconcileOutcome::Ignored
                     {

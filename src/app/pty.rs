@@ -3581,7 +3581,12 @@ mod tests {
         assert_eq!(Arc::strong_count(&shared), 3);
 
         let metadata = vec![b"R\t%20\t0\t0\t10\t4\t0\t0\t0\t1\t\t0\t0\t0".to_vec()];
-        for output in [metadata, Vec::new(), Vec::new(), vec![b"ready".to_vec()]] {
+        for output in [
+            metadata.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![b"ready".to_vec()],
+        ] {
             bootstrap_reply(
                 &mut app,
                 &mut sr,
@@ -3592,5 +3597,79 @@ mod tests {
         }
         assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
         assert_eq!(Arc::strong_count(&shared), 3);
+
+        // Unchanged-metadata pane resync applies the new screen without cloning either shared Arc.
+        app.queue_tmux_pane_resync(1, PaneId(20)).unwrap();
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        bootstrap_reply(
+            &mut app,
+            &mut sr,
+            &mut physical,
+            CommandStatus::Success,
+            metadata.clone(),
+        );
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        for output in [vec![b"resynced".to_vec()], Vec::new(), metadata] {
+            bootstrap_reply(
+                &mut app,
+                &mut sr,
+                &mut physical,
+                CommandStatus::Success,
+                output,
+            );
+        }
+        assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+        assert!(
+            app.debug_tmux_pane_contents(1, 20)
+                .unwrap()
+                .starts_with("resynced")
+        );
+
+        // Repeated sessions-changed while needs_resync() is already true skips cloning too.
+        Arc::make_mut(&mut app.tmux_connections.get_mut(&1).unwrap().topology)
+            .mark_resync_required();
+        app.sync_tmux_panes(1).unwrap();
+        let resync_shared = Arc::clone(&app.tmux_connections[&1].topology);
+        assert_eq!(Arc::strong_count(&resync_shared), 3);
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Notification {
+                name: b"sessions-changed".to_vec(),
+                arguments: Vec::new(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &app.tmux_connections[&1].topology,
+            &resync_shared
+        ));
+        assert_eq!(Arc::strong_count(&resync_shared), 3);
+        assert_eq!(
+            app.tmux_connections[&1].inventory_phase,
+            TmuxInventoryPhase::Queued
+        );
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        assert_eq!(
+            app.tmux_connections[&1].inventory_phase,
+            TmuxInventoryPhase::InFlight
+        );
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Notification {
+                name: b"pane-mode-changed".to_vec(),
+                arguments: b"%20".to_vec(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &app.tmux_connections[&1].topology,
+            &resync_shared
+        ));
+        assert!(app.tmux_connections[&1].inventory_invalidated);
     }
 }

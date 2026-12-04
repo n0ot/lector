@@ -326,6 +326,21 @@ impl TmuxConnectionView {
         result
     }
 
+    fn sync_resync_capture_metadata(
+        &mut self,
+        metadata: &PaneCaptureMetadata,
+    ) -> std::result::Result<(), TmuxPaneError> {
+        let Some(pane) = self.topology.pane(metadata.pane_id) else {
+            return Err(TmuxPaneError::UnknownPane(metadata.pane_id.0));
+        };
+        if !pane.matches_capture_metadata(metadata) {
+            Arc::make_mut(&mut self.topology)
+                .update_pane_capture_metadata(metadata)
+                .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
+        }
+        Ok(())
+    }
+
     pub fn apply_resync_capture(
         &mut self,
         metadata: &PaneCaptureMetadata,
@@ -333,12 +348,7 @@ impl TmuxConnectionView {
         pending_escape: &[u8],
         now_ms: u128,
     ) -> std::result::Result<(), TmuxPaneError> {
-        if self.topology.pane(metadata.pane_id).is_none() {
-            return Err(TmuxPaneError::UnknownPane(metadata.pane_id.0));
-        }
-        Arc::make_mut(&mut self.topology)
-            .update_pane_capture_metadata(metadata)
-            .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
+        self.sync_resync_capture_metadata(metadata)?;
         self.panes
             .apply_resync_capture(metadata, output, pending_escape, now_ms)
     }
@@ -351,12 +361,7 @@ impl TmuxConnectionView {
         line_flags: bool,
         now_ms: u128,
     ) -> std::result::Result<(), TmuxPaneError> {
-        if self.topology.pane(metadata.pane_id).is_none() {
-            return Err(TmuxPaneError::UnknownPane(metadata.pane_id.0));
-        }
-        Arc::make_mut(&mut self.topology)
-            .update_pane_capture_metadata(metadata)
-            .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
+        self.sync_resync_capture_metadata(metadata)?;
         self.panes.apply_resync_capture_with_line_flags(
             metadata,
             output,
