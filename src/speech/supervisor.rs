@@ -1319,9 +1319,11 @@ impl Drop for Supervisor {
 }
 
 fn is_transport_failure(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<proc_driver::Error>()
-        .is_some_and(proc_driver::Error::is_transport_failure)
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<proc_driver::Error>()
+            .is_some_and(proc_driver::Error::is_transport_failure)
+    })
 }
 
 fn restart_allowed(last_crash: Option<Instant>, now: Instant) -> bool {

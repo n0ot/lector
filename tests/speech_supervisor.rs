@@ -334,6 +334,249 @@ fn real_process_reconfiguration_is_transactional_and_preserves_exact_args() {
     );
 }
 
+fn supervisor_stub_with_flags(
+    directory: &TestDirectory,
+    prefix: &str,
+    extra_args: &[&str],
+) -> (StubSpec, PathBuf) {
+    let state = directory.path(&format!("{prefix}-state"));
+    let log = directory.path(&format!("{prefix}-rpc.jsonl"));
+    let pid_file = directory.path(&format!("{prefix}.pid"));
+    let mut args = vec![
+        "speech".to_owned(),
+        "--lifecycle-state".to_owned(),
+        state.display().to_string(),
+        "--rpc-log".to_owned(),
+        log.display().to_string(),
+        "--pid-file".to_owned(),
+        pid_file.display().to_string(),
+        "--identity".to_owned(),
+        prefix.to_owned(),
+    ];
+    args.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
+    (
+        StubSpec {
+            state,
+            log,
+            spec: SpeechServerSpec::Process {
+                program: env!("CARGO_BIN_EXE_lector-harness").to_owned(),
+                args,
+            },
+        },
+        pid_file,
+    )
+}
+
+fn read_pid(path: &Path) -> i32 {
+    fs::read_to_string(path)
+        .expect("read pid file")
+        .trim()
+        .parse()
+        .expect("parse pid")
+}
+
+fn assert_reaped(pid: i32) {
+    let status = nix::sys::wait::waitpid(
+        nix::unistd::Pid::from_raw(pid),
+        Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+    );
+    assert_eq!(
+        status,
+        Err(nix::errno::Errno::ECHILD),
+        "failed host process {pid} must be reaped"
+    );
+}
+
+#[test]
+fn malformed_rpc_responses_trigger_supervisor_recovery_without_leaving_wedged_host() {
+    let directory = TestDirectory::new("invalid-response-recovery");
+
+    for method in [
+        "speech.speak",
+        "speech.stop",
+        "speech.pause",
+        "speech.resume",
+        "speech.playStatusCue",
+        "speech.listVoices",
+        "speech.getVoice",
+        "speech.setVoice",
+    ] {
+        let prefix = method.replace('.', "-");
+        let (stub, pid_file) = supervisor_stub_with_flags(
+            &directory,
+            &prefix,
+            &[
+                "--sound-cues",
+                "--resumable-pause",
+                "--hold-active",
+                "--invalid-response",
+                method,
+            ],
+        );
+        let mut supervisor = Supervisor::new(stub.spec);
+        let handle = supervisor.handle();
+        supervisor.start().expect("start generation 1");
+        assert_eq!(generation(&stub.state), 1);
+        let gen1_pid = read_pid(&pid_file);
+
+        match method {
+            "speech.speak" => {
+                supervisor
+                    .speak("uncertain", false)
+                    .expect_err("malformed speak response triggers failure");
+            }
+            "speech.stop" => {
+                supervisor.speak("active", false).unwrap();
+                supervisor
+                    .stop()
+                    .expect_err("malformed stop response triggers failure");
+            }
+            "speech.pause" => {
+                supervisor.speak("active", false).unwrap();
+                supervisor
+                    .pause()
+                    .expect_err("malformed pause response triggers failure");
+            }
+            "speech.resume" => {
+                supervisor.speak("active", false).unwrap();
+                supervisor.pause().unwrap();
+                supervisor
+                    .resume()
+                    .expect_err("malformed resume response triggers failure");
+            }
+            "speech.playStatusCue" => {
+                supervisor
+                    .play_status_cue()
+                    .expect_err("malformed playStatusCue response triggers failure");
+            }
+            "speech.listVoices" => {
+                std::thread::sleep(std::time::Duration::from_millis(275));
+                supervisor
+                    .poll()
+                    .expect_err("malformed listVoices response triggers failure");
+            }
+            "speech.getVoice" => {
+                std::thread::sleep(std::time::Duration::from_millis(275));
+                supervisor.poll().expect("listVoices succeeds");
+                supervisor
+                    .poll()
+                    .expect_err("malformed getVoice response triggers failure");
+            }
+            "speech.setVoice" => {
+                supervisor
+                    .set_voice_option("stub-b")
+                    .expect_err("malformed setVoice response triggers failure");
+            }
+            other => unreachable!("unexpected method {other}"),
+        }
+
+        assert_eq!(
+            generation(&stub.state),
+            2,
+            "{method} invalid response must immediately restart to generation 2"
+        );
+        assert_reaped(gen1_pid);
+        let gen2_pid = read_pid(&pid_file);
+        assert_ne!(gen2_pid, gen1_pid);
+        assert!(
+            handle.take_events().is_empty(),
+            "single recovery must not be fatal"
+        );
+
+        supervisor.speak("recovered", true).unwrap_or_else(|error| {
+            panic!("generation 2 must be healthy after {method}: {error:#}")
+        });
+        if method == "speech.playStatusCue" {
+            supervisor
+                .play_status_cue()
+                .expect("generation 2 playStatusCue succeeds");
+        } else if method == "speech.setVoice" {
+            assert_eq!(
+                supervisor
+                    .set_voice_option("stub-b")
+                    .expect("generation 2 setVoice succeeds"),
+                lector::speech::SetOptionOutcome::Accepted
+            );
+        }
+    }
+}
+
+#[test]
+fn well_formed_rpc_errors_do_not_trigger_supervisor_recovery() {
+    let directory = TestDirectory::new("nonfatal-rpc-errors");
+
+    for method in [
+        "speech.playStatusCue",
+        "speech.speak",
+        "speech.stop",
+        "speech.pause",
+        "speech.resume",
+        "speech.setVoice",
+    ] {
+        let prefix = format!("rpc-err-{}", method.replace('.', "-"));
+        let (stub, pid_file) = supervisor_stub_with_flags(
+            &directory,
+            &prefix,
+            &[
+                "--sound-cues",
+                "--resumable-pause",
+                "--hold-active",
+                "--rpc-error",
+                method,
+            ],
+        );
+        let mut supervisor = Supervisor::new(stub.spec);
+        let handle = supervisor.handle();
+        supervisor.start().unwrap();
+        let gen1_pid = read_pid(&pid_file);
+
+        match method {
+            "speech.playStatusCue" => {
+                supervisor
+                    .play_status_cue()
+                    .expect("RPC error on playStatusCue is non-fatal");
+            }
+            "speech.speak" => {
+                supervisor
+                    .speak("rejected", false)
+                    .expect_err("RPC error surfaces to caller");
+            }
+            "speech.stop" => {
+                supervisor.speak("active", false).unwrap();
+                supervisor.stop().expect_err("RPC error surfaces to caller");
+            }
+            "speech.pause" => {
+                supervisor.speak("active", false).unwrap();
+                supervisor
+                    .pause()
+                    .expect_err("RPC error surfaces to caller");
+            }
+            "speech.resume" => {
+                supervisor.speak("active", false).unwrap();
+                supervisor.pause().unwrap();
+                supervisor
+                    .resume()
+                    .expect_err("RPC error surfaces to caller");
+            }
+            "speech.setVoice" => {
+                supervisor
+                    .set_voice_option("stub-b")
+                    .expect_err("RPC error surfaces to caller");
+            }
+            other => unreachable!("unexpected method {other}"),
+        }
+
+        assert_eq!(
+            generation(&stub.state),
+            1,
+            "{method} RPC error must not restart the speech host"
+        );
+        assert_eq!(read_pid(&pid_file), gen1_pid);
+        assert!(handle.take_events().is_empty());
+        assert_eq!(supervisor.get_rate(), 50.0);
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod native_speech {
     use super::*;

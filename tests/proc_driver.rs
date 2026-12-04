@@ -3,6 +3,7 @@ use lector::{
     speech::{
         manager::Host,
         proc_driver::{Error as ProcError, ProcDriver, RpcTimeouts},
+        protocol::UtteranceId,
     },
 };
 use serde_json::Value;
@@ -363,6 +364,286 @@ fn proc_server_can_record_the_rpc_requests_used_for_real_speech() {
     assert!(record["time_unix_us"].as_u64().is_some());
 
     fs::remove_file(log_path).unwrap();
+}
+
+fn read_pid_file(path: &std::path::Path) -> i32 {
+    fs::read_to_string(path)
+        .expect("read pid file")
+        .trim()
+        .parse()
+        .expect("parse pid file")
+}
+
+fn assert_child_reaped(pid: i32) {
+    let status = nix::sys::wait::waitpid(
+        nix::unistd::Pid::from_raw(pid),
+        Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+    );
+    assert_eq!(
+        status,
+        Err(nix::errno::Errno::ECHILD),
+        "child process {pid} must already be reaped"
+    );
+}
+
+fn assert_child_alive(pid: i32) {
+    let status = nix::sys::wait::waitpid(
+        nix::unistd::Pid::from_raw(pid),
+        Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+    );
+    assert_eq!(
+        status,
+        Ok(nix::sys::wait::WaitStatus::StillAlive),
+        "child process {pid} must remain alive"
+    );
+}
+
+struct InvalidResponseCase {
+    method: &'static str,
+    payload: &'static str,
+    legacy: bool,
+    invoke: fn(&mut ProcDriver, &UtteranceId) -> anyhow::Result<()>,
+}
+
+#[test]
+fn proc_driver_poisons_transport_and_reaps_child_on_invalid_response_for_every_rpc() {
+    let server_path = PathBuf::from(env!("CARGO_BIN_EXE_lector-harness"));
+    let directory = tempfile::tempdir().expect("create proc driver test directory");
+    let utterance = UtteranceId::new("u-1");
+
+    let cases = [
+        InvalidResponseCase {
+            method: "speech.speak",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, id| Host::speak(driver, id, "sample", false),
+        },
+        InvalidResponseCase {
+            method: "speech.speak",
+            payload: r#"{"accepted":false}"#,
+            legacy: false,
+            invoke: |driver, id| Host::speak(driver, id, "sample", false),
+        },
+        InvalidResponseCase {
+            method: "speak",
+            payload: r#"{"unexpected":true}"#,
+            legacy: true,
+            invoke: |driver, id| Host::speak(driver, id, "sample", false),
+        },
+        InvalidResponseCase {
+            method: "speech.stop",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, id| Host::stop(driver, id),
+        },
+        InvalidResponseCase {
+            method: "stop",
+            payload: r#"{"unexpected":true}"#,
+            legacy: true,
+            invoke: |driver, id| Host::stop(driver, id),
+        },
+        InvalidResponseCase {
+            method: "speech.pause",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, id| Host::pause(driver, id).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.resume",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, id| Host::resume(driver, id),
+        },
+        InvalidResponseCase {
+            method: "speech.resume",
+            payload: r#"{"accepted":false}"#,
+            legacy: false,
+            invoke: |driver, id| Host::resume(driver, id),
+        },
+        InvalidResponseCase {
+            method: "speech.playStatusCue",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::play_status_cue(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.playStatusCue",
+            payload: r#"{"played":"yes"}"#,
+            legacy: false,
+            invoke: |driver, _| Host::play_status_cue(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.getRate",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::get_rate(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.setRate",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::set_rate(driver, 60.0).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.getPitch",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::get_pitch(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.setPitch",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::set_pitch(driver, 1.1).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.getVolume",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::get_volume(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.setVolume",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::set_volume(driver, 0.8).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.listVoices",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::list_voices(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.getVoice",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::current_voice(driver).map(|_| ()),
+        },
+        InvalidResponseCase {
+            method: "speech.setVoice",
+            payload: r#""invalid""#,
+            legacy: false,
+            invoke: |driver, _| Host::set_voice(driver, "stub-b").map(|_| ()),
+        },
+    ];
+
+    for (index, case) in cases.into_iter().enumerate() {
+        let pid_file = directory.path().join(format!("child-{index}.pid"));
+        let mut args = vec![
+            "speech".to_owned(),
+            "--pid-file".to_owned(),
+            pid_file.display().to_string(),
+            "--sound-cues".to_owned(),
+            "--resumable-pause".to_owned(),
+            "--invalid-response".to_owned(),
+            case.method.to_owned(),
+            "--invalid-response-payload".to_owned(),
+            case.payload.to_owned(),
+        ];
+        if case.legacy {
+            args.push("--legacy".to_owned());
+        }
+        let mut driver = ProcDriver::new_with_args(&server_path, args)
+            .unwrap_or_else(|error| panic!("spawn stub for {}: {error}", case.method));
+        let pid = read_pid_file(&pid_file);
+
+        let error = (case.invoke)(&mut driver, &utterance)
+            .expect_err(&format!("{} with {} must fail", case.method, case.payload));
+        let proc_error = error
+            .downcast_ref::<ProcError>()
+            .unwrap_or_else(|| panic!("{} returned non-ProcError: {error:#}", case.method));
+        assert!(
+            matches!(proc_error, ProcError::InvalidResponse(_)),
+            "{} returned {proc_error:?} instead of InvalidResponse",
+            case.method
+        );
+        assert!(proc_error.is_transport_failure());
+        assert_child_reaped(pid);
+
+        let followup = Host::speak(&mut driver, &utterance, "after", false)
+            .expect_err("poisoned driver must reject subsequent calls");
+        let followup_proc = followup
+            .downcast_ref::<ProcError>()
+            .expect("followup proc error");
+        assert!(
+            matches!(followup_proc, ProcError::Unavailable),
+            "followup after {} returned {followup_proc:?} instead of Unavailable",
+            case.method
+        );
+    }
+}
+
+#[test]
+fn proc_driver_keeps_transport_alive_on_well_formed_rpc_errors() {
+    let server_path = PathBuf::from(env!("CARGO_BIN_EXE_lector-harness"));
+    let directory = tempfile::tempdir().expect("create proc driver rpc error directory");
+    let utterance = UtteranceId::new("u-rpc-err");
+
+    for (index, method) in [
+        "speech.playStatusCue",
+        "speech.speak",
+        "speech.stop",
+        "speech.pause",
+        "speech.resume",
+        "speech.listVoices",
+        "speech.getVoice",
+        "speech.setVoice",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pid_file = directory.path().join(format!("rpc-err-{index}.pid"));
+        let mut driver = ProcDriver::new_with_args(
+            &server_path,
+            [
+                "speech",
+                "--pid-file",
+                &pid_file.display().to_string(),
+                "--sound-cues",
+                "--resumable-pause",
+                "--rpc-error",
+                method,
+            ],
+        )
+        .unwrap_or_else(|error| panic!("spawn stub for {method}: {error}"));
+        let pid = read_pid_file(&pid_file);
+
+        let result: anyhow::Result<()> = match method {
+            "speech.playStatusCue" => {
+                let played = Host::play_status_cue(&mut driver)
+                    .expect("RPC error on playStatusCue returns Ok(false)");
+                assert!(!played);
+                Ok(())
+            }
+            "speech.speak" => Host::speak(&mut driver, &utterance, "sample", false),
+            "speech.stop" => Host::stop(&mut driver, &utterance),
+            "speech.pause" => Host::pause(&mut driver, &utterance).map(|_| ()),
+            "speech.resume" => Host::resume(&mut driver, &utterance),
+            "speech.listVoices" => Host::list_voices(&mut driver).map(|_| ()),
+            "speech.getVoice" => Host::current_voice(&mut driver).map(|_| ()),
+            "speech.setVoice" => Host::set_voice(&mut driver, "stub-b").map(|_| ()),
+            other => unreachable!("unexpected method {other}"),
+        };
+
+        if method != "speech.playStatusCue" {
+            let error = result.expect_err(&format!("{method} must surface RPC error"));
+            let proc_error = error
+                .downcast_ref::<ProcError>()
+                .unwrap_or_else(|| panic!("{method} returned non-ProcError: {error:#}"));
+            assert!(
+                matches!(proc_error, ProcError::Rpc { code: -32602, .. }),
+                "{method} returned {proc_error:?} instead of Rpc"
+            );
+            assert!(!proc_error.is_transport_failure());
+        }
+
+        assert_child_alive(pid);
+        assert_eq!(
+            Host::get_rate(&mut driver).expect("host remains usable after non-fatal RPC error"),
+            50.0
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]

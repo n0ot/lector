@@ -561,10 +561,7 @@ impl ProcDriver {
             .as_ref()
             .is_err_and(|error| error.is_transport_failure())
         {
-            self.unavailable = true;
-            if let Ok(mut child) = self.child.lock() {
-                terminate_and_reap_child(&mut child);
-            }
+            self.fail_transport();
         }
         result
     }
@@ -791,10 +788,7 @@ impl Host for ProcDriver {
             Err(error) => return Err(error.into()),
         };
         result["played"].as_bool().ok_or_else(|| {
-            Error::InvalidResponse(
-                "speech.playStatusCue result must contain a boolean played".to_owned(),
-            )
-            .into()
+            self.invalid_response("speech.playStatusCue result must contain a boolean played")
         })
     }
 
@@ -840,9 +834,9 @@ impl Host for ProcDriver {
         };
         let result = self.call(method, Some(params))?;
         if self.legacy_protocol {
-            expect_null_result("speak", result).map_err(Into::into)
+            self.expect_null_result("speak", result)
         } else {
-            expect_accepted_result("speech.speak", result).map_err(Into::into)
+            self.expect_accepted_result("speech.speak", result)
         }
     }
 
@@ -861,24 +855,20 @@ impl Host for ProcDriver {
             )?
         };
         if self.legacy_protocol {
-            expect_null_result("stop", result).map_err(Into::into)
+            self.expect_null_result("stop", result)
         } else {
-            expect_accepted_result("speech.stop", result).map_err(Into::into)
+            self.expect_accepted_result("speech.stop", result)
         }
     }
 
     fn pause(&mut self, id: &UtteranceId) -> DriverResult<PauseResult> {
         let result = self.call("speech.pause", Some(json!({ "utteranceId": id })))?;
-        serde_json::from_value(result)
-            .map_err(|error| {
-                Error::InvalidResponse(format!("invalid speech.pause result: {error}"))
-            })
-            .map_err(Into::into)
+        self.deserialize_result("speech.pause", result)
     }
 
     fn resume(&mut self, id: &UtteranceId) -> DriverResult<()> {
         let result = self.call("speech.resume", Some(json!({ "utteranceId": id })))?;
-        expect_accepted_result("speech.resume", result).map_err(Into::into)
+        self.expect_accepted_result("speech.resume", result)
     }
 
     fn get_rate(&mut self) -> DriverResult<f32> {
@@ -886,18 +876,7 @@ impl Host for ProcDriver {
             return Ok(self.rate);
         }
         let result = self.call("speech.getRate", None)?;
-        let result = serde_json::from_value::<RateResult>(result)
-            .ok()
-            .filter(|result| rate_is_normalized(result.rate));
-        let Some(result) = result else {
-            self.fail_transport();
-            return Err(Error::InvalidResponse(
-                "speech.getRate result must contain a rate between 0 and 100 inclusive".to_owned(),
-            )
-            .into());
-        };
-        self.rate = result.rate;
-        Ok(result.rate)
+        self.parse_rate_result("speech.getRate", result)
     }
 
     fn set_rate(&mut self, rate: f32) -> DriverResult<f32> {
@@ -916,97 +895,42 @@ impl Host for ProcDriver {
             self.rate = rate;
             return Ok(rate);
         }
-        let result = serde_json::from_value::<RateResult>(result)
-            .ok()
-            .filter(|result| rate_is_normalized(result.rate));
-        let Some(result) = result else {
-            self.fail_transport();
-            return Err(Error::InvalidResponse(
-                "speech.setRate result must contain a rate between 0 and 100 inclusive".to_owned(),
-            )
-            .into());
-        };
-        self.rate = result.rate;
-        Ok(result.rate)
+        self.parse_rate_result(method, result)
     }
 
     fn get_pitch(&mut self) -> DriverResult<f32> {
         let result = self.call("speech.getPitch", None)?;
-        let result = serde_json::from_value::<PitchResult>(result)
-            .ok()
-            .filter(|result| result.pitch.is_finite());
-        let Some(result) = result else {
-            self.fail_transport();
-            return Err(Error::InvalidResponse(
-                "speech.getPitch result must contain a finite pitch".to_owned(),
-            )
-            .into());
-        };
-        Ok(result.pitch)
+        self.parse_finite_setting::<PitchResult>("speech.getPitch", "pitch", result, |r| r.pitch)
     }
 
     fn set_pitch(&mut self, pitch: f32) -> DriverResult<f32> {
         let result = self.call("speech.setPitch", Some(json!({ "pitch": pitch })))?;
-        let result = serde_json::from_value::<PitchResult>(result)
-            .ok()
-            .filter(|result| result.pitch.is_finite());
-        let Some(result) = result else {
-            self.fail_transport();
-            return Err(Error::InvalidResponse(
-                "speech.setPitch result must contain a finite pitch".to_owned(),
-            )
-            .into());
-        };
-        Ok(result.pitch)
+        self.parse_finite_setting::<PitchResult>("speech.setPitch", "pitch", result, |r| r.pitch)
     }
 
     fn get_volume(&mut self) -> DriverResult<f32> {
         let result = self.call("speech.getVolume", None)?;
-        let result = serde_json::from_value::<VolumeResult>(result)
-            .ok()
-            .filter(|result| result.volume.is_finite());
-        let Some(result) = result else {
-            self.fail_transport();
-            return Err(Error::InvalidResponse(
-                "speech.getVolume result must contain a finite volume".to_owned(),
-            )
-            .into());
-        };
-        Ok(result.volume)
+        self.parse_finite_setting::<VolumeResult>("speech.getVolume", "volume", result, |r| {
+            r.volume
+        })
     }
 
     fn set_volume(&mut self, volume: f32) -> DriverResult<f32> {
         let result = self.call("speech.setVolume", Some(json!({ "volume": volume })))?;
-        let result = serde_json::from_value::<VolumeResult>(result)
-            .ok()
-            .filter(|result| result.volume.is_finite());
-        let Some(result) = result else {
-            self.fail_transport();
-            return Err(Error::InvalidResponse(
-                "speech.setVolume result must contain a finite volume".to_owned(),
-            )
-            .into());
-        };
-        Ok(result.volume)
+        self.parse_finite_setting::<VolumeResult>("speech.setVolume", "volume", result, |r| {
+            r.volume
+        })
     }
 
     fn list_voices(&mut self) -> DriverResult<Vec<VoiceInfo>> {
         let result = self.call("speech.listVoices", None)?;
-        serde_json::from_value::<VoiceListResult>(result)
+        self.deserialize_result::<VoiceListResult>("speech.listVoices", result)
             .map(|result| result.voices)
-            .map_err(|error| {
-                Error::InvalidResponse(format!("invalid speech.listVoices result: {error}"))
-            })
-            .map_err(Into::into)
     }
 
     fn current_voice(&mut self) -> DriverResult<CurrentVoiceResult> {
         let result = self.call("speech.getVoice", None)?;
-        serde_json::from_value(result)
-            .map_err(|error| {
-                Error::InvalidResponse(format!("invalid speech.getVoice result: {error}"))
-            })
-            .map_err(Into::into)
+        self.deserialize_result("speech.getVoice", result)
     }
 
     fn set_voice(&mut self, voice_id: &str) -> DriverResult<CurrentVoiceResult> {
@@ -1019,11 +943,7 @@ impl Host for ProcDriver {
                 .map_err(Error::Serialize)?,
             ),
         )?;
-        serde_json::from_value(result)
-            .map_err(|error| {
-                Error::InvalidResponse(format!("invalid speech.setVoice result: {error}"))
-            })
-            .map_err(Into::into)
+        self.deserialize_result("speech.setVoice", result)
     }
 
     fn take_events(&mut self) -> DriverResult<Vec<SpeechEventNotification>> {
@@ -1054,6 +974,73 @@ impl ProcDriver {
         if let Ok(mut child) = self.child.lock() {
             terminate_and_reap_child(&mut child);
         }
+    }
+
+    fn invalid_response(&mut self, msg: impl Into<String>) -> anyhow::Error {
+        self.fail_transport();
+        Error::InvalidResponse(msg.into()).into()
+    }
+
+    fn deserialize_result<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        result: Value,
+    ) -> DriverResult<T> {
+        match serde_json::from_value(result) {
+            Ok(parsed) => Ok(parsed),
+            Err(error) => Err(self.invalid_response(format!("invalid {method} result: {error}"))),
+        }
+    }
+
+    fn expect_null_result(&mut self, method: &str, result: Value) -> DriverResult<()> {
+        if result.is_null() {
+            Ok(())
+        } else {
+            Err(self.invalid_response(format!("{method} result must be null")))
+        }
+    }
+
+    fn expect_accepted_result(&mut self, method: &str, result: Value) -> DriverResult<()> {
+        let accepted: AcceptedResult = self.deserialize_result(method, result)?;
+        if accepted.accepted {
+            Ok(())
+        } else {
+            Err(self.invalid_response(format!(
+                "{method} returned accepted=false without an RPC error"
+            )))
+        }
+    }
+
+    fn parse_rate_result(&mut self, method: &str, result: Value) -> DriverResult<f32> {
+        let Some(result) = serde_json::from_value::<RateResult>(result)
+            .ok()
+            .filter(|result| rate_is_normalized(result.rate))
+        else {
+            return Err(self.invalid_response(format!(
+                "{method} result must contain a rate between 0 and 100 inclusive"
+            )));
+        };
+        self.rate = result.rate;
+        Ok(result.rate)
+    }
+
+    fn parse_finite_setting<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: &str,
+        field_name: &str,
+        result: Value,
+        extract: impl FnOnce(T) -> f32,
+    ) -> DriverResult<f32> {
+        let Some(value) = serde_json::from_value::<T>(result)
+            .ok()
+            .map(extract)
+            .filter(|value| value.is_finite())
+        else {
+            return Err(self.invalid_response(format!(
+                "{method} result must contain a finite {field_name}"
+            )));
+        };
+        Ok(value)
     }
 }
 
@@ -1159,28 +1146,6 @@ fn parse_response_value(response: Value, expected_id: u64) -> Result<Value> {
         (None, None) => Err(Error::InvalidResponse(
             "response must contain result or error".to_owned(),
         )),
-    }
-}
-
-fn expect_null_result(method: &str, result: Value) -> Result<()> {
-    if result.is_null() {
-        Ok(())
-    } else {
-        Err(Error::InvalidResponse(format!(
-            "{method} result must be null"
-        )))
-    }
-}
-
-fn expect_accepted_result(method: &str, result: Value) -> Result<()> {
-    let accepted: AcceptedResult = serde_json::from_value(result)
-        .map_err(|error| Error::InvalidResponse(format!("invalid {method} result: {error}")))?;
-    if accepted.accepted {
-        Ok(())
-    } else {
-        Err(Error::InvalidResponse(format!(
-            "{method} returned accepted=false without an RPC error"
-        )))
     }
 }
 
