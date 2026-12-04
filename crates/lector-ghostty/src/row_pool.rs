@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::ffi;
-use crate::handles::{cell_query, normalize_style};
+use crate::handles::{CellContent, cell_content, cell_wide, normalize_style};
 use crate::snapshot::{CellSnapshot, ColorSnapshot, StyleSnapshot};
 use std::{borrow::Cow, sync::Arc};
 
@@ -247,16 +247,10 @@ fn decode_plain_cell(
     cell: ffi::Cell,
     cell_style: &StyleSnapshot,
 ) -> Result<Option<CellSnapshot>, Error> {
-    let (width, continuation) = match cell_query::<ffi::CellWide>(cell, ffi::CELL_DATA_WIDE)? {
-        ffi::CELL_WIDE_NARROW => (1, false),
-        ffi::CELL_WIDE_WIDE => (2, false),
-        ffi::CELL_WIDE_SPACER_TAIL | ffi::CELL_WIDE_SPACER_HEAD => (0, true),
-        _ => return Err(Error::InvalidValue),
-    };
+    let (width, continuation) = cell_wide(cell)?;
     let mut style = cell_style.clone();
-    let grapheme = match cell_query::<ffi::CellContentTag>(cell, ffi::CELL_DATA_CONTENT_TAG)? {
-        ffi::CELL_CONTENT_CODEPOINT => {
-            let codepoint = cell_query::<u32>(cell, ffi::CELL_DATA_CODEPOINT)?;
+    let grapheme = match cell_content(cell)? {
+        CellContent::Codepoint(codepoint) => {
             if codepoint == 0 {
                 Cow::Borrowed("")
             } else {
@@ -267,19 +261,16 @@ fn decode_plain_cell(
                 compact_utf8_grapheme(character.encode_utf8(&mut buffer).as_bytes())?
             }
         }
-        ffi::CELL_CONTENT_BG_COLOR_PALETTE => {
-            style.background =
-                ColorSnapshot::Indexed(cell_query(cell, ffi::CELL_DATA_COLOR_PALETTE)?);
+        CellContent::BgPalette(index) => {
+            style.background = ColorSnapshot::Indexed(index);
             Cow::Borrowed("")
         }
-        ffi::CELL_CONTENT_BG_COLOR_RGB => {
-            let rgb = cell_query::<ffi::ColorRgb>(cell, ffi::CELL_DATA_COLOR_RGB)?;
-            style.background = ColorSnapshot::Rgb(rgb.r, rgb.g, rgb.b);
+        CellContent::BgRgb(r, g, b) => {
+            style.background = ColorSnapshot::Rgb(r, g, b);
             Cow::Borrowed("")
         }
         // A grapheme cell contradicts the row flag; defer to the general reader.
-        ffi::CELL_CONTENT_CODEPOINT_GRAPHEME => return Ok(None),
-        _ => return Err(Error::InvalidValue),
+        CellContent::Grapheme => return Ok(None),
     };
     Ok(Some(CellSnapshot {
         grapheme,

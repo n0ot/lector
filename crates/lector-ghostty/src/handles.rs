@@ -2,8 +2,8 @@
 
 use crate::row_pool::{compact_utf8_grapheme, grapheme_from_codepoints};
 use crate::snapshot::{
-    CellSnapshot, ColorSnapshot, ModesSnapshot, MouseEncoding, MouseProtocol, StyleSnapshot,
-    UnderlineSnapshot,
+    CellSnapshot, ColorSnapshot, CursorShapeSnapshot, KittyImageFormatSnapshot, ModesSnapshot,
+    MouseEncoding, MouseProtocol, StyleSnapshot, UnderlineSnapshot,
 };
 use crate::{Error, ffi, result_from_code};
 use std::{borrow::Cow, ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, rc::Rc};
@@ -69,6 +69,24 @@ impl TerminalHandle {
         })
     }
 
+    pub(crate) fn set_continuation_max_bytes(&mut self, max_bytes: usize) -> Result<(), Error> {
+        // SAFETY: the handle is valid and Ghostty synchronously copies the
+        // documented `usize` option from this pointer.
+        self.set_option(
+            ffi::TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+            (&max_bytes as *const usize).cast(),
+        )
+    }
+
+    pub(crate) fn set_kitty_image_storage_limit(&mut self, limit_bytes: u64) -> Result<(), Error> {
+        // SAFETY: the handle is valid and Ghostty synchronously copies the
+        // documented `u64` option from this pointer.
+        self.set_option(
+            ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+            (&limit_bytes as *const u64).cast(),
+        )
+    }
+
     pub(crate) fn set_option(
         &mut self,
         option: ffi::TerminalOption,
@@ -127,6 +145,66 @@ impl TerminalHandle {
             )
         })?;
         Ok(style)
+    }
+
+    pub(crate) fn total_rows(&self) -> Result<usize, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_TOTAL_ROWS)
+    }
+
+    pub(crate) fn scrollback_rows(&self) -> Result<usize, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_SCROLLBACK_ROWS)
+    }
+
+    pub(crate) fn alternate_screen(&self) -> Result<bool, Error> {
+        match terminal_query::<ffi::TerminalScreen>(self, ffi::TERMINAL_DATA_ACTIVE_SCREEN)? {
+            ffi::TERMINAL_SCREEN_PRIMARY => Ok(false),
+            ffi::TERMINAL_SCREEN_ALTERNATE => Ok(true),
+            _ => Err(Error::InvalidValue),
+        }
+    }
+
+    pub(crate) fn cursor_row(&self) -> Result<u16, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_CURSOR_Y)
+    }
+
+    pub(crate) fn cursor_col(&self) -> Result<u16, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_CURSOR_X)
+    }
+
+    pub(crate) fn cursor_visible(&self) -> Result<bool, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_CURSOR_VISIBLE)
+    }
+
+    pub(crate) fn width_px(&self) -> Result<u32, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_WIDTH_PX)
+    }
+
+    pub(crate) fn height_px(&self) -> Result<u32, Error> {
+        terminal_query(self, ffi::TERMINAL_DATA_HEIGHT_PX)
+    }
+
+    pub(crate) fn title(&self) -> Result<Option<String>, Error> {
+        terminal_string(self, ffi::TERMINAL_DATA_TITLE)
+    }
+
+    pub(crate) fn working_directory(&self) -> Result<Option<String>, Error> {
+        terminal_string(self, ffi::TERMINAL_DATA_PWD)
+    }
+
+    pub(crate) fn modes(&self) -> Result<ModesSnapshot, Error> {
+        read_modes(self)
+    }
+
+    pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>, Error> {
+        snapshot_bytes(self)
+    }
+
+    pub(crate) fn continuation_bytes(&self) -> Result<Vec<u8>, Error> {
+        continuation_bytes(self)
+    }
+
+    pub(crate) fn has_continuation(&self) -> Result<bool, Error> {
+        terminal_has_continuation(self)
     }
 
     pub(crate) fn track_grid_ref(&self, point: ffi::Point) -> Result<TrackedGridRef, Error> {
@@ -215,7 +293,7 @@ impl<'a> KittyGraphicsRef<'a> {
             Err(Error::NullHandle)
         } else {
             Ok(KittyGraphicsImageRef {
-                terminal: self.terminal,
+                _terminal: PhantomData,
                 image,
             })
         }
@@ -223,21 +301,42 @@ impl<'a> KittyGraphicsRef<'a> {
 }
 
 pub(crate) struct KittyGraphicsImageRef<'a> {
-    terminal: &'a TerminalHandle,
+    _terminal: PhantomData<&'a TerminalHandle>,
     image: ffi::KittyGraphicsImage,
 }
 
 impl<'a> KittyGraphicsImageRef<'a> {
-    pub(crate) fn query<T>(&self, tag: ffi::KittyGraphicsImageData) -> Result<T, Error> {
+    fn query<T>(&self, tag: ffi::KittyGraphicsImageData) -> Result<T, Error> {
         let mut value = MaybeUninit::<T>::uninit();
-        // SAFETY: private callers pair each image tag with the documented
-        // output type and the borrowed image handle remains valid while
-        // `TerminalHandle` is immutably borrowed for `'a`.
+        // SAFETY: private callers in this module pair each image tag with its
+        // documented output type while `TerminalHandle` is immutably borrowed.
         result_from_code(unsafe {
             ffi::ghostty_kitty_graphics_image_get(self.image, tag, value.as_mut_ptr().cast())
         })?;
         // SAFETY: success promises initialization of the correctly typed output.
         Ok(unsafe { value.assume_init() })
+    }
+
+    pub(crate) fn format(&self) -> Result<KittyImageFormatSnapshot, Error> {
+        match self.query::<ffi::KittyImageFormat>(ffi::KITTY_IMAGE_DATA_FORMAT)? {
+            ffi::KITTY_IMAGE_FORMAT_RGB => Ok(KittyImageFormatSnapshot::Rgb),
+            ffi::KITTY_IMAGE_FORMAT_RGBA => Ok(KittyImageFormatSnapshot::Rgba),
+            ffi::KITTY_IMAGE_FORMAT_GRAY_ALPHA => Ok(KittyImageFormatSnapshot::GrayAlpha),
+            ffi::KITTY_IMAGE_FORMAT_GRAY => Ok(KittyImageFormatSnapshot::Gray),
+            _ => Err(Error::InvalidValue),
+        }
+    }
+
+    pub(crate) fn number(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_IMAGE_DATA_NUMBER)
+    }
+
+    pub(crate) fn width(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_IMAGE_DATA_WIDTH)
+    }
+
+    pub(crate) fn height(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_IMAGE_DATA_HEIGHT)
     }
 
     pub(crate) fn pixels(&self) -> Result<Option<&'a [u8]>, Error> {
@@ -278,10 +377,10 @@ impl<'b, 'a> KittyPlacementCursor<'b, 'a> {
         unsafe { ffi::ghostty_kitty_graphics_placement_next(self.iterator.as_ptr()) }
     }
 
-    pub(crate) fn query<T>(&self, tag: ffi::KittyGraphicsPlacementData) -> Result<T, Error> {
+    fn query<T>(&self, tag: ffi::KittyGraphicsPlacementData) -> Result<T, Error> {
         let mut value = MaybeUninit::<T>::uninit();
-        // SAFETY: private callers pair each placement tag with the documented
-        // output type and invoke this only while the iterator is positioned.
+        // SAFETY: private callers in this module pair each placement tag with
+        // its documented output type while the iterator is positioned.
         result_from_code(unsafe {
             ffi::ghostty_kitty_graphics_placement_get(
                 self.iterator.as_ptr(),
@@ -293,16 +392,36 @@ impl<'b, 'a> KittyPlacementCursor<'b, 'a> {
         Ok(unsafe { value.assume_init() })
     }
 
-    pub(crate) fn render_info(
-        &self,
-        image: &KittyGraphicsImageRef<'a>,
-    ) -> Result<ffi::KittyGraphicsPlacementRenderInfo, Error> {
-        if !std::ptr::eq(image.terminal, self.graphics.terminal) {
-            return Err(Error::InvalidValue);
-        }
+    pub(crate) fn image_id(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_PLACEMENT_DATA_IMAGE_ID)
+    }
+
+    pub(crate) fn placement_id(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_PLACEMENT_DATA_PLACEMENT_ID)
+    }
+
+    pub(crate) fn x_offset(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_PLACEMENT_DATA_X_OFFSET)
+    }
+
+    pub(crate) fn y_offset(&self) -> Result<u32, Error> {
+        self.query(ffi::KITTY_PLACEMENT_DATA_Y_OFFSET)
+    }
+
+    pub(crate) fn z_index(&self) -> Result<i32, Error> {
+        self.query(ffi::KITTY_PLACEMENT_DATA_Z)
+    }
+
+    pub(crate) fn virtual_placement(&self) -> Result<bool, Error> {
+        self.query(ffi::KITTY_PLACEMENT_DATA_IS_VIRTUAL)
+    }
+
+    pub(crate) fn render_info(&self) -> Result<ffi::KittyGraphicsPlacementRenderInfo, Error> {
+        let image = self.graphics.image(self.image_id()?)?;
         let mut render = ffi::KittyGraphicsPlacementRenderInfo::init();
-        // SAFETY: all handles belong to the same immutable `TerminalHandle`
-        // for `'a` and the sized output struct follows the official header.
+        // SAFETY: `image` is resolved from the current placement on the same
+        // immutable `TerminalHandle` for `'a`, and the sized output struct
+        // follows the official header layout.
         result_from_code(unsafe {
             ffi::ghostty_kitty_graphics_placement_render_info(
                 self.iterator.as_ptr(),
@@ -426,6 +545,31 @@ impl RenderStateHandle {
         })
     }
 
+    pub(crate) fn dirty(&self) -> Result<ffi::RenderStateDirty, Error> {
+        render_query(self, ffi::RENDER_STATE_DATA_DIRTY)
+    }
+
+    pub(crate) fn rows(&self) -> Result<u16, Error> {
+        render_query(self, ffi::RENDER_STATE_DATA_ROWS)
+    }
+
+    pub(crate) fn cols(&self) -> Result<u16, Error> {
+        render_query(self, ffi::RENDER_STATE_DATA_COLS)
+    }
+
+    pub(crate) fn cursor_visual_style(&self) -> Result<CursorShapeSnapshot, Error> {
+        match render_query::<ffi::RenderCursorVisualStyle>(
+            self,
+            ffi::RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
+        )? {
+            ffi::RENDER_CURSOR_VISUAL_STYLE_BAR => Ok(CursorShapeSnapshot::Bar),
+            ffi::RENDER_CURSOR_VISUAL_STYLE_BLOCK => Ok(CursorShapeSnapshot::Block),
+            ffi::RENDER_CURSOR_VISUAL_STYLE_UNDERLINE => Ok(CursorShapeSnapshot::Underline),
+            ffi::RENDER_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW => Ok(CursorShapeSnapshot::BlockHollow),
+            _ => Err(Error::InvalidValue),
+        }
+    }
+
     pub(crate) fn set_dirty(&mut self, dirty: ffi::RenderStateDirty) -> Result<(), Error> {
         // SAFETY: the render state is live and the option's documented value
         // type is `GhosttyRenderStateDirty` (a header-checked C enum).
@@ -485,7 +629,7 @@ impl<'a> RenderRowCursor<'a> {
         })
     }
 
-    pub(crate) fn query<T>(&self, tag: ffi::RenderStateRowData) -> Result<T, Error> {
+    fn query<T>(&self, tag: ffi::RenderStateRowData) -> Result<T, Error> {
         let mut value = MaybeUninit::<T>::uninit();
         self.query_into(tag, value.as_mut_ptr())?;
         // SAFETY: success promises initialization of the correctly typed output.
@@ -493,10 +637,19 @@ impl<'a> RenderRowCursor<'a> {
     }
 
     fn query_into<T>(&self, tag: ffi::RenderStateRowData, value: *mut T) -> Result<(), Error> {
-        // SAFETY: private callers pair each tag with its documented output type.
+        // SAFETY: private callers in this module pair each tag with its
+        // documented output type.
         result_from_code(unsafe {
             ffi::ghostty_render_state_row_get(self.row_iterator.as_ptr(), tag, value.cast())
         })
+    }
+
+    pub(crate) fn dirty(&self) -> Result<bool, Error> {
+        self.query(ffi::RENDER_STATE_ROW_DATA_DIRTY)
+    }
+
+    pub(crate) fn raw_row(&self) -> Result<ffi::Row, Error> {
+        self.query(ffi::RENDER_STATE_ROW_DATA_RAW)
     }
 
     pub(crate) fn cells_raw(&self, cols: u16) -> Result<Option<&[ffi::Cell]>, Error> {
@@ -547,9 +700,10 @@ impl RenderRowCells<'_, '_> {
         unsafe { ffi::ghostty_render_state_row_cells_next(self.row_cells.as_ptr()) }
     }
 
-    pub(crate) fn query<T>(&self, tag: ffi::RenderStateRowCellsData) -> Result<T, Error> {
+    fn query<T>(&self, tag: ffi::RenderStateRowCellsData) -> Result<T, Error> {
         let mut value = MaybeUninit::<T>::uninit();
-        // SAFETY: private callers pair each tag with its documented output type.
+        // SAFETY: private callers in this module pair each tag with its
+        // documented output type.
         let result = unsafe {
             ffi::ghostty_render_state_row_cells_get(
                 self.row_cells.as_ptr(),
@@ -560,6 +714,10 @@ impl RenderRowCells<'_, '_> {
         result_from_code(result)?;
         // SAFETY: success promises initialization of the correctly typed output.
         Ok(unsafe { value.assume_init() })
+    }
+
+    pub(crate) fn raw_cell(&self) -> Result<ffi::Cell, Error> {
+        self.query(ffi::RENDER_STATE_ROW_CELLS_DATA_RAW)
     }
 
     pub(crate) fn grapheme(&self) -> Result<Cow<'static, str>, Error> {
@@ -827,19 +985,13 @@ impl GridRef<'_> {
 
     pub(crate) fn read_cell(&self) -> Result<CellSnapshot, Error> {
         let raw_cell = self.query_cell()?;
-        let wide = cell_query::<ffi::CellWide>(raw_cell, ffi::CELL_DATA_WIDE)?;
-        let (width, continuation) = match wide {
-            ffi::CELL_WIDE_NARROW => (1, false),
-            ffi::CELL_WIDE_WIDE => (2, false),
-            ffi::CELL_WIDE_SPACER_TAIL | ffi::CELL_WIDE_SPACER_HEAD => (0, true),
-            _ => return Err(Error::InvalidValue),
-        };
+        let (width, continuation) = cell_wide(raw_cell)?;
         Ok(CellSnapshot {
             grapheme: self.grapheme()?,
             width,
             continuation,
             style: normalize_cell_style(raw_cell, self.style()?)?,
-            hyperlink: if cell_query(raw_cell, ffi::CELL_DATA_HAS_HYPERLINK)? {
+            hyperlink: if cell_has_hyperlink(raw_cell)? {
                 self.hyperlink()?
             } else {
                 None
@@ -848,13 +1000,10 @@ impl GridRef<'_> {
     }
 }
 
-pub(crate) fn terminal_query<T>(
-    handle: &TerminalHandle,
-    tag: ffi::TerminalData,
-) -> Result<T, Error> {
+fn terminal_query<T>(handle: &TerminalHandle, tag: ffi::TerminalData) -> Result<T, Error> {
     let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: private callers pair each tag with the output type documented
-    // by Ghostty, and the owned terminal handle is valid.
+    // SAFETY: private callers in this module pair each tag with the output
+    // type documented by Ghostty, and the owned terminal handle is valid.
     let result =
         unsafe { ffi::ghostty_terminal_get(handle.as_ptr(), tag, value.as_mut_ptr().cast()) };
     result_from_code(result)?;
@@ -862,7 +1011,7 @@ pub(crate) fn terminal_query<T>(
     Ok(unsafe { value.assume_init() })
 }
 
-pub(crate) fn snapshot_bytes(handle: &TerminalHandle) -> Result<Vec<u8>, Error> {
+fn snapshot_bytes(handle: &TerminalHandle) -> Result<Vec<u8>, Error> {
     let mut required = 0usize;
     // SAFETY: this is the documented size query with a null, zero-length
     // destination and valid output counter.
@@ -894,7 +1043,7 @@ pub(crate) fn snapshot_bytes(handle: &TerminalHandle) -> Result<Vec<u8>, Error> 
     Ok(bytes)
 }
 
-pub(crate) fn continuation_bytes(handle: &TerminalHandle) -> Result<Vec<u8>, Error> {
+fn continuation_bytes(handle: &TerminalHandle) -> Result<Vec<u8>, Error> {
     let configured = terminal_query::<usize>(handle, ffi::TERMINAL_DATA_CONTINUATION_MAX_BYTES)?;
     if configured == 0 {
         return Err(Error::InvalidValue);
@@ -934,7 +1083,7 @@ pub(crate) fn continuation_bytes(handle: &TerminalHandle) -> Result<Vec<u8>, Err
     Ok(bytes)
 }
 
-pub(crate) fn terminal_has_continuation(handle: &TerminalHandle) -> Result<bool, Error> {
+fn terminal_has_continuation(handle: &TerminalHandle) -> Result<bool, Error> {
     let mut required = 0usize;
     // SAFETY: this is the documented size query with a null destination and
     // valid output counter. A nonzero requirement is exactly Ghostty's
@@ -953,7 +1102,7 @@ pub(crate) fn terminal_has_continuation(handle: &TerminalHandle) -> Result<bool,
     Ok(required != 0)
 }
 
-pub(crate) fn terminal_string(
+fn terminal_string(
     handle: &TerminalHandle,
     tag: ffi::TerminalData,
 ) -> Result<Option<String>, Error> {
@@ -974,7 +1123,7 @@ pub(crate) fn terminal_string(
     ))
 }
 
-pub(crate) fn terminal_mode(handle: &TerminalHandle, mode: ffi::Mode) -> Result<bool, Error> {
+fn terminal_mode(handle: &TerminalHandle, mode: ffi::Mode) -> Result<bool, Error> {
     terminal_mode_raw(handle.as_ptr(), mode)
 }
 
@@ -993,7 +1142,7 @@ pub(crate) fn terminal_mode_raw(terminal: ffi::Terminal, mode: ffi::Mode) -> Res
     Ok(config.value)
 }
 
-pub(crate) fn read_modes(handle: &TerminalHandle) -> Result<ModesSnapshot, Error> {
+fn read_modes(handle: &TerminalHandle) -> Result<ModesSnapshot, Error> {
     let x10 = terminal_mode(handle, ffi::MODE_X10_MOUSE)?;
     let normal = terminal_mode(handle, ffi::MODE_NORMAL_MOUSE)?;
     let button = terminal_mode(handle, ffi::MODE_BUTTON_MOUSE)?;
@@ -1028,10 +1177,7 @@ pub(crate) fn read_modes(handle: &TerminalHandle) -> Result<ModesSnapshot, Error
     })
 }
 
-pub(crate) fn render_query<T>(
-    handle: &RenderStateHandle,
-    tag: ffi::RenderStateData,
-) -> Result<T, Error> {
+fn render_query<T>(handle: &RenderStateHandle, tag: ffi::RenderStateData) -> Result<T, Error> {
     let mut value = MaybeUninit::<T>::uninit();
     render_query_into(handle, tag, value.as_mut_ptr())?;
     // SAFETY: success promises initialization of the correctly typed output.
@@ -1043,7 +1189,8 @@ fn render_query_into<T>(
     tag: ffi::RenderStateData,
     value: *mut T,
 ) -> Result<(), Error> {
-    // SAFETY: private callers pair each tag with its documented output type.
+    // SAFETY: private callers in this module pair each tag with its
+    // documented output type.
     result_from_code(unsafe { ffi::ghostty_render_state_get(handle.as_ptr(), tag, value.cast()) })
 }
 
@@ -1054,17 +1201,14 @@ pub(crate) fn normalize_cell_style(
     style: ffi::Style,
 ) -> Result<StyleSnapshot, Error> {
     let mut style = normalize_style(style)?;
-    match cell_query::<ffi::CellContentTag>(cell, ffi::CELL_DATA_CONTENT_TAG)? {
-        ffi::CELL_CONTENT_CODEPOINT | ffi::CELL_CONTENT_CODEPOINT_GRAPHEME => {}
-        ffi::CELL_CONTENT_BG_COLOR_PALETTE => {
-            style.background =
-                ColorSnapshot::Indexed(cell_query(cell, ffi::CELL_DATA_COLOR_PALETTE)?);
+    match cell_content(cell)? {
+        CellContent::Codepoint(_) | CellContent::Grapheme => {}
+        CellContent::BgPalette(index) => {
+            style.background = ColorSnapshot::Indexed(index);
         }
-        ffi::CELL_CONTENT_BG_COLOR_RGB => {
-            let rgb = cell_query::<ffi::ColorRgb>(cell, ffi::CELL_DATA_COLOR_RGB)?;
-            style.background = ColorSnapshot::Rgb(rgb.r, rgb.g, rgb.b);
+        CellContent::BgRgb(r, g, b) => {
+            style.background = ColorSnapshot::Rgb(r, g, b);
         }
-        _ => return Err(Error::InvalidValue),
     }
     Ok(style)
 }
@@ -1108,22 +1252,77 @@ fn normalize_style_color(color: ffi::StyleColor) -> Result<ColorSnapshot, Error>
     }
 }
 
-pub(crate) fn row_query<T>(row: ffi::Row, tag: ffi::RowData) -> Result<T, Error> {
+fn row_query<T>(row: ffi::Row, tag: ffi::RowData) -> Result<T, Error> {
     let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: the row came from the live iterator and private callers pair
-    // each tag with its documented output type.
+    // SAFETY: the row came from a live cursor/grid-ref and private callers in
+    // this module pair each tag with its documented output type.
     let result = unsafe { ffi::ghostty_row_get(row, tag, value.as_mut_ptr().cast()) };
     result_from_code(result)?;
     // SAFETY: success promises initialization of the correctly typed output.
     Ok(unsafe { value.assume_init() })
 }
 
-pub(crate) fn cell_query<T>(cell: ffi::Cell, tag: ffi::CellData) -> Result<T, Error> {
+pub(crate) fn row_is_wrapped(row: ffi::Row) -> Result<bool, Error> {
+    row_query(row, ffi::ROW_DATA_WRAP)
+}
+
+pub(crate) fn row_has_grapheme(row: ffi::Row) -> Result<bool, Error> {
+    row_query(row, ffi::ROW_DATA_GRAPHEME)
+}
+
+pub(crate) fn row_has_hyperlink(row: ffi::Row) -> Result<bool, Error> {
+    row_query(row, ffi::ROW_DATA_HYPERLINK)
+}
+
+pub(crate) fn row_is_styled(row: ffi::Row) -> Result<bool, Error> {
+    row_query(row, ffi::ROW_DATA_STYLED)
+}
+
+fn cell_query<T>(cell: ffi::Cell, tag: ffi::CellData) -> Result<T, Error> {
     let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: the cell came from the live iterator and private callers pair
-    // each tag with its documented output type.
+    // SAFETY: the cell came from a live cursor/grid-ref and private callers in
+    // this module pair each tag with its documented output type.
     let result = unsafe { ffi::ghostty_cell_get(cell, tag, value.as_mut_ptr().cast()) };
     result_from_code(result)?;
     // SAFETY: success promises initialization of the correctly typed output.
     Ok(unsafe { value.assume_init() })
+}
+
+pub(crate) enum CellContent {
+    Codepoint(u32),
+    Grapheme,
+    BgPalette(u8),
+    BgRgb(u8, u8, u8),
+}
+
+pub(crate) fn cell_wide(cell: ffi::Cell) -> Result<(u8, bool), Error> {
+    match cell_query::<ffi::CellWide>(cell, ffi::CELL_DATA_WIDE)? {
+        ffi::CELL_WIDE_NARROW => Ok((1, false)),
+        ffi::CELL_WIDE_WIDE => Ok((2, false)),
+        ffi::CELL_WIDE_SPACER_TAIL | ffi::CELL_WIDE_SPACER_HEAD => Ok((0, true)),
+        _ => Err(Error::InvalidValue),
+    }
+}
+
+pub(crate) fn cell_content(cell: ffi::Cell) -> Result<CellContent, Error> {
+    match cell_query::<ffi::CellContentTag>(cell, ffi::CELL_DATA_CONTENT_TAG)? {
+        ffi::CELL_CONTENT_CODEPOINT => Ok(CellContent::Codepoint(cell_query(
+            cell,
+            ffi::CELL_DATA_CODEPOINT,
+        )?)),
+        ffi::CELL_CONTENT_CODEPOINT_GRAPHEME => Ok(CellContent::Grapheme),
+        ffi::CELL_CONTENT_BG_COLOR_PALETTE => Ok(CellContent::BgPalette(cell_query(
+            cell,
+            ffi::CELL_DATA_COLOR_PALETTE,
+        )?)),
+        ffi::CELL_CONTENT_BG_COLOR_RGB => {
+            let rgb = cell_query::<ffi::ColorRgb>(cell, ffi::CELL_DATA_COLOR_RGB)?;
+            Ok(CellContent::BgRgb(rgb.r, rgb.g, rgb.b))
+        }
+        _ => Err(Error::InvalidValue),
+    }
+}
+
+pub(crate) fn cell_has_hyperlink(cell: ffi::Cell) -> Result<bool, Error> {
+    cell_query(cell, ffi::CELL_DATA_HAS_HYPERLINK)
 }

@@ -5,9 +5,9 @@ use crate::effects::{EffectSink, register_effects};
 use crate::ffi;
 use crate::handles::{
     KittyPlacementIteratorHandle, RenderRowCursor, RenderStateHandle, RowCellsHandle,
-    RowIteratorHandle, SnapshotDecoderHandle, TerminalHandle, TrackedGridRef, cell_query,
-    continuation_bytes, normalize_cell_style, normalize_style, read_modes, render_query, row_query,
-    snapshot_bytes, terminal_has_continuation, terminal_query, terminal_string,
+    RowIteratorHandle, SnapshotDecoderHandle, TerminalHandle, TrackedGridRef, cell_has_hyperlink,
+    cell_wide, normalize_cell_style, normalize_style, row_has_grapheme, row_has_hyperlink,
+    row_is_styled, row_is_wrapped,
 };
 use crate::observer::{
     ShellPhase, StreamObserver, UNBROKERED_MODE_COLOR_SCHEME_UPDATES,
@@ -15,11 +15,10 @@ use crate::observer::{
 };
 use crate::row_pool::{PlainRowPool, decode_plain_cells, decode_styled_cells};
 use crate::snapshot::{
-    CellSnapshot, CursorShapeSnapshot, CursorSnapshot, DiagnosticSnapshot, EffectSnapshot,
-    KittyImageFormatSnapshot, KittyImagePlacementSnapshot, ProgramStatusUpdate, ProgressSnapshot,
-    QuerySnapshot, RenderDamageSnapshot, RowSnapshot, SemanticKindSnapshot, SemanticMarkSnapshot,
-    StyleSnapshot, TerminalColorScheme, TerminalDefaultColor, TerminalProfile, TerminalSnapshot,
-    UpdateSnapshot, append_dirty_row,
+    CellSnapshot, CursorSnapshot, DiagnosticSnapshot, EffectSnapshot, KittyImagePlacementSnapshot,
+    ProgramStatusUpdate, ProgressSnapshot, QuerySnapshot, RenderDamageSnapshot, RowSnapshot,
+    SemanticKindSnapshot, SemanticMarkSnapshot, StyleSnapshot, TerminalColorScheme,
+    TerminalDefaultColor, TerminalProfile, TerminalSnapshot, UpdateSnapshot, append_dirty_row,
 };
 #[cfg(test)]
 use std::cell::Cell;
@@ -151,14 +150,8 @@ impl Terminal {
         // disabled above so it cannot preempt this policy. Lector exposes and
         // anchors only the newest requested rows.
         terminal.set_scrollback_capacity(scrollback_capacity.saturating_mul(2))?;
-        terminal.set_option(
-            ffi::TERMINAL_OPT_CONTINUATION_MAX_BYTES,
-            (&CONTINUATION_MAX_BYTES as *const usize).cast(),
-        )?;
-        terminal.set_option(
-            ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-            (&KITTY_IMAGE_STORAGE_LIMIT_BYTES as *const u64).cast(),
-        )?;
+        terminal.set_continuation_max_bytes(CONTINUATION_MAX_BYTES)?;
+        terminal.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
         register_effects(&mut terminal, &mut effect_sink)?;
         let render_state = RenderStateHandle::new()?;
         let row_iterator = RowIteratorHandle::new()?;
@@ -397,7 +390,7 @@ impl Terminal {
             self.snapshot.working_directory = Some(path.clone());
         }
         let changed_rows = render_damage.changed_rows(self.snapshot.rows.len());
-        let parser_continuation = terminal_has_continuation(&self.terminal).unwrap_or(true);
+        let parser_continuation = self.terminal.has_continuation().unwrap_or(true);
         Ok(UpdateSnapshot {
             effects,
             pty_replies,
@@ -560,8 +553,8 @@ impl Terminal {
     pub fn diagnostic_snapshot(&self) -> Result<DiagnosticSnapshot, Error> {
         Ok(DiagnosticSnapshot {
             progress: self.effect_sink.progress,
-            bytes: snapshot_bytes(&self.terminal)?,
-            observer_continuation: continuation_bytes(&self.terminal)?,
+            bytes: self.terminal.snapshot_bytes()?,
+            observer_continuation: self.terminal.continuation_bytes()?,
             active_hyperlink: self.stream_observer.active_hyperlink.clone(),
             hyperlink_generation: self.stream_observer.hyperlink_generation,
             scrollback_capacity: self.scrollback_capacity,
@@ -592,14 +585,8 @@ impl Terminal {
         let mut terminal = decoder.decode()?;
         drop(decoder);
 
-        terminal.set_option(
-            ffi::TERMINAL_OPT_CONTINUATION_MAX_BYTES,
-            (&CONTINUATION_MAX_BYTES as *const usize).cast(),
-        )?;
-        terminal.set_option(
-            ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-            (&KITTY_IMAGE_STORAGE_LIMIT_BYTES as *const u64).cast(),
-        )?;
+        terminal.set_continuation_max_bytes(CONTINUATION_MAX_BYTES)?;
+        terminal.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
         register_effects(&mut terminal, &mut effect_sink)?;
         let render_state = RenderStateHandle::new()?;
         let row_iterator = RowIteratorHandle::new()?;
@@ -698,7 +685,7 @@ impl Terminal {
         let retained_images = self.kitty_image_cache.borrow();
         let mut current_images = BTreeMap::<u32, CachedKittyImage>::new();
         while cursor.next() {
-            let image_id = cursor.query::<u32>(ffi::KITTY_PLACEMENT_DATA_IMAGE_ID)?;
+            let image_id = cursor.image_id()?;
             let image = graphics.image(image_id)?;
             let image_data = if let Some(current) = current_images.get(&image_id) {
                 current.clone()
@@ -718,27 +705,21 @@ impl Terminal {
                 current_images.insert(image_id, current.clone());
                 current
             };
-            let format = match image.query::<ffi::KittyImageFormat>(ffi::KITTY_IMAGE_DATA_FORMAT)? {
-                ffi::KITTY_IMAGE_FORMAT_RGB => KittyImageFormatSnapshot::Rgb,
-                ffi::KITTY_IMAGE_FORMAT_RGBA => KittyImageFormatSnapshot::Rgba,
-                ffi::KITTY_IMAGE_FORMAT_GRAY_ALPHA => KittyImageFormatSnapshot::GrayAlpha,
-                ffi::KITTY_IMAGE_FORMAT_GRAY => KittyImageFormatSnapshot::Gray,
-                _ => return Err(Error::InvalidValue),
-            };
-            let render = cursor.render_info(&image)?;
+            let format = image.format()?;
+            let render = cursor.render_info()?;
             placements.push(KittyImagePlacementSnapshot {
                 image_id,
-                placement_id: cursor.query(ffi::KITTY_PLACEMENT_DATA_PLACEMENT_ID)?,
-                image_number: image.query(ffi::KITTY_IMAGE_DATA_NUMBER)?,
-                pixel_width: image.query(ffi::KITTY_IMAGE_DATA_WIDTH)?,
-                pixel_height: image.query(ffi::KITTY_IMAGE_DATA_HEIGHT)?,
+                placement_id: cursor.placement_id()?,
+                image_number: image.number()?,
+                pixel_width: image.width()?,
+                pixel_height: image.height()?,
                 rendered_pixel_width: render.pixel_width,
                 rendered_pixel_height: render.pixel_height,
                 format,
                 data: Arc::clone(&image_data.data),
                 data_digest: image_data.data_digest,
-                x_offset: cursor.query(ffi::KITTY_PLACEMENT_DATA_X_OFFSET)?,
-                y_offset: cursor.query(ffi::KITTY_PLACEMENT_DATA_Y_OFFSET)?,
+                x_offset: cursor.x_offset()?,
+                y_offset: cursor.y_offset()?,
                 viewport_col: render.viewport_col,
                 viewport_row: render.viewport_row,
                 grid_cols: render.grid_cols,
@@ -747,8 +728,8 @@ impl Terminal {
                 source_y: render.source_y,
                 source_width: render.source_width,
                 source_height: render.source_height,
-                z_index: cursor.query(ffi::KITTY_PLACEMENT_DATA_Z)?,
-                virtual_placement: cursor.query(ffi::KITTY_PLACEMENT_DATA_IS_VIRTUAL)?,
+                z_index: cursor.z_index()?,
+                virtual_placement: cursor.virtual_placement()?,
                 visible: render.viewport_visible,
             });
         }
@@ -868,7 +849,7 @@ impl Terminal {
     /// Callers should add `physical_history_origin()` to a Lector-local row
     /// first; the monotonic snapshot lineage is a different coordinate space.
     pub fn track_screen_position(&self, row: usize, col: u16) -> Result<TrackedGridRef, Error> {
-        let total_rows = terminal_query::<usize>(&self.terminal, ffi::TERMINAL_DATA_TOTAL_ROWS)?;
+        let total_rows = self.terminal.total_rows()?;
         let (_, cols) = self.snapshot.size();
         if row >= total_rows || col >= cols {
             return Err(Error::InvalidValue);
@@ -1067,12 +1048,9 @@ impl Terminal {
     fn refresh_snapshot(&mut self) -> Result<RenderDamageSnapshot, Error> {
         self.render_state.update(&self.terminal)?;
 
-        let global_dirty = render_query::<ffi::RenderStateDirty>(
-            &self.render_state,
-            ffi::RENDER_STATE_DATA_DIRTY,
-        )?;
-        let rows = render_query::<u16>(&self.render_state, ffi::RENDER_STATE_DATA_ROWS)?;
-        let cols = render_query::<u16>(&self.render_state, ffi::RENDER_STATE_DATA_COLS)?;
+        let global_dirty = self.render_state.dirty()?;
+        let rows = self.render_state.rows()?;
+        let cols = self.render_state.cols()?;
         let mut can_reuse_rows = global_dirty != ffi::RENDER_STATE_DIRTY_FULL
             && self.snapshot.rows.len() == usize::from(rows)
             && self
@@ -1101,7 +1079,7 @@ impl Terminal {
             if !cursor.next() {
                 return Err(Error::NoValue);
             }
-            let dirty = cursor.query::<bool>(ffi::RENDER_STATE_ROW_DATA_DIRTY)?;
+            let dirty = cursor.dirty()?;
             if dirty {
                 append_dirty_row(&mut dirty_ranges, row);
             }
@@ -1149,16 +1127,8 @@ impl Terminal {
         }
         self.render_state.set_dirty(ffi::RENDER_STATE_DIRTY_FALSE)?;
 
-        let screen = terminal_query::<ffi::TerminalScreen>(
-            &self.terminal,
-            ffi::TERMINAL_DATA_ACTIVE_SCREEN,
-        )?;
-        let alternate_screen = match screen {
-            ffi::TERMINAL_SCREEN_PRIMARY => false,
-            ffi::TERMINAL_SCREEN_ALTERNATE => true,
-            _ => return Err(Error::InvalidValue),
-        };
-        let title = terminal_string(&self.terminal, ffi::TERMINAL_DATA_TITLE)?.or_else(|| {
+        let alternate_screen = self.terminal.alternate_screen()?;
+        let title = self.terminal.title()?.or_else(|| {
             // Preserve an explicit OSC title clear, which the native query
             // represents the same way as a terminal that never had a title.
             self.snapshot
@@ -1167,7 +1137,7 @@ impl Terminal {
                 .filter(|title| title.is_empty())
                 .cloned()
         });
-        let working_directory = terminal_string(&self.terminal, ffi::TERMINAL_DATA_PWD)?;
+        let working_directory = self.terminal.working_directory()?;
         let actual_scrollback_extent = self.actual_scrollback_extent()?;
         let scrollback_extent = actual_scrollback_extent.min(self.scrollback_capacity);
         if !alternate_screen {
@@ -1181,26 +1151,15 @@ impl Terminal {
             rows: Arc::new(normalized_rows),
             scrollback: Vec::new(),
             cursor: CursorSnapshot {
-                row: terminal_query(&self.terminal, ffi::TERMINAL_DATA_CURSOR_Y)?,
-                col: terminal_query(&self.terminal, ffi::TERMINAL_DATA_CURSOR_X)?,
-                visible: terminal_query(&self.terminal, ffi::TERMINAL_DATA_CURSOR_VISIBLE)?,
-                shape: match render_query::<ffi::RenderCursorVisualStyle>(
-                    &self.render_state,
-                    ffi::RENDER_STATE_DATA_CURSOR_VISUAL_STYLE,
-                )? {
-                    ffi::RENDER_CURSOR_VISUAL_STYLE_BAR => CursorShapeSnapshot::Bar,
-                    ffi::RENDER_CURSOR_VISUAL_STYLE_BLOCK => CursorShapeSnapshot::Block,
-                    ffi::RENDER_CURSOR_VISUAL_STYLE_UNDERLINE => CursorShapeSnapshot::Underline,
-                    ffi::RENDER_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW => {
-                        CursorShapeSnapshot::BlockHollow
-                    }
-                    _ => return Err(Error::InvalidValue),
-                },
+                row: self.terminal.cursor_row()?,
+                col: self.terminal.cursor_col()?,
+                visible: self.terminal.cursor_visible()?,
+                shape: self.render_state.cursor_visual_style()?,
             },
-            width_px: terminal_query(&self.terminal, ffi::TERMINAL_DATA_WIDTH_PX)?,
-            height_px: terminal_query(&self.terminal, ffi::TERMINAL_DATA_HEIGHT_PX)?,
+            width_px: self.terminal.width_px()?,
+            height_px: self.terminal.height_px()?,
             alternate_screen,
-            modes: read_modes(&self.terminal)?,
+            modes: self.terminal.modes()?,
             title,
             working_directory,
             progress: self.effect_sink.progress,
@@ -1238,7 +1197,7 @@ impl Terminal {
         row: u16,
         cols: u16,
     ) -> Result<RowSnapshot, Error> {
-        let raw_row = cursor.query::<ffi::Row>(ffi::RENDER_STATE_ROW_DATA_RAW)?;
+        let raw_row = cursor.raw_row()?;
         #[cfg(test)]
         if ctx.force_general_row_reads {
             return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
@@ -1246,16 +1205,14 @@ impl Terminal {
         // The hyperlink flag may report false positives, which only send a
         // row to the general reader.
         let index = usize::from(row);
-        if row_query::<bool>(raw_row, ffi::ROW_DATA_GRAPHEME)?
-            || row_query::<bool>(raw_row, ffi::ROW_DATA_HYPERLINK)?
-        {
+        if row_has_grapheme(raw_row)? || row_has_hyperlink(raw_row)? {
             ctx.pool.clear(index);
             return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
         }
         // A styled row's cells also depend on each cell's resolved style. The
         // flag may report false positives, which only cost the style reads.
-        let styled = row_query::<bool>(raw_row, ffi::ROW_DATA_STYLED)?;
-        let wrapped = row_query::<bool>(raw_row, ffi::ROW_DATA_WRAP)?;
+        let styled = row_is_styled(raw_row)?;
+        let wrapped = row_is_wrapped(raw_row)?;
         let Some(raw) = cursor.cells_raw(cols)? else {
             ctx.pool.clear(index);
             return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
@@ -1339,7 +1296,7 @@ impl Terminal {
             *ctx.snapshot_row_reads = ctx.snapshot_row_reads.saturating_add(1);
             *ctx.snapshot_row_decodes = ctx.snapshot_row_decodes.saturating_add(1);
         }
-        let wrapped = row_query::<bool>(raw_row, ffi::ROW_DATA_WRAP)?;
+        let wrapped = row_is_wrapped(raw_row)?;
         let mut row_cells = cursor.row_cells(ctx.row_cells)?;
 
         let mut normalized_cells = Vec::with_capacity(usize::from(cols));
@@ -1364,21 +1321,14 @@ impl Terminal {
         row: u16,
         col: u16,
     ) -> Result<CellSnapshot, Error> {
-        let raw_cell = row_cells.query::<ffi::Cell>(ffi::RENDER_STATE_ROW_CELLS_DATA_RAW)?;
-        let wide = cell_query::<ffi::CellWide>(raw_cell, ffi::CELL_DATA_WIDE)?;
-        let (width, continuation) = match wide {
-            ffi::CELL_WIDE_NARROW => (1, false),
-            ffi::CELL_WIDE_WIDE => (2, false),
-            ffi::CELL_WIDE_SPACER_TAIL => (0, true),
-            ffi::CELL_WIDE_SPACER_HEAD => (0, true),
-            _ => return Err(Error::InvalidValue),
-        };
+        let raw_cell = row_cells.raw_cell()?;
+        let (width, continuation) = cell_wide(raw_cell)?;
         Ok(CellSnapshot {
             grapheme: row_cells.grapheme()?,
             width,
             continuation,
             style: normalize_cell_style(raw_cell, row_cells.style()?)?,
-            hyperlink: if cell_query(raw_cell, ffi::CELL_DATA_HAS_HYPERLINK)? {
+            hyperlink: if cell_has_hyperlink(raw_cell)? {
                 let reference = terminal.grid_ref(ffi::POINT_TAG_VIEWPORT, col, u32::from(row))?;
                 reference.hyperlink()?
             } else {
@@ -1388,7 +1338,7 @@ impl Terminal {
     }
 
     fn actual_scrollback_extent(&self) -> Result<usize, Error> {
-        terminal_query(&self.terminal, ffi::TERMINAL_DATA_SCROLLBACK_ROWS)
+        self.terminal.scrollback_rows()
     }
 
     fn refresh_primary_history_lineage(
@@ -1456,15 +1406,15 @@ impl Terminal {
         let row = u32::try_from(row).map_err(|_| Error::LimitExceeded)?;
         let row_reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, 0, row)?;
         let raw_row = row_reference.query_row()?;
-        let wrapped = row_query::<bool>(raw_row, ffi::ROW_DATA_WRAP)?;
+        let wrapped = row_is_wrapped(raw_row)?;
         #[cfg(test)]
         let plain_path = !self.force_general_row_reads;
         #[cfg(not(test))]
         let plain_path = true;
         if plain_path
-            && !row_query::<bool>(raw_row, ffi::ROW_DATA_STYLED)?
-            && !row_query::<bool>(raw_row, ffi::ROW_DATA_GRAPHEME)?
-            && !row_query::<bool>(raw_row, ffi::ROW_DATA_HYPERLINK)?
+            && !row_is_styled(raw_row)?
+            && !row_has_grapheme(raw_row)?
+            && !row_has_hyperlink(raw_row)?
         {
             raw.clear();
             for col in 0..cols {
