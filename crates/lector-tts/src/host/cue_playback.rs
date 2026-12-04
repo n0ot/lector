@@ -28,7 +28,7 @@ use tracing::warn;
 use super::{NativeEvent, NativeUtteranceId};
 use crate::{
     Error, Tts,
-    backends::{Chunk, build_utterance, extract_chunk},
+    backends::{Chunk, Utf16Offsets, build_utterance, extract_chunk},
     protocol::{SoundCue, SoundCueAt},
 };
 
@@ -53,6 +53,8 @@ const MAX_CACHED_TEXT_BYTES: usize = 256;
 const MAX_CACHED_SAMPLES: usize = 480_000;
 const MAX_CACHED_SECONDS: usize = 10;
 const MAX_LIVE_LINK_PLAYERS: usize = 4;
+const MAX_NOTIFICATION_PLAYERS: usize = 4;
+const MAX_CACHED_RESAMPLED_CUES: usize = 32;
 const EMBEDDED_CUES: [SoundCue; 8] = [
     SoundCue::Top,
     SoundCue::Bottom,
@@ -111,15 +113,62 @@ impl CuePlayer {
         }
         Ok(())
     }
+
+    fn prepare_and_play(&self, volume: f32) -> Result<(), Error> {
+        self.prepare(volume)?;
+        self.play()
+    }
+}
+
+trait PooledPlayer {
+    fn is_playing(&self) -> bool;
+    fn prepare_and_play(&self, volume: f32) -> Result<(), Error>;
+}
+
+impl PooledPlayer for CuePlayer {
+    fn is_playing(&self) -> bool {
+        unsafe { self.audio.isPlaying() }
+    }
+
+    fn prepare_and_play(&self, volume: f32) -> Result<(), Error> {
+        CuePlayer::prepare_and_play(self, volume)
+    }
+}
+
+fn play_pooled_notification<P: PooledPlayer>(
+    pool: &mut Vec<P>,
+    max_players: usize,
+    volume: f32,
+    mut create: impl FnMut(f32) -> Result<P, Error>,
+) -> Result<(), Error> {
+    let mut index = 0;
+    while index < pool.len() {
+        if pool[index].is_playing() {
+            index += 1;
+            continue;
+        }
+        if pool[index].prepare_and_play(volume).is_ok() {
+            return Ok(());
+        }
+        pool.remove(index);
+    }
+    if pool.len() >= max_players {
+        return Err(Error::OperationFailed("all notification players are busy"));
+    }
+    let player = create(volume)?;
+    player.prepare_and_play(volume)?;
+    pool.push(player);
+    Ok(())
 }
 
 #[derive(Default)]
 pub(super) struct PreparedCues {
     players: Vec<CuePlayer>,
-    notifications: Vec<Retained<AVAudioPlayer>>,
+    notifications: Vec<CuePlayer>,
     engine: RefCell<Option<CueEngine>>,
     clips: RefCell<Vec<(SoundCue, Clip)>>,
     blank_pairs: Vec<(SoundCue, Clip)>,
+    pcm_cache: RefCell<CuePcmCache>,
 }
 
 impl PreparedCues {
@@ -231,17 +280,18 @@ impl PreparedCues {
     }
 
     pub(super) fn play_status_notification(&mut self, volume: f32) -> Result<(), Error> {
-        self.notifications
-            .retain(|player| unsafe { player.isPlaying() });
-        if self.notifications.len() >= 4 {
-            return Err(Error::OperationFailed("all notification players are busy"));
-        }
-        let player = new_player(SoundCue::ProgramStatus.wav(), volume)?;
-        if !unsafe { player.play() } {
-            return Err(Error::OperationFailed("play status notification"));
-        }
-        self.notifications.push(player);
-        Ok(())
+        play_pooled_notification(
+            &mut self.notifications,
+            MAX_NOTIFICATION_PLAYERS,
+            volume,
+            |volume| {
+                Ok(CuePlayer {
+                    cue: SoundCue::ProgramStatus,
+                    audio: new_player(SoundCue::ProgramStatus.wav(), volume)?,
+                    prepared: Cell::new(false),
+                })
+            },
+        )
     }
 
     pub(super) fn play_link(&self, volume: f32) -> Result<(), Error> {
@@ -251,8 +301,7 @@ impl PreparedCues {
             .iter()
             .find(|player| player.cue == SoundCue::Link && !unsafe { player.audio.isPlaying() })
             .ok_or(Error::OperationFailed("use occupied link cue players"))?;
-        player.prepare(volume)?;
-        player.play()
+        player.prepare_and_play(volume)
     }
 
     pub(super) fn clock_is_advancing(&self, cue: SoundCue) -> bool {
@@ -316,6 +365,7 @@ impl RenderedAudio {
         mut self,
         text: &str,
         cues: &[SoundCueAt],
+        pcm_cache: &mut CuePcmCache,
     ) -> Result<(Vec<f32>, Vec<WordOnset>), Error> {
         let spec = self
             .spec
@@ -376,7 +426,7 @@ impl RenderedAudio {
                     word.frame -= preroll_frames;
                 }
             }
-            let samples = cue_samples(direction.cue, spec.sample_rate)?;
+            let samples = pcm_cache.samples(direction.cue, spec.sample_rate)?;
             mix_at(&mut self.samples, channels, words[0].frame, &samples);
         }
         if !links.is_empty()
@@ -386,7 +436,7 @@ impl RenderedAudio {
                 text,
                 &words,
                 links,
-                &cue_samples(SoundCue::Link, spec.sample_rate)?,
+                &pcm_cache.samples(SoundCue::Link, spec.sample_rate)?,
             )
         {
             return Err(Error::OperationFailed(
@@ -485,18 +535,92 @@ fn mix_at(speech: &mut Vec<f32>, channels: usize, frame: usize, cue: &[f32]) {
     }
 }
 
-fn cue_samples(cue: SoundCue, sample_rate: u32) -> Result<Vec<f32>, Error> {
+struct DecodedCue {
+    sample_rate: u32,
+    samples: Arc<[f32]>,
+}
+
+#[derive(Default)]
+struct CuePcmCache {
+    decoded: Vec<(SoundCue, DecodedCue)>,
+    resampled: VecDeque<(SoundCue, u32, Arc<[f32]>)>,
+}
+
+impl CuePcmCache {
+    fn samples(&mut self, cue: SoundCue, sample_rate: u32) -> Result<Arc<[f32]>, Error> {
+        if sample_rate == 0 {
+            return Err(Error::OperationFailed("resample sound cue"));
+        }
+        if let Some(index) = self
+            .resampled
+            .iter()
+            .position(|(cached_cue, rate, _)| *cached_cue == cue && *rate == sample_rate)
+        {
+            if index != 0 {
+                let entry = self.resampled.remove(index).expect("cached cue entry");
+                self.resampled.push_front(entry);
+            }
+            return Ok(Arc::clone(&self.resampled[0].2));
+        }
+
+        let decoded = if let Some(index) = self
+            .decoded
+            .iter()
+            .position(|(cached_cue, _)| *cached_cue == cue)
+        {
+            &self.decoded[index].1
+        } else {
+            let decoded = decode_cue(cue)?;
+            self.decoded.push((cue, decoded));
+            &self.decoded.last().expect("pushed decoded cue").1
+        };
+
+        let samples = if decoded.sample_rate == sample_rate {
+            Arc::clone(&decoded.samples)
+        } else {
+            resample_cue(&decoded.samples, decoded.sample_rate, sample_rate)?
+        };
+
+        if self.resampled.len() == MAX_CACHED_RESAMPLED_CUES {
+            self.resampled.pop_back();
+        }
+        self.resampled
+            .push_front((cue, sample_rate, Arc::clone(&samples)));
+        Ok(samples)
+    }
+}
+
+fn decode_cue(cue: SoundCue) -> Result<DecodedCue, Error> {
     let mut reader = WavReader::new(Cursor::new(cue.wav()))?;
-    let source_rate = reader.spec().sample_rate as usize;
-    let target_rate = sample_rate as usize;
+    let sample_rate = reader.spec().sample_rate;
+    if sample_rate == 0 {
+        return Err(Error::OperationFailed("read cue sample rate"));
+    }
     let samples = reader
         .samples::<i16>()
         .map(|sample| sample.map(|sample| f32::from(sample) / 32768.0))
         .collect::<Result<Vec<_>, _>>()?;
+    Ok(DecodedCue {
+        sample_rate,
+        samples: Arc::from(samples),
+    })
+}
+
+fn resample_cue(samples: &[f32], source_rate: u32, target_rate: u32) -> Result<Arc<[f32]>, Error> {
+    if source_rate == 0 || target_rate == 0 {
+        return Err(Error::OperationFailed("resample sound cue"));
+    }
+    let source_rate = source_rate as usize;
+    let target_rate = target_rate as usize;
+    let frame_count = samples
+        .len()
+        .checked_mul(target_rate)
+        .ok_or(Error::OperationFailed("size resampled sound cue"))?
+        .div_ceil(source_rate);
     // It is a short mono clip. Interpolate it into the voice's native sample
     // rate so the cue and speech can be handed to the same player.
     #[allow(clippy::cast_precision_loss)]
-    let resampled = (0..(samples.len() * target_rate).div_ceil(source_rate))
+    let resampled: Vec<f32> = (0..frame_count)
         .map(|frame| {
             let source = frame * source_rate;
             let index = source / target_rate;
@@ -505,7 +629,7 @@ fn cue_samples(cue: SoundCue, sample_rate: u32) -> Result<Vec<f32>, Error> {
             samples[index] + (next - samples[index]) * fraction
         })
         .collect();
-    Ok(resampled)
+    Ok(Arc::from(resampled))
 }
 
 struct RenderDeadline {
@@ -551,14 +675,7 @@ impl Rendering {
         let marker_overflow = Arc::clone(&overflowed);
         let audio = send.clone();
         // Index UTF-16 boundaries once, since callbacks may report many words.
-        let mut utf16_offsets = Vec::with_capacity(text.len() + 1);
-        for (offset, ch) in text.char_indices() {
-            utf16_offsets.push(Some(offset));
-            if ch.len_utf16() == 2 {
-                utf16_offsets.push(None);
-            }
-        }
-        utf16_offsets.push(Some(text.len()));
+        let utf16_offsets = Utf16Offsets::new(&text);
         let buffer = RcBlock::new(move |buffer: NonNull<AVAudioBuffer>| {
             if !audio_overflow.load(Ordering::Relaxed) {
                 let event = RenderEvent::Audio(extract_chunk(unsafe { buffer.as_ref() }));
@@ -578,8 +695,7 @@ impl Rendering {
                         return None;
                     }
                     let range = marker.textRange();
-                    let start = (*utf16_offsets.get(range.location)?)?;
-                    let end = (*utf16_offsets.get(range.location.checked_add(range.length)?)?)?;
+                    let (start, end) = utf16_offsets.range(range.location, range.length)?;
                     (start < end).then_some(Word {
                         byte_sample: marker.byteSampleOffset(),
                         start,
@@ -614,7 +730,7 @@ impl Rendering {
         }
     }
 
-    fn advance(&mut self) -> Result<Option<RenderedPlayback>, Error> {
+    fn advance(&mut self, pcm_cache: &mut CuePcmCache) -> Result<Option<RenderedPlayback>, Error> {
         if self.overflowed.load(Ordering::Relaxed) {
             return Err(Error::OperationFailed(
                 "render speech within the callback queue budget",
@@ -675,7 +791,8 @@ impl Rendering {
                 .data
                 .spec
                 .ok_or(Error::OperationFailed("render speech PCM"))?;
-            let (samples, words) = std::mem::take(&mut self.data).finish(&self.text, &self.cues)?;
+            let (samples, words) =
+                std::mem::take(&mut self.data).finish(&self.text, &self.cues, pcm_cache)?;
             return Ok(Some(RenderedPlayback {
                 spec,
                 samples,
@@ -949,8 +1066,11 @@ impl CuePlayback {
         let id = self.id();
         match &mut self.playback {
             Playback::Rendering(rendering) => {
-                if allow_start && let Some(ready) = rendering.advance()? {
-                    self.playback = Playback::Playing(ready.play(rendering.volume, prepared)?);
+                if allow_start {
+                    let ready = rendering.advance(&mut prepared.pcm_cache.borrow_mut())?;
+                    if let Some(ready) = ready {
+                        self.playback = Playback::Playing(ready.play(rendering.volume, prepared)?);
+                    }
                 }
                 Ok(false)
             }
@@ -1064,7 +1184,7 @@ impl ReadbackCache {
         })
     }
 
-    pub(super) fn advance(&mut self) -> bool {
+    pub(super) fn advance(&mut self, prepared: &PreparedCues) -> bool {
         if self.rendering.is_none()
             && let Some(key) = self.requested.take()
         {
@@ -1094,7 +1214,8 @@ impl ReadbackCache {
         let Some((_, _, render)) = &mut self.rendering else {
             return false;
         };
-        match render.advance() {
+        let result = render.advance(&mut prepared.pcm_cache.borrow_mut());
+        match result {
             Ok(Some(ready)) => {
                 let (key, _, _) = self.rendering.take().expect("render just advanced");
                 if let Ok(clip) =
@@ -1139,6 +1260,7 @@ mod tests {
             start: 0,
             end: 3,
         });
+        let mut cache = CuePcmCache::default();
         let (audio, _) = pcm
             .finish(
                 "one",
@@ -1146,6 +1268,7 @@ mod tests {
                     cue: SoundCue::Link,
                     offset: 0,
                 }],
+                &mut cache,
             )
             .unwrap();
         let mut wave = WavReader::new(Cursor::new(write_pcm16(wave, &audio).unwrap())).unwrap();
@@ -1153,13 +1276,13 @@ mod tests {
             .samples::<i16>()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        let cue = cue_samples(SoundCue::Link, 44_100).unwrap();
+        let cue = cache.samples(SoundCue::Link, 44_100).unwrap();
         let peak = samples.iter().copied().max().unwrap();
         let normalized_peak = f32::from(peak) / f32::from(i16::MAX);
         assert!((normalized_peak - MIX_PEAK_CEILING).abs() <= 0.0001);
         let baseline = f32::from(samples[cue.len()]) / f32::from(i16::MAX);
         let gain = baseline / 0.99;
-        for (&actual, cue) in samples.iter().zip(cue) {
+        for (&actual, &cue) in samples.iter().zip(cue.iter()) {
             let expected = gain * (0.99 + cue);
             let actual = f32::from(actual) / f32::from(i16::MAX);
             assert!((actual - expected).abs() <= 0.0001);
@@ -1207,6 +1330,7 @@ mod tests {
             start: 4,
             end: 9,
         });
+        let mut cache = CuePcmCache::default();
         let (wave, words) = pcm
             .finish(
                 "one ﬁve",
@@ -1214,6 +1338,7 @@ mod tests {
                     cue: SoundCue::Link,
                     offset: 4,
                 }],
+                &mut cache,
             )
             .unwrap();
         assert_eq!(words[1].frame, 200);
@@ -1225,8 +1350,8 @@ mod tests {
             .unwrap();
         let dry = samples[0];
         assert!(samples[..400].iter().all(|sample| *sample == dry));
-        let cue = cue_samples(SoundCue::Link, 44_100).unwrap();
-        for (channels, sample) in samples[400..].as_chunks::<2>().0.iter().zip(cue) {
+        let cue = cache.samples(SoundCue::Link, 44_100).unwrap();
+        for (channels, &sample) in samples[400..].as_chunks::<2>().0.iter().zip(cue.iter()) {
             #[allow(clippy::cast_possible_truncation)]
             let expected = ((0.125 + sample) * f32::from(i16::MAX)).round() as i16;
             assert_eq!(*channels, [expected, expected]);
@@ -1259,16 +1384,19 @@ mod tests {
                 offset: 0,
             },
         ];
-        let (audio, _) = pcm.finish("one", &cues).unwrap();
+        let mut cache = CuePcmCache::default();
+        let (audio, _) = pcm.finish("one", &cues, &mut cache).unwrap();
         let mut reader = WavReader::new(Cursor::new(write_pcm16(wave, &audio).unwrap())).unwrap();
         let samples = reader
             .samples::<i16>()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert!(samples[..start].iter().all(|sample| *sample == 0));
-        let direction = cue_samples(SoundCue::Right, wave.sample_rate).unwrap();
-        let link = cue_samples(SoundCue::Link, wave.sample_rate).unwrap();
-        for (index, (&actual, direction)) in samples[start..].iter().zip(direction).enumerate() {
+        let direction = cache.samples(SoundCue::Right, wave.sample_rate).unwrap();
+        let link = cache.samples(SoundCue::Link, wave.sample_rate).unwrap();
+        for (index, (&actual, &direction)) in
+            samples[start..].iter().zip(direction.iter()).enumerate()
+        {
             let mixed = direction + link.get(index).copied().unwrap_or(0.0);
             #[allow(clippy::cast_possible_truncation)]
             let expected = (mixed.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round() as i16;
@@ -1310,7 +1438,8 @@ mod tests {
                     &[SoundCueAt {
                         cue: SoundCue::Link,
                         offset: 0
-                    }]
+                    }],
+                    &mut CuePcmCache::default(),
                 ),
                 Err(Error::OperationFailed(
                     "validate rendered speech marker order"
@@ -1378,5 +1507,154 @@ mod tests {
             ));
             assert_eq!(speech, samples);
         }
+    }
+
+    #[test]
+    fn cue_pcm_cache_matches_uncached_resampling_across_cues_and_rates() {
+        let mut cache = CuePcmCache::default();
+        for cue in EMBEDDED_CUES {
+            let decoded = decode_cue(cue).unwrap();
+            for sample_rate in [16_000, 22_050, decoded.sample_rate, 48_000] {
+                let expected =
+                    resample_cue(&decoded.samples, decoded.sample_rate, sample_rate).unwrap();
+                let first = cache.samples(cue, sample_rate).unwrap();
+                let second = cache.samples(cue, sample_rate).unwrap();
+                assert_eq!(&*first, &*expected);
+                assert!(Arc::ptr_eq(&first, &second));
+            }
+        }
+        assert_eq!(cache.decoded.len(), EMBEDDED_CUES.len());
+    }
+
+    #[test]
+    fn cue_pcm_cache_bounds_entries_and_rejects_zero_sample_rate() {
+        let mut cache = CuePcmCache::default();
+        assert!(cache.samples(SoundCue::Link, 0).is_err());
+
+        let hot = cache.samples(SoundCue::Right, 22_050).unwrap();
+        for offset in 1..=MAX_CACHED_RESAMPLED_CUES + 8 {
+            let rate = 20_000 + u32::try_from(offset).unwrap();
+            let _ = cache.samples(SoundCue::Link, rate).unwrap();
+            if offset == MAX_CACHED_RESAMPLED_CUES / 2 {
+                // Touch the hot entry so LRU eviction drops colder rates first.
+                assert!(Arc::ptr_eq(
+                    &hot,
+                    &cache.samples(SoundCue::Right, 22_050).unwrap()
+                ));
+            }
+        }
+        assert_eq!(cache.resampled.len(), MAX_CACHED_RESAMPLED_CUES);
+        assert!(Arc::ptr_eq(
+            &hot,
+            &cache.samples(SoundCue::Right, 22_050).unwrap()
+        ));
+
+        // An evicted entry recomputes identically when requested again.
+        let expected = {
+            let decoded = decode_cue(SoundCue::Link).unwrap();
+            resample_cue(&decoded.samples, decoded.sample_rate, 20_001).unwrap()
+        };
+        assert_eq!(&*cache.samples(SoundCue::Link, 20_001).unwrap(), &*expected);
+    }
+
+    #[test]
+    fn status_notification_pool_evicts_failed_idle_players_and_continues() {
+        struct StubPlayer {
+            id: usize,
+            playing: Cell<bool>,
+            fail: bool,
+            plays: Cell<usize>,
+        }
+
+        impl PooledPlayer for StubPlayer {
+            fn is_playing(&self) -> bool {
+                self.playing.get()
+            }
+
+            fn prepare_and_play(&self, _volume: f32) -> Result<(), Error> {
+                if self.fail {
+                    return Err(Error::OperationFailed("stub playback failure"));
+                }
+                self.plays.set(self.plays.get() + 1);
+                self.playing.set(true);
+                Ok(())
+            }
+        }
+
+        let mut pool = vec![
+            StubPlayer {
+                id: 1,
+                playing: Cell::new(false),
+                fail: true,
+                plays: Cell::new(0),
+            },
+            StubPlayer {
+                id: 2,
+                playing: Cell::new(false),
+                fail: false,
+                plays: Cell::new(0),
+            },
+        ];
+
+        let mut created = 0usize;
+        play_pooled_notification(&mut pool, 4, 0.5, |_| {
+            created += 1;
+            Ok(StubPlayer {
+                id: 100 + created,
+                playing: Cell::new(false),
+                fail: false,
+                plays: Cell::new(0),
+            })
+        })
+        .unwrap();
+        assert_eq!(created, 0);
+        assert_eq!(pool.iter().map(|player| player.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(pool[0].plays.get(), 1);
+
+        // If all existing healthy players are busy and an idle one fails, evict
+        // the failed player so a replacement can take its slot up to the pool limit.
+        pool.insert(
+            0,
+            StubPlayer {
+                id: 3,
+                playing: Cell::new(false),
+                fail: true,
+                plays: Cell::new(0),
+            },
+        );
+        pool.push(StubPlayer {
+            id: 4,
+            playing: Cell::new(true),
+            fail: false,
+            plays: Cell::new(1),
+        });
+        pool.push(StubPlayer {
+            id: 5,
+            playing: Cell::new(true),
+            fail: false,
+            plays: Cell::new(1),
+        });
+        play_pooled_notification(&mut pool, 4, 0.5, |_| {
+            created += 1;
+            Ok(StubPlayer {
+                id: 100 + created,
+                playing: Cell::new(false),
+                fail: false,
+                plays: Cell::new(0),
+            })
+        })
+        .unwrap();
+        assert_eq!(created, 1);
+        assert_eq!(
+            pool.iter().map(|player| player.id).collect::<Vec<_>>(),
+            [2, 4, 5, 101]
+        );
+        assert_eq!(pool[3].plays.get(), 1);
+
+        // Once all 4 pooled slots are actively playing, reject new plays.
+        assert!(matches!(
+            play_pooled_notification(&mut pool, 4, 0.5, |_| unreachable!("pool is full")),
+            Err(Error::OperationFailed("all notification players are busy"))
+        ));
     }
 }
