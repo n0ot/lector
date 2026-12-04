@@ -6,17 +6,11 @@
 
 #[cfg(target_vendor = "apple")]
 mod cue_playback;
+mod cues;
 #[cfg(unix)]
 mod parent_watchdog;
 
-#[cfg(target_vendor = "apple")]
-use crate::protocol::SoundCue;
-#[cfg(target_vendor = "apple")]
-use crate::speech_fallback::{
-    InsertedLink, MAX_LINK_ANNOUNCEMENT_BYTES, append_cue_announcement, canonical_offset,
-};
-#[cfg(target_vendor = "apple")]
-use cue_playback::{CuePlayback, PreparedCues, ReadbackCache, ReadbackKey};
+use cues::{CueCoordinator, UtteranceCues};
 
 use crate::{
     Backends, Error as TtsError, Features, Gender, Tts, UtteranceId as NativeUtteranceId, Voice,
@@ -112,16 +106,7 @@ struct ActiveUtterance {
     logical_id: UtteranceId,
     native_id: Option<NativeUtteranceId>,
     text: String,
-    #[cfg(any(target_vendor = "apple", windows))]
-    cues: Vec<SoundCueAt>,
-    #[cfg(target_vendor = "apple")]
-    fallback: Option<SpokenFallback>,
-    #[cfg(target_vendor = "apple")]
-    completion_label: Option<String>,
-    #[cfg(target_vendor = "apple")]
-    live_links: Option<LiveLinks>,
-    #[cfg(target_vendor = "apple")]
-    missed_links: usize,
+    cues: UtteranceCues,
     /// UTF-8 offset represented by byte zero of the current native utterance.
     native_base: usize,
     current_word: usize,
@@ -140,206 +125,9 @@ impl ActiveUtterance {
     }
 }
 
-#[cfg(target_vendor = "apple")]
-impl ActiveUtterance {
-    fn save_live_links(&mut self) {
-        if let Some(mut links) = self.live_links.take() {
-            links.skip_before(&self.cues, self.current_word);
-            self.missed_links += links.missed;
-            self.cues.drain(..links.next);
-        }
-    }
-
-    fn cues_from(&self, base: usize) -> Vec<SoundCueAt> {
-        self.cues
-            .iter()
-            .filter_map(|cue| {
-                Some(SoundCueAt {
-                    cue: cue.cue,
-                    offset: if cue.cue == SoundCue::Link {
-                        cue.offset.checked_sub(base)?
-                    } else {
-                        // A retained direction has not announced yet. Its
-                        // onset moves to the beginning of the resumed suffix.
-                        0
-                    },
-                })
-            })
-            .collect()
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-struct SpokenFallback {
-    text: String,
-    announcements: Vec<InsertedLink>,
-    playback_base: usize,
-    word: usize,
-}
-
-#[cfg(target_vendor = "apple")]
-impl SpokenFallback {
-    fn new(text: &str, cues: &[SoundCueAt]) -> Self {
-        let mut announcements = Vec::with_capacity(cues.len());
-        let spoken_text = if let [cue] = cues
-            && text.is_empty()
-        {
-            cue.cue.spoken_label().to_owned()
-        } else {
-            let mut spoken_text =
-                String::with_capacity(text.len() + cues.len() * MAX_LINK_ANNOUNCEMENT_BYTES);
-            let mut previous = 0;
-            for cue in cues {
-                spoken_text.push_str(&text[previous..cue.offset]);
-                announcements.push(append_cue_announcement(
-                    &mut spoken_text,
-                    text,
-                    cue.offset,
-                    cue.cue,
-                ));
-                previous = cue.offset;
-            }
-            spoken_text.push_str(&text[previous..]);
-            spoken_text
-        };
-        Self {
-            text: spoken_text,
-            announcements,
-            playback_base: 0,
-            word: 0,
-        }
-    }
-
-    fn report_word(&mut self, start: usize) -> Option<usize> {
-        let absolute = self.playback_base.checked_add(start)?;
-        if !self.text.is_char_boundary(absolute) {
-            return None;
-        }
-        self.word = absolute;
-        Some(canonical_offset(absolute, &self.announcements))
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DirectionPlayback {
-    Pending,
-    Played,
-    Failed,
-}
-
-#[cfg(target_vendor = "apple")]
-impl DirectionPlayback {
-    fn needs_label(self, naturally_completed: bool) -> bool {
-        naturally_completed && self != Self::Played
-    }
-
-    fn shows_missing_word_ranges(self, saw_range: bool) -> bool {
-        self == Self::Pending && !saw_range
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-fn have_live_link_onsets(text: &str, cues: &[SoundCueAt]) -> bool {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut words = text
-        .unicode_word_indices()
-        .map(|(offset, _)| offset)
-        .peekable();
-    !cues.is_empty()
-        && cues.iter().all(|cue| {
-            if cue.cue != SoundCue::Link {
-                return false;
-            }
-            while words.next_if(|offset| *offset < cue.offset).is_some() {}
-            words.next_if_eq(&cue.offset).is_some()
-        })
-}
-
-#[cfg(target_vendor = "apple")]
-#[derive(Default)]
-struct LiveLinks {
-    next: usize,
-    missed: usize,
-    saw_range: bool,
-}
-
-#[cfg(target_vendor = "apple")]
-impl LiveLinks {
-    fn skip_before(&mut self, cues: &[SoundCueAt], offset: usize) {
-        let skipped = cues[self.next..].partition_point(|cue| cue.offset < offset);
-        self.next += skipped;
-        self.missed += skipped;
-    }
-
-    fn take_onset(&mut self, cues: &[SoundCueAt], offset: usize, current: bool) -> bool {
-        self.skip_before(cues, offset);
-        if current && cues.get(self.next).is_some_and(|cue| cue.offset == offset) {
-            self.next += 1;
-            return true;
-        }
-        false
-    }
-}
-
-#[cfg(target_vendor = "apple")]
-struct LiveCue {
-    native_id: NativeUtteranceId,
-    cue: SoundCue,
-    playback: DirectionPlayback,
-    clock_logged: bool,
-    saw_range: bool,
-    cache_key: Option<ReadbackKey>,
-}
-
-#[cfg(target_vendor = "apple")]
-#[derive(Default)]
-struct NativeWordBatch {
-    last_range: Option<usize>,
-    ended: bool,
-}
-
-#[cfg(target_vendor = "apple")]
-impl NativeWordBatch {
-    fn inspect(events: &[NativeEvent], id: NativeUtteranceId) -> Self {
-        let mut batch = Self::default();
-        for event in events {
-            match *event {
-                NativeEvent::Range {
-                    id: native_id,
-                    length,
-                    start,
-                } if native_id == id && length != 0 => {
-                    batch.last_range = Some(start);
-                }
-                NativeEvent::Completed(native_id) | NativeEvent::Cancelled(native_id)
-                    if native_id == id =>
-                {
-                    batch.ended = true;
-                }
-                _ => {}
-            }
-        }
-        batch
-    }
-}
-
 struct State<'a> {
-    #[cfg(windows)]
-    notification_audio: Option<crate::backends::NotificationAudio>,
     tts: Tts,
-    #[cfg(target_vendor = "apple")]
-    cue_playback: Option<CuePlayback>,
-    #[cfg(target_vendor = "apple")]
-    prepared_cues: PreparedCues,
-    #[cfg(target_vendor = "apple")]
-    readback_cache: ReadbackCache,
-    #[cfg(target_vendor = "apple")]
-    live_cue: Option<LiveCue>,
-    #[cfg(target_vendor = "apple")]
-    live_word_ranges: bool,
-    #[cfg(target_vendor = "apple")]
-    cue_event_log: Option<SpeechEventLog>,
+    cues: CueCoordinator,
     backend: Backends,
     backend_info: BackendInfo,
     rate: Option<RateState>,
@@ -512,14 +300,7 @@ pub fn run_with_options(options: &Options) -> Result<()> {
         || {
             let mut borrowed = state.borrow_mut();
             let state = &mut *borrowed;
-            #[cfg(target_vendor = "apple")]
-            if state.readback_cache.advance(&state.prepared_cues)
-                && let Some(log) = &state.cue_event_log
-            {
-                write_speech_event(log, "directional-cue-cache-ready");
-            }
-            #[cfg(target_vendor = "apple")]
-            state.prepared_cues.idle();
+            state.cues.maintain();
             state.advance();
             let timeout = state.next_tick();
             (state.notifications.drain(..).collect(), timeout)
@@ -582,14 +363,7 @@ impl<'a> State<'a> {
             .map(|voice_id| select_voice(&tts, voice_id).map(|voice| voice.id))
             .transpose()?;
         let capabilities = native_capabilities(backend, features);
-        #[cfg(target_vendor = "apple")]
-        let prepared_cues = if capabilities.sound_cues {
-            PreparedCues::new(tts.get_volume()?)
-        } else {
-            PreparedCues::default()
-        };
-        #[cfg(target_vendor = "apple")]
-        let cue_event_log = test_event_log.clone();
+        let cues = CueCoordinator::new(&tts, capabilities.sound_cues, test_event_log.as_ref())?;
         let (native_event_tx, native_events) = mpsc::channel();
         install_native_callbacks(
             &tts,
@@ -603,21 +377,8 @@ impl<'a> State<'a> {
             .map(|path| OpenOptions::new().create(true).append(true).open(path))
             .transpose()?;
         Ok(Self {
-            #[cfg(windows)]
-            notification_audio: None,
             tts,
-            #[cfg(target_vendor = "apple")]
-            cue_playback: None,
-            #[cfg(target_vendor = "apple")]
-            prepared_cues,
-            #[cfg(target_vendor = "apple")]
-            readback_cache: ReadbackCache::default(),
-            #[cfg(target_vendor = "apple")]
-            live_cue: None,
-            #[cfg(target_vendor = "apple")]
-            live_word_ranges: true,
-            #[cfg(target_vendor = "apple")]
-            cue_event_log,
+            cues,
             backend,
             backend_info: BackendInfo {
                 id: backend.id().to_owned(),
@@ -647,26 +408,7 @@ impl<'a> State<'a> {
         {
             return Err(RpcError::method_not_found("speech.playStatusCue"));
         }
-        #[cfg(target_vendor = "apple")]
-        let played = self
-            .tts
-            .get_volume()
-            .and_then(|volume| self.prepared_cues.play_status_notification(volume))
-            .is_ok();
-        #[cfg(windows)]
-        let played = {
-            if self.notification_audio.is_none() {
-                self.notification_audio = crate::backends::NotificationAudio::new().ok();
-            }
-            self.notification_audio.as_mut().is_some_and(|audio| {
-                audio
-                    .play(&[crate::protocol::SoundCue::ProgramStatus])
-                    .is_ok()
-            })
-        };
-        #[cfg(not(any(target_vendor = "apple", windows)))]
-        let played = false;
-        Ok(played)
+        Ok(self.cues.play_status_cue(&self.tts))
     }
 
     fn speak(&mut self, params: SpeakParams) -> Result<(), RpcError> {
@@ -696,22 +438,12 @@ impl<'a> State<'a> {
                 "sound cues are unavailable for this session",
             ));
         }
-        #[cfg(target_vendor = "apple")]
-        self.stop_live_cues();
+        self.cues.stop_live_cues();
         let mut active = ActiveUtterance {
             logical_id: id,
             native_id: None,
             text,
-            #[cfg(any(target_vendor = "apple", windows))]
-            cues,
-            #[cfg(target_vendor = "apple")]
-            fallback: None,
-            #[cfg(target_vendor = "apple")]
-            completion_label: None,
-            #[cfg(target_vendor = "apple")]
-            live_links: None,
-            #[cfg(target_vendor = "apple")]
-            missed_links: 0,
+            cues: UtteranceCues::new(cues),
             native_base: 0,
             current_word: 0,
             next_sequence: 0,
@@ -740,177 +472,23 @@ impl<'a> State<'a> {
         let text = resumable_suffix(&active.text, base).ok_or_else(|| {
             RpcError::internal_error("native word position is not a UTF-8 boundary")
         })?;
-        #[cfg(target_vendor = "apple")]
-        {
-            if let Some(label) = &active.completion_label {
-                return classify_backend_attempt(self.tts.speak(label, false));
-            }
-            if let Some(fallback) = &mut active.fallback {
-                self.readback_cache.retain_request(None);
-                let result = classify_backend_attempt(
-                    self.tts.speak(&fallback.text[fallback.word..], false),
-                )?;
-                if matches!(result, BackendAttempt::Completed(_)) {
-                    fallback.playback_base = fallback.word;
-                }
-                return Ok(result);
-            }
-            let cues = active.cues_from(base);
-            if text.is_empty() && !cues.is_empty() {
-                return self.start_standalone_cue(active, base, &cues);
-            }
-            if let [cue] = cues.as_slice()
-                && cue.cue != SoundCue::Link
-            {
-                return self.start_live_cue(active, base, cue);
-            }
-            self.readback_cache.retain_request(None);
-            if self.live_word_ranges && have_live_link_onsets(text, &cues) {
-                let volume = self
-                    .tts
-                    .get_volume()
-                    .map_err(|error| RpcError::internal_error(error.to_string()))?;
-                if let Err(error) = self.prepared_cues.prepare(SoundCue::Link, volume) {
-                    eprintln!("lector-tts: {error}; speaking cue labels");
-                    return self.start_spoken_fallback(active, base, &cues);
-                }
-                let result = classify_backend_attempt(self.tts.speak(text, false))?;
-                if matches!(result, BackendAttempt::Completed(Some(_))) {
-                    active.cues.retain(|cue| cue.offset >= base);
-                    active.live_links = Some(LiveLinks::default());
-                    active.native_base = base;
-                }
-                return Ok(result);
-            }
-            if !cues.is_empty() {
-                match CuePlayback::new(
-                    &self.tts,
-                    text,
-                    cues.clone(),
-                    self.selected_voice.as_deref(),
-                ) {
-                    Ok(playback) => {
-                        let id = playback.id();
-                        self.cue_playback = Some(playback);
-                        active.native_base = base;
-                        return Ok(BackendAttempt::Completed(Some(id)));
-                    }
-                    Err(error) => {
-                        eprintln!("lector-tts: {error}; speaking cue labels");
-                        return self.start_spoken_fallback(active, base, &cues);
-                    }
-                }
-            }
-        }
-        #[cfg(windows)]
-        if !active.cues.is_empty() {
-            // NVDA restarts at the beginning. Its markers use offsets in the original text.
-            debug_assert_eq!(base, 0);
-            return classify_backend_attempt(self.tts.speak_with_cues(text, &active.cues));
-        }
-        let result = classify_backend_attempt(self.tts.speak(text, false))?;
-        if matches!(result, BackendAttempt::Completed(_)) {
-            active.native_base = base;
-        }
-        Ok(result)
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn start_live_cue(
-        &mut self,
-        active: &mut ActiveUtterance,
-        base: usize,
-        cue: &SoundCueAt,
-    ) -> Result<BackendAttempt<Option<NativeUtteranceId>>, RpcError> {
-        let text = &active.text[base..];
-        // Use labels when there is no evidence that this text and
-        // voice will provide a word onset for live playback.
-        if !text.chars().any(char::is_alphanumeric) {
-            self.readback_cache.retain_request(None);
-            return self.start_spoken_fallback(active, base, &active.cues_from(base));
-        }
-        let cache_key = cue
-            .cue
-            .is_direction()
-            .then(|| ReadbackKey::new(&self.tts, text, cue.cue, self.selected_voice.as_deref()))
-            .flatten();
-        self.readback_cache.retain_request(cache_key.as_ref());
-        let volume = self
-            .tts
-            .get_volume()
-            .map_err(|error| RpcError::internal_error(error.to_string()))?;
-        if let Some(key) = &cache_key
-            && let Some(playback) = self.readback_cache.play(key, volume, &self.prepared_cues)
-        {
-            if let Some(log) = &self.cue_event_log {
-                write_speech_event(log, "directional-cue-cache-hit");
-                write_speech_event(log, "directional-cue-begin");
-            }
-            let id = playback.id();
-            self.cue_playback = Some(playback);
-            active.native_base = base;
-            return Ok(BackendAttempt::Completed(Some(id)));
-        }
-        if !self.live_word_ranges {
-            return self.start_spoken_fallback(active, base, &active.cues_from(base));
-        }
-        if let Err(error) = self.prepared_cues.prepare(cue.cue, volume) {
-            eprintln!("lector-tts: {error}; falling back to speech");
-            return self.start_spoken_fallback(active, base, &active.cues_from(base));
-        }
-        // The system mixes these live sources at their normal levels. The
-        // host can inspect and limit peaks only on the rendered PCM route.
-        let result = classify_backend_attempt(self.tts.speak(text, false))?;
-        if let BackendAttempt::Completed(Some(native_id)) = result {
-            self.live_cue = Some(LiveCue {
-                native_id,
-                cue: cue.cue,
-                playback: DirectionPlayback::Pending,
-                clock_logged: false,
-                saw_range: false,
-                cache_key,
-            });
-            active.native_base = base;
-        }
-        Ok(result)
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn start_standalone_cue(
-        &mut self,
-        active: &mut ActiveUtterance,
-        base: usize,
-        cues: &[SoundCueAt],
-    ) -> Result<BackendAttempt<Option<NativeUtteranceId>>, RpcError> {
-        self.readback_cache.retain_request(None);
-        let volume = self.volume.as_ref().map_or(1.0, |volume| volume.current);
-        match CuePlayback::standalone(cues, volume, &self.prepared_cues) {
-            Ok(playback) => {
-                let id = playback.id();
-                self.cue_playback = Some(playback);
+        let default_volume = self.volume.as_ref().map_or(1.0, |volume| volume.current);
+        if let Some((result, update_base)) = self.cues.start_speech(
+            &self.tts,
+            self.selected_voice.as_deref(),
+            default_volume,
+            text,
+            base,
+            &mut active.cues,
+        )? {
+            if update_base {
                 active.native_base = base;
-                Ok(BackendAttempt::Completed(Some(id)))
             }
-            Err(error) => {
-                eprintln!("lector-tts: {error}; speaking cue labels");
-                self.start_spoken_fallback(active, base, cues)
-            }
+            return Ok(result);
         }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn start_spoken_fallback(
-        &self,
-        active: &mut ActiveUtterance,
-        base: usize,
-        cues: &[SoundCueAt],
-    ) -> Result<BackendAttempt<Option<NativeUtteranceId>>, RpcError> {
-        let fallback = SpokenFallback::new(&active.text[base..], cues);
-        let result = classify_backend_attempt(self.tts.speak(&fallback.text, false))?;
+        let result = classify_backend_attempt(self.tts.speak(text, false))?;
         if matches!(result, BackendAttempt::Completed(_)) {
             active.native_base = base;
-            active.fallback = Some(fallback);
-            active.cues.clear();
         }
         Ok(result)
     }
@@ -933,8 +511,7 @@ impl<'a> State<'a> {
             return Ok(());
         }
         let Some(active) = self.active.take() else {
-            #[cfg(target_vendor = "apple")]
-            self.stop_live_cues();
+            self.cues.stop_live_cues();
             return Ok(());
         };
         if active.logical_id != *id {
@@ -943,10 +520,7 @@ impl<'a> State<'a> {
                 "utteranceId does not identify the active utterance",
             ));
         }
-        #[cfg(target_vendor = "apple")]
-        let suspended_cue = active.text.is_empty() && self.cue_playback.is_some();
-        #[cfg(not(target_vendor = "apple"))]
-        let suspended_cue = false;
+        let suspended_cue = active.text.is_empty() && self.cues.has_active_playback();
         if (!active.paused || suspended_cue)
             && let Err(error) = self.stop_native(active.native_id)
         {
@@ -992,8 +566,7 @@ impl<'a> State<'a> {
             self.active = Some(active);
             return Err(error);
         }
-        #[cfg(target_vendor = "apple")]
-        active.save_live_links();
+        active.cues.save_on_pause(active.current_word);
         self.active = Some(active);
         self.emit_active(
             "paused",
@@ -1008,11 +581,7 @@ impl<'a> State<'a> {
     }
 
     fn pause_native(&mut self, active: &ActiveUtterance) -> Result<(), RpcError> {
-        #[cfg(target_vendor = "apple")]
-        if active.text.is_empty()
-            && let Some(playback) = &mut self.cue_playback
-        {
-            playback.pause();
+        if self.cues.pause_standalone(&active.text) {
             return Ok(());
         }
         self.stop_native(active.native_id)
@@ -1024,15 +593,7 @@ impl<'a> State<'a> {
     /// the next utterance, so lack of terminal evidence causes a conservative
     /// synthesizer replacement.
     fn stop_native(&mut self, stopping: Option<NativeUtteranceId>) -> Result<(), RpcError> {
-        #[cfg(target_vendor = "apple")]
-        self.stop_live_cues();
-        #[cfg(target_vendor = "apple")]
-        if self
-            .cue_playback
-            .as_ref()
-            .is_some_and(|playback| Some(playback.id()) == stopping)
-        {
-            self.cue_playback.take();
+        if self.cues.stop_native(stopping) {
             return Ok(());
         }
         match classify_backend_attempt(self.tts.stop())? {
@@ -1125,13 +686,8 @@ impl<'a> State<'a> {
     }
 
     fn resume_native(&mut self, active: &mut ActiveUtterance) -> Result<(), RpcError> {
-        #[cfg(target_vendor = "apple")]
-        if active.text.is_empty()
-            && let Some(playback) = &mut self.cue_playback
-        {
-            playback
-                .resume()
-                .map_err(|error| RpcError::internal_error(error.to_string()))?;
+        if let Some(resumed) = self.cues.resume_standalone(&active.text) {
+            resumed?;
             active.paused = false;
             return Ok(());
         }
@@ -1144,62 +700,17 @@ impl<'a> State<'a> {
         Ok(())
     }
 
-    #[cfg_attr(not(target_vendor = "apple"), allow(clippy::unused_self))]
     fn next_tick(&self) -> Option<Duration> {
-        #[cfg(windows)]
-        if self.notification_audio.is_some() {
-            return Some(Duration::from_millis(10));
-        }
-        #[cfg(target_vendor = "apple")]
-        {
-            // Sample-clock playback and render deadlines still need a timed
-            // check while active. Native speech itself wakes through callbacks.
-            let playback_active = self.cue_playback.is_some()
-                && self.active.as_ref().is_some_and(|active| !active.paused);
-            let observing_live_cue = self.cue_event_log.is_some()
-                && self.active.is_some()
-                && self.live_cue.as_ref().is_some_and(|direction| {
-                    direction.playback == DirectionPlayback::Played && !direction.clock_logged
-                });
-            if playback_active || observing_live_cue || self.readback_cache.needs_poll() {
-                return Some(Duration::from_millis(10));
-            }
-            self.prepared_cues.idle_timeout()
-        }
-        #[cfg(not(target_vendor = "apple"))]
-        {
-            None
-        }
+        self.cues.next_tick(
+            self.active.is_some(),
+            self.active.as_ref().is_some_and(|active| !active.paused),
+        )
     }
 
     fn advance(&mut self) {
-        #[cfg(windows)]
-        if self
-            .notification_audio
-            .as_ref()
-            .is_some_and(|audio| !matches!(audio.is_playing(), Ok(true)))
-        {
-            // Release finished or invalidated streams. The next notification
-            // opens the current default endpoint independently of speech.
-            self.notification_audio = None;
-        }
-        #[cfg(target_vendor = "apple")]
-        self.advance_cue_playback(true);
+        self.advance_cues(true);
         self.drain_native_events(true);
-        #[cfg(target_vendor = "apple")]
-        if let (Some(log), Some(direction)) = (&self.cue_event_log, &mut self.live_cue)
-            && direction.playback == DirectionPlayback::Played
-            && !direction.clock_logged
-            && self.prepared_cues.clock_is_advancing(direction.cue)
-        {
-            direction.clock_logged = true;
-            let event = if direction.cue == SoundCue::ProgramStatus {
-                "program-status-cue-playing"
-            } else {
-                "directional-cue-playing"
-            };
-            write_speech_event(log, event);
-        }
+        self.cues.observe_live_cue_clock();
     }
 
     fn advance_for_control(&mut self, id: &UtteranceId) {
@@ -1213,177 +724,66 @@ impl<'a> State<'a> {
         }
         // Keep progress current, but a stop or pause that arrived during
         // rendering must not start a player even if rendering just finished.
-        #[cfg(target_vendor = "apple")]
-        self.advance_cue_playback(false);
+        self.advance_cues(false);
         self.drain_native_events(false);
     }
 
-    fn drain_native_events(&mut self, allow_cue: bool) {
-        #[cfg(not(target_vendor = "apple"))]
-        let _ = allow_cue;
-        #[cfg(target_vendor = "apple")]
-        if allow_cue
-            && let Some(active) = &self.active
-            && active.live_links.is_some()
-            && let Some(id) = active.native_id
-        {
-            self.drain_live_link_events(id);
-            return;
+    fn advance_cues(&mut self, allow_start: bool) {
+        let mut events = Vec::new();
+        let error = self.cues.advance_playback(allow_start, &mut events);
+        for event in events {
+            self.handle_native_event(event, allow_start);
         }
-        #[cfg(target_vendor = "apple")]
-        if allow_cue
-            && let Some(direction) = &self.live_cue
-            && direction.playback == DirectionPlayback::Pending
+        if let Some(error) = error
+            && let Some(mut active) = self.active.take()
         {
-            self.drain_live_cue_events(direction.native_id);
+            eprintln!("lector-tts: {error}; speaking cue labels");
+            let failure = match CueCoordinator::fallback_to_spoken_labels(
+                &self.tts,
+                &active.text,
+                active.native_base,
+                &mut active.cues,
+            ) {
+                Ok(BackendAttempt::Completed(id)) => {
+                    active.native_id = id;
+                    self.active = Some(active);
+                    return;
+                }
+                Ok(BackendAttempt::Unavailable(message)) => message,
+                Err(error) => error.message,
+            };
+            self.emit_for(&active, "ended", None, Some("failed"), Some(failure));
+        }
+    }
+
+    fn drain_native_events(&mut self, allow_cue: bool) {
+        if allow_cue
+            && let Some(events) = self.cues.take_batch_events(
+                &self.tts,
+                &self.native_events,
+                self.active.as_mut().map(|active| {
+                    (
+                        active.text.as_str(),
+                        active.native_base,
+                        active.native_id,
+                        &mut active.cues,
+                    )
+                }),
+            )
+        {
+            for event in events {
+                self.cues.before_batch_event(
+                    &self.tts,
+                    event,
+                    self.active.as_mut().map(|active| &mut active.cues),
+                );
+                self.handle_native_event(event, true);
+            }
+            self.cues.finish_batch_events();
             return;
         }
         while let Ok(event) = self.native_events.try_recv() {
             self.handle_native_event(event, allow_cue);
-        }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn drain_live_link_events(&mut self, id: NativeUtteranceId) {
-        let events: Vec<_> = self.native_events.try_iter().collect();
-        let batch = NativeWordBatch::inspect(&events, id);
-        if let Some(start) = batch.last_range
-            && let Some(active) = &mut self.active
-            && let Some(links) = &mut active.live_links
-            && active
-                .text
-                .is_char_boundary(active.native_base.saturating_add(start))
-            && links.take_onset(&active.cues, active.native_base + start, !batch.ended)
-        {
-            if self.tts.is_speaking().unwrap_or(false)
-                && let Ok(volume) = self.tts.get_volume()
-                && self.prepared_cues.play_link(volume).is_ok()
-            {
-                if let Some(log) = &self.cue_event_log {
-                    write_speech_event(log, "link-cue-begin");
-                }
-            } else {
-                links.missed += 1;
-            }
-        }
-        for event in events {
-            self.handle_native_event(event, true);
-        }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn drain_live_cue_events(&mut self, id: NativeUtteranceId) {
-        let events: Vec<_> = self.native_events.try_iter().collect();
-        // A short utterance can report a word and completion between ticks.
-        // Never start a directional sound once speech has ended.
-        let batch = NativeWordBatch::inspect(&events, id);
-        if let Some(direction) = &mut self.live_cue {
-            direction.saw_range |= batch.last_range.is_some();
-        }
-        for event in events {
-            if !batch.ended
-                && let NativeEvent::Range {
-                    id: native_id,
-                    length,
-                    start,
-                } = event
-                && native_id == id
-                && length != 0
-            {
-                if batch.last_range == Some(start) {
-                    self.play_live_cue(id);
-                } else if let Some(cue) = &mut self.live_cue
-                    && cue.playback == DirectionPlayback::Pending
-                {
-                    // The matching word has already passed. Keep the spoken fallback.
-                    cue.playback = DirectionPlayback::Failed;
-                }
-            }
-            self.handle_native_event(event, true);
-        }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn stop_live_cues(&mut self) {
-        if let Some(direction) = self.live_cue.take() {
-            self.prepared_cues.stop(direction.cue);
-        }
-        self.prepared_cues.stop(SoundCue::Link);
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn play_live_cue(&mut self, id: NativeUtteranceId) {
-        if let Some(direction) = &mut self.live_cue
-            && direction.native_id == id
-            && direction.playback == DirectionPlayback::Pending
-            && self.tts.is_speaking().unwrap_or(false)
-        {
-            match self.prepared_cues.play(direction.cue) {
-                Ok(()) => {
-                    direction.playback = DirectionPlayback::Played;
-                    if let Some(active) = &mut self.active {
-                        active.cues.clear();
-                    }
-                    if let Some(key) = direction.cache_key.take() {
-                        self.readback_cache.request(key);
-                    }
-                    if let Some(log) = &self.cue_event_log {
-                        write_speech_event(
-                            log,
-                            match direction.cue {
-                                SoundCue::ProgramStatus => "program-status-cue-begin",
-                                SoundCue::LinkExit => "link-cue-begin",
-                                _ => "directional-cue-begin",
-                            },
-                        );
-                    }
-                }
-                Err(error) => {
-                    direction.playback = DirectionPlayback::Failed;
-                    eprintln!("lector-tts: {error}");
-                }
-            }
-        }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn advance_cue_playback(&mut self, allow_start: bool) {
-        let Some(mut playback) = self.cue_playback.take() else {
-            return;
-        };
-        if let Some(log) = &self.cue_event_log
-            && playback.observe_cached_clock()
-        {
-            write_speech_event(log, "directional-cue-playing");
-        }
-        let mut events = Vec::new();
-        let advanced =
-            playback.advance(allow_start, &self.prepared_cues, |event| events.push(event));
-        for event in events {
-            self.handle_native_event(event, allow_start);
-        }
-        match advanced {
-            Ok(false) => self.cue_playback = Some(playback),
-            Ok(true) => {}
-            Err(error) => {
-                let Some(mut active) = self.active.take() else {
-                    return;
-                };
-                drop(playback);
-                let base = active.native_base;
-                let cues = active.cues_from(base);
-                eprintln!("lector-tts: {error}; speaking cue labels");
-                let failure = match self.start_spoken_fallback(&mut active, base, &cues) {
-                    Ok(BackendAttempt::Completed(id)) => {
-                        active.native_id = id;
-                        self.active = Some(active);
-                        return;
-                    }
-                    Ok(BackendAttempt::Unavailable(message)) => message,
-                    Err(error) => error.message,
-                };
-                self.emit_for(&active, "ended", None, Some("failed"), Some(failure));
-            }
         }
     }
 
@@ -1578,16 +978,11 @@ impl<'a> State<'a> {
         let voice = select_voice(&self.tts, voice_id)
             .map_err(|error| RpcError::invalid_params(error.to_string()))?;
         self.selected_voice = Some(voice.id.clone());
-        #[cfg(target_vendor = "apple")]
-        {
-            self.live_word_ranges = true;
-        }
+        self.cues.on_voice_changed();
         Ok(CurrentVoiceResult { voice: Some(voice) })
     }
 
     fn handle_native_event(&mut self, event: NativeEvent, allow_cue: bool) {
-        #[cfg(not(target_vendor = "apple"))]
-        let _ = allow_cue;
         let Some(active) = self.active.as_mut() else {
             return;
         };
@@ -1605,49 +1000,32 @@ impl<'a> State<'a> {
             }
             #[cfg(target_vendor = "apple")]
             NativeEvent::Range { start, length, .. } => {
-                if active.completion_label.is_some() {
+                let Some(position) = self.cues.on_word_range(
+                    &mut active.cues,
+                    &active.text,
+                    active.native_base,
+                    start,
+                    length,
+                ) else {
                     return;
-                }
-                let start = if let Some(fallback) = &mut active.fallback {
-                    let Some(position) = fallback.report_word(start) else {
-                        return;
-                    };
-                    position
-                } else {
-                    start
                 };
-                if active.text.is_empty() {
-                    return;
-                }
-                let position = active.native_base.saturating_add(start);
-                if position <= active.text.len() && active.text.is_char_boundary(position) {
-                    active.current_word = position;
-                    // Mixed playback has reached this word, so its cues have fired.
-                    let direction_pending = self
-                        .live_cue
-                        .as_ref()
-                        .is_some_and(|direction| direction.playback != DirectionPlayback::Played);
-                    if let Some(links) = &mut active.live_links {
-                        links.saw_range |= length != 0;
-                    } else if !direction_pending {
-                        active
-                            .cues
-                            .retain(|cue| cue.offset >= position.saturating_add(length));
-                    }
-                    self.emit_active(
-                        "progress",
-                        Some(TextPosition::Utf8ByteOffset { offset: position }),
-                        None,
-                        None,
-                    );
-                }
+                active.current_word = position;
+                self.emit_active(
+                    "progress",
+                    Some(TextPosition::Utf8ByteOffset { offset: position }),
+                    None,
+                    None,
+                );
             }
             NativeEvent::Completed(_) => {
-                let active = self.active.take().expect("active checked");
-                #[cfg(target_vendor = "apple")]
-                let mut active = active;
-                #[cfg(target_vendor = "apple")]
-                match self.complete_live_cue(&mut active, allow_cue) {
+                let mut active = self.active.take().expect("active checked");
+                match self.cues.complete_utterance(
+                    &self.tts,
+                    &mut active.cues,
+                    &mut active.native_id,
+                    active.paused,
+                    allow_cue,
+                ) {
                     Ok(true) => {
                         self.active = Some(active);
                         return;
@@ -1682,79 +1060,11 @@ impl<'a> State<'a> {
                 if active.paused {
                     return;
                 }
-                #[cfg(target_vendor = "apple")]
-                self.stop_live_cues();
+                self.cues.stop_live_cues();
                 let active = self.active.take().expect("active checked");
                 self.emit_for(&active, "ended", None, Some("cancelled"), None);
             }
         }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn complete_live_cue(
-        &mut self,
-        active: &mut ActiveUtterance,
-        allow_cue: bool,
-    ) -> Result<bool, TtsError> {
-        if let Some(links) = active.live_links.take() {
-            if allow_cue && !active.paused && !links.saw_range {
-                self.live_word_ranges = false;
-            }
-            active.missed_links += links.missed + active.cues.len() - links.next;
-        }
-        if allow_cue && !active.paused && active.missed_links > 0 {
-            let total = std::mem::take(&mut active.missed_links);
-            let label = if total == 1 {
-                "link".into()
-            } else {
-                format!("{total} links")
-            };
-            return self.speak_completion_label(active, label);
-        }
-        if !self.live_cue.as_ref().is_some_and(|direction| {
-            direction.playback != DirectionPlayback::Played
-                && Some(direction.native_id) == active.native_id
-        }) {
-            return Ok(false);
-        }
-        let direction = self.live_cue.take().expect("unfinished direction checked");
-        if !direction.playback.needs_label(allow_cue && !active.paused) {
-            return Ok(false);
-        }
-        // Only missing word ranges establish that this voice cannot supply a
-        // live onset. Delayed delivery or a player failure affects this cue.
-        if direction
-            .playback
-            .shows_missing_word_ranges(direction.saw_range)
-        {
-            self.live_word_ranges = false;
-        }
-        if direction.saw_range
-            && let Some(key) = direction.cache_key
-        {
-            self.readback_cache.request(key);
-        }
-        let label = direction.cue.spoken_label();
-        if label.is_empty() {
-            return Ok(false);
-        }
-        self.speak_completion_label(active, label.into())
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn speak_completion_label(
-        &mut self,
-        active: &mut ActiveUtterance,
-        label: String,
-    ) -> Result<bool, TtsError> {
-        let id = self
-            .tts
-            .speak(&label, false)?
-            .ok_or(TtsError::OperationFailed("identify spoken cue fallback"))?;
-        active.native_id = Some(id);
-        active.completion_label = Some(label);
-        active.cues.clear();
-        Ok(true)
     }
 
     fn emit_for(
@@ -1851,17 +1161,13 @@ fn native_lifecycle(callbacks: bool, controller_markers: bool) -> LifecycleCapab
 }
 
 fn native_capabilities(backend: Backends, features: Features) -> SpeechCapabilities {
-    #[cfg(target_vendor = "apple")]
-    let (sound_cues, controller_markers) = (
-        backend == Backends::AvFoundation && cue_playback::supported(),
-        false,
-    );
+    let sound_cues = cues::supported(backend, features);
     #[cfg(windows)]
-    let (sound_cues, controller_markers) = (features.sound_cues, backend == Backends::Nvda);
-    #[cfg(not(any(target_vendor = "apple", windows)))]
-    let (sound_cues, controller_markers) = {
+    let controller_markers = backend == Backends::Nvda;
+    #[cfg(not(windows))]
+    let controller_markers = {
         let _ = backend;
-        (false, false)
+        false
     };
     SpeechCapabilities {
         sound_cues,
@@ -2160,145 +1466,6 @@ mod tests {
         BackendAttempt, RateScale, classify_backend_attempt, native_capabilities, resumable_suffix,
     };
     use crate::{Error, Features, protocol::SettingSupport};
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn late_or_missing_native_ranges_keep_the_direction_pending_for_spoken_fallback() {
-        use super::{DirectionPlayback, NativeEvent, NativeUtteranceId, NativeWordBatch};
-        let id = NativeUtteranceId::AvFoundation(1);
-        let unrelated = NativeUtteranceId::AvFoundation(2);
-        let range = NativeEvent::Range {
-            id,
-            start: 0,
-            length: 3,
-        };
-
-        let live = NativeWordBatch::inspect(&[range, NativeEvent::Completed(unrelated)], id);
-        assert!(live.last_range.is_some() && !live.ended);
-        let later = NativeEvent::Range {
-            id,
-            start: 4,
-            length: 2,
-        };
-        let last = NativeEvent::Range {
-            id,
-            start: 7,
-            length: 3,
-        };
-        let queued = NativeWordBatch::inspect(&[range, later, last], id);
-        assert_eq!(queued.last_range, Some(7));
-        let coalesced = NativeWordBatch::inspect(&[range, NativeEvent::Completed(id)], id);
-        assert!(coalesced.last_range.is_some() && coalesced.ended);
-        let absent = NativeWordBatch::inspect(&[NativeEvent::Completed(id)], id);
-        assert!(absent.last_range.is_none() && absent.ended);
-        assert!(DirectionPlayback::Pending.needs_label(true));
-        assert!(DirectionPlayback::Failed.needs_label(true));
-        assert!(!DirectionPlayback::Played.needs_label(true));
-        assert!(!DirectionPlayback::Pending.needs_label(false));
-        assert!(!DirectionPlayback::Failed.needs_label(false));
-
-        // A coalesced range or failed audio output on A does not disable
-        // its voice's live route when B reports a usable range.
-        for playback in [DirectionPlayback::Pending, DirectionPlayback::Failed] {
-            assert!(!playback.shows_missing_word_ranges(coalesced.last_range.is_some()));
-        }
-        assert!(DirectionPlayback::Pending.shows_missing_word_ranges(absent.last_range.is_some()));
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn live_links_skip_stale_onsets_and_keep_the_remaining_cue_on_pause() {
-        use super::{ActiveUtterance, LiveLinks, NativeUtteranceId, have_live_link_onsets};
-        use crate::protocol::{SoundCue, SoundCueAt, UtteranceId};
-        let text = "one two three four";
-        let cues = [0, 4, 8, 14].map(|offset| SoundCueAt {
-            cue: SoundCue::Link,
-            offset,
-        });
-        assert!(have_live_link_onsets(text, &cues));
-        assert!(!have_live_link_onsets(
-            text,
-            &[SoundCueAt {
-                cue: SoundCue::Link,
-                offset: 5
-            }]
-        ));
-        let mut links = LiveLinks::default();
-        // A batch with callbacks for "one" and then "two" can play only
-        // "two", and a repeated callback must not replay that cue.
-        assert!(links.take_onset(&cues, 4, true));
-        assert!(!links.take_onset(&cues, 4, true));
-        assert_eq!(links.missed, 1);
-        assert!(!links.take_onset(&cues, 8, false));
-
-        let mut active = ActiveUtterance {
-            logical_id: UtteranceId::new("fixture"),
-            native_id: Some(NativeUtteranceId::AvFoundation(1)),
-            text: text.into(),
-            cues: cues.to_vec(),
-            fallback: None,
-            completion_label: None,
-            live_links: Some(links),
-            missed_links: 0,
-            native_base: 0,
-            current_word: 8,
-            next_sequence: 0,
-            awaiting_stop: false,
-            started: true,
-            paused: true,
-        };
-        active.save_live_links();
-        active.save_live_links();
-        assert_eq!(active.missed_links, 1);
-        assert_eq!(
-            active
-                .cues_from(8)
-                .iter()
-                .map(|cue| cue.offset)
-                .collect::<Vec<_>>(),
-            [0, 6]
-        );
-    }
-
-    #[cfg(target_vendor = "apple")]
-    #[test]
-    fn spoken_cues_map_native_offsets_across_pause_and_resume() {
-        use super::SpokenFallback;
-        use crate::protocol::{SoundCue, SoundCueAt};
-        let mut fallback = SpokenFallback::new(
-            "éclair and apple",
-            &[
-                SoundCueAt {
-                    cue: SoundCue::Link,
-                    offset: 0,
-                },
-                SoundCueAt {
-                    cue: SoundCue::Link,
-                    offset: 12,
-                },
-            ],
-        );
-        assert_eq!(fallback.text, "link éclair and link apple");
-        assert_eq!(fallback.report_word(0), Some(0));
-        assert_eq!(fallback.report_word(5), Some(0));
-        assert_eq!(fallback.report_word(6), None);
-        assert_eq!(fallback.report_word(13), Some(8));
-
-        fallback.playback_base = fallback.word;
-        assert_eq!(&fallback.text[fallback.word..], "and link apple");
-        assert_eq!(fallback.report_word(0), Some(8));
-        assert_eq!(fallback.report_word(4), Some(12));
-        assert_eq!(fallback.report_word(9), Some(12));
-
-        let blank = SpokenFallback::new(
-            "",
-            &[SoundCueAt {
-                cue: SoundCue::Blank,
-                offset: 0,
-            }],
-        );
-        assert_eq!(blank.text, "blank");
-    }
 
     #[test]
     fn resume_suffix_starts_at_the_reported_utf8_word_boundary() {
