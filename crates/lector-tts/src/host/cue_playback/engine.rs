@@ -24,14 +24,13 @@ use objc2_avf_audio::{
 use crate::Error;
 
 const MAX_NODE_FORMATS: usize = 4;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) struct CueEngine {
     engine: Retained<AVAudioEngine>,
     nodes: RefCell<VecDeque<(PcmFormat, Retained<AVAudioPlayerNode>)>>,
-    last_request: Cell<Instant>,
     failed_start: Cell<Option<Instant>>,
-    in_use: Rc<Cell<bool>>,
+    idle_since: Rc<Cell<Option<Instant>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -52,14 +51,12 @@ impl CueEngine {
         Self {
             engine,
             nodes: RefCell::new(VecDeque::new()),
-            last_request: Cell::new(Instant::now()),
             failed_start: Cell::new(None),
-            in_use: Rc::new(Cell::new(false)),
+            idle_since: Rc::new(Cell::new(Some(Instant::now()))),
         }
     }
 
     fn start(&self) -> Result<(), Error> {
-        self.last_request.set(Instant::now());
         if !unsafe { self.engine.isRunning() } {
             if self
                 .failed_start
@@ -78,8 +75,8 @@ impl CueEngine {
     }
 
     pub(super) fn idle_timeout(&self) -> Option<Duration> {
-        (!self.in_use.get() && unsafe { self.engine.isRunning() })
-            .then(|| IDLE_TIMEOUT.saturating_sub(self.last_request.get().elapsed()))
+        let since = self.idle_since.get()?;
+        unsafe { self.engine.isRunning() }.then(|| IDLE_TIMEOUT.saturating_sub(since.elapsed()))
     }
 
     pub(super) fn idle(&self) {
@@ -123,7 +120,7 @@ impl CueEngine {
         clip: &mut Clip,
         volume: f32,
     ) -> Result<NodePlayback, Error> {
-        if self.in_use.get() {
+        if self.idle_since.get().is_none() {
             return Err(Error::OperationFailed("use occupied cue output engine"));
         }
         // Verify the output on every playback. Explicit unity routing to
@@ -147,7 +144,7 @@ impl CueEngine {
     }
 
     pub(super) fn play(&self, clip: &Clip, volume: f32) -> Result<NodePlayback, Error> {
-        if self.in_use.get() {
+        if self.idle_since.get().is_none() {
             return Err(Error::OperationFailed("use occupied cue output engine"));
         }
         let node = self.node_for(clip);
@@ -166,9 +163,9 @@ impl CueEngine {
             );
             node.play();
         }
-        self.in_use.set(true);
+        self.idle_since.set(None);
         Ok(NodePlayback {
-            in_use: Rc::clone(&self.in_use),
+            idle_since: Rc::clone(&self.idle_since),
             engine: self.engine.clone(),
             node,
             done,
@@ -327,7 +324,7 @@ impl Clip {
 }
 
 pub(super) struct NodePlayback {
-    in_use: Rc<Cell<bool>>,
+    idle_since: Rc<Cell<Option<Instant>>>,
     engine: Retained<AVAudioEngine>,
     node: Retained<AVAudioPlayerNode>,
     done: Arc<AtomicBool>,
@@ -375,7 +372,7 @@ impl Drop for NodePlayback {
     fn drop(&mut self) {
         // Clear this buffer and reset the node timeline while the graph runs.
         unsafe { self.node.stop() };
-        self.in_use.set(false);
+        self.idle_since.set(Some(Instant::now()));
     }
 }
 
