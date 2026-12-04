@@ -438,7 +438,7 @@ impl App {
                 scene,
                 damage,
             },
-            self.clock.now_ms(),
+            &*self.clock,
             self.log_enabled,
         )?;
         if outcome.prune_retired_accessibility_views {

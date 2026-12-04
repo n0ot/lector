@@ -860,17 +860,16 @@ impl App {
         term_out: &mut dyn Write,
         force: bool,
     ) -> Result<DrainReport> {
-        let now_ms = self.clock.now_ms();
         let outcome = self.presentation.drain_scheduled_output(
             &mut self.view_stack,
             &mut self.tmux,
-            now_ms,
+            self.clock.now_ms(),
             force,
             self.log_enabled,
             term_out,
         )?;
         if let Some(context) = outcome.rebase_stabilization_context {
-            self.rebase_stabilization_burst_deadline(context, now_ms);
+            self.rebase_stabilization_burst_deadline(context, self.clock.now_ms());
             self.log_latency_stage("synchronization-timeout-presented", || {
                 format!("view_id={}", context.view_id.0)
             });

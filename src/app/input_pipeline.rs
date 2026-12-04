@@ -104,6 +104,17 @@ impl InputPipeline {
     }
 
     #[must_use]
+    pub(super) fn has_pending_input(&self) -> bool {
+        !self.pending_input.is_empty()
+    }
+
+    pub(super) fn refresh_pending_input_timestamp(&mut self, now_ms: u128) {
+        if !self.pending_input.is_empty() {
+            self.pending_input_last_at = Some(now_ms);
+        }
+    }
+
+    #[must_use]
     pub(super) fn is_in_physical_paste(&self) -> bool {
         self.physical_paste.is_some()
     }
@@ -451,11 +462,15 @@ mod tests {
         let payload_len = MAX_PENDING_TERMINAL_INPUT_BYTES - 10;
         let mut burst = Vec::with_capacity(payload_len);
         burst.extend_from_slice(b"\x1B]0;");
-        // Include standalone ESC bytes (including consecutive ESCs) that are
-        // not followed by `\` to verify incremental cursor backtracking stays
-        // O(1) per byte and preserves exact ST termination.
+        // Include standalone ESC bytes and consecutive ESC pairs that are not
+        // followed by `\` to verify incremental cursor backtracking stays O(1)
+        // per byte and preserves exact ST termination.
         for index in 4..payload_len - 2 {
-            burst.push(if index % 97 == 0 { b'\x1B' } else { b'a' });
+            burst.push(if matches!(index % 97, 0 | 1) {
+                b'\x1B'
+            } else {
+                b'a'
+            });
         }
         burst.push(b'\x1B');
         burst.push(b'a');
@@ -490,8 +505,14 @@ mod tests {
         );
         assert_eq!(pipeline.pending_input_len(), burst.len());
 
-        // Completing the OSC with ST (`ESC \`) across a split boundary must
-        // emit the exact accumulated sequence and reset cursor state.
+        // Completing the OSC with consecutive ESC followed by ST (`ESC ESC \`)
+        // across split boundaries must keep cursor on the second ESC and then
+        // emit the exact accumulated sequence.
+        pipeline.push_pending_byte(b'\x1B', 101, 30);
+        assert!(matches!(
+            pipeline.next_pending_step(),
+            PendingInputStep::NeedMoreBytes
+        ));
         pipeline.push_pending_byte(b'\x1B', 101, 30);
         assert!(matches!(
             pipeline.next_pending_step(),
@@ -500,9 +521,9 @@ mod tests {
         pipeline.push_pending_byte(b'\\', 101, 30);
         match pipeline.next_pending_step() {
             PendingInputStep::Raw { raw, .. } => {
-                assert_eq!(raw.len(), burst.len() + 2);
+                assert_eq!(raw.len(), burst.len() + 3);
                 assert!(raw.starts_with(b"\x1B]0;"));
-                assert!(raw.ends_with(b"\x1B\\"));
+                assert!(raw.ends_with(b"\x1B\x1B\\"));
             }
             _ => panic!("expected completed OSC raw sequence"),
         }

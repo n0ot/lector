@@ -288,19 +288,13 @@ impl App {
             match self.terminal_effect_policy.disposition(event) {
                 crate::terminal_protocol::EffectDisposition::LocalClipboard => {
                     self.accept_application_clipboard_write(sr, event)?;
-                    self.presentation.enqueue_terminal_effect(
-                        ROOT_SOURCE,
-                        event.clone(),
-                        effect_time,
-                    );
+                    self.presentation
+                        .enqueue_terminal_effect(ROOT_SOURCE, event, effect_time);
                 }
                 crate::terminal_protocol::EffectDisposition::Model => {
                     if matches!(event, crate::terminal::TerminalEvent::ProgressReport { .. }) {
-                        self.presentation.enqueue_terminal_effect(
-                            ROOT_SOURCE,
-                            event.clone(),
-                            effect_time,
-                        );
+                        self.presentation
+                            .enqueue_terminal_effect(ROOT_SOURCE, event, effect_time);
                     }
                 }
                 crate::terminal_protocol::EffectDisposition::Internal

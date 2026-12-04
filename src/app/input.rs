@@ -14,8 +14,7 @@ enum ResolvedKeyBinding {
         is_speech_control: bool,
         preempts_tmux_prefix: bool,
     },
-    LuaHelp(String),
-    Lua(crate::lua::automation::Invocation),
+    Lua,
 }
 
 impl App {
@@ -48,6 +47,7 @@ impl App {
     ) -> Result<()> {
         let prior_confirmation = self.active_paste_confirmation();
         let mut cached_now_ms = None;
+        let mut pushed_pending_byte = false;
         for &byte in input {
             if self.input.is_in_physical_paste() {
                 if let Some(paste_result) = self.input.push_physical_paste_byte(byte) {
@@ -67,6 +67,7 @@ impl App {
             let now_ms = *cached_now_ms.get_or_insert_with(|| self.clock.now_ms());
             let timeout_ms = u128::from(sr.legacy_escape_timeout_ms());
             self.input.push_pending_byte(byte, now_ms, timeout_ms);
+            pushed_pending_byte = true;
 
             if self.parse_pending_input(sr, pty_out, term_out)? {
                 cached_now_ms = None;
@@ -84,6 +85,12 @@ impl App {
                 ));
                 self.handle_raw_bytes(sr, &raw, pty_out, term_out)?;
             }
+        }
+        if pushed_pending_byte && self.input.has_pending_input() {
+            // Refresh the escape timer after the whole batch finishes so read
+            // processing time cannot starve an incomplete trailing prefix.
+            self.input
+                .refresh_pending_input_timestamp(self.clock.now_ms());
         }
         Ok(())
     }
@@ -277,7 +284,7 @@ impl App {
 
         let mut binding_buf = [0u8; 64];
         let binding_name = format_key_event_binding_name(key_event, &mut binding_buf);
-        let resolved = self.resolve_key_binding(sr, binding_name)?;
+        let resolved = self.resolve_key_binding(sr, binding_name);
         let (is_speech_control_command, preempts_tmux_prefix) = match &resolved {
             Some(ResolvedKeyBinding::Builtin {
                 is_speech_control,
@@ -364,12 +371,9 @@ impl App {
         &self,
         sr: &ScreenReader,
         binding_name: Option<&str>,
-    ) -> Result<Option<ResolvedKeyBinding>> {
-        let Some(binding) =
-            binding_name.and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))
-        else {
-            return Ok(None);
-        };
+    ) -> Option<ResolvedKeyBinding> {
+        let binding = binding_name
+            .and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))?;
         match binding {
             Binding::Builtin(action) => {
                 let action = *action;
@@ -382,7 +386,7 @@ impl App {
                             | commands::Action::ToggleApplicationAccessibility
                     )
                 {
-                    return Ok(None);
+                    return None;
                 }
                 let is_speech_control = matches!(
                     action,
@@ -400,19 +404,13 @@ impl App {
                         | commands::Action::DetachTmuxConnection
                         | commands::Action::ForceAbandonTmuxGateway
                 );
-                Ok(Some(ResolvedKeyBinding::Builtin {
+                Some(ResolvedKeyBinding::Builtin {
                     action,
                     is_speech_control,
                     preempts_tmux_prefix,
-                }))
+                })
             }
-            Binding::Lua(lua_binding) => {
-                if sr.help_mode() {
-                    Ok(Some(ResolvedKeyBinding::LuaHelp(lua_binding.help.clone())))
-                } else {
-                    Ok(Some(ResolvedKeyBinding::Lua(lua_binding.start()?)))
-                }
-            }
+            Binding::Lua(_) => Some(ResolvedKeyBinding::Lua),
         }
     }
 
@@ -443,37 +441,33 @@ impl App {
             return self.dispatch_key_to_view(sr, ctx.key, ctx.raw, pty_out, term_out);
         };
 
-        if sr.help_mode() {
-            match &resolved {
-                ResolvedKeyBinding::Builtin {
-                    action: commands::Action::ToggleHelp,
-                    ..
-                } => {}
-                ResolvedKeyBinding::Builtin { action, .. } => {
+        match resolved {
+            ResolvedKeyBinding::Builtin { action, .. } => {
+                if sr.help_mode() && !matches!(action, commands::Action::ToggleHelp) {
                     sr.speak(action.help_text(), false)?;
                     self.input.mark_key_consumed(ctx.key_id);
                     return Ok(());
                 }
-                ResolvedKeyBinding::LuaHelp(help) => {
-                    sr.speak(help, false)?;
+                self.execute_builtin_binding(sr, ctx, action, pty_out, term_out)
+            }
+            ResolvedKeyBinding::Lua => {
+                let Some(Binding::Lua(lua_binding)) = binding_name
+                    .and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))
+                else {
+                    unreachable!("resolved Lua binding must remain mapped in current mode");
+                };
+                if sr.help_mode() {
+                    let help = lua_binding.help.to_owned();
+                    sr.speak(&help, false)?;
                     self.input.mark_key_consumed(ctx.key_id);
                     return Ok(());
                 }
-                ResolvedKeyBinding::Lua(_) => unreachable!("help mode never starts Lua bindings"),
-            }
-        }
-
-        match resolved {
-            ResolvedKeyBinding::Builtin { action, .. } => {
-                self.execute_builtin_binding(sr, ctx, action, pty_out, term_out)
-            }
-            ResolvedKeyBinding::Lua(invocation) => {
                 let mode_before = sr.input_mode();
+                let invocation = lua_binding.start()?;
                 self.start_lua_invocation(sr, invocation, pty_out, term_out)?;
                 self.input.mark_key_consumed(ctx.key_id);
                 self.sync_table_setup_layer(mode_before, sr, term_out)
             }
-            ResolvedKeyBinding::LuaHelp(_) => unreachable!("help mode returned early"),
         }
     }
 

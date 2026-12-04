@@ -308,11 +308,11 @@ impl PresentationCoordinator {
     pub(super) fn enqueue_terminal_effect(
         &mut self,
         source: SurfaceId,
-        event: crate::terminal::TerminalEvent,
+        event: &crate::terminal::TerminalEvent,
         now_ms: u128,
     ) {
         if let Some(scheduler) = &mut self.output_scheduler {
-            scheduler.enqueue_terminal_effect(source, event, now_ms);
+            scheduler.enqueue_terminal_effect(source, event.clone(), now_ms);
         }
     }
 
@@ -713,7 +713,7 @@ impl PresentationCoordinator {
         view_stack: &mut views::ViewStack,
         term_out: &mut dyn Write,
         request: RenderSceneRequest,
-        now_ms: u128,
+        clock: &dyn Clock,
         log_enabled: bool,
     ) -> Result<RenderPreparedOutcome> {
         let RenderSceneRequest {
@@ -788,10 +788,15 @@ impl PresentationCoordinator {
                     Some(PresentedLocation::Terminal { view_id, .. }) => Some(*view_id),
                     _ => None,
                 };
-                scheduler.enqueue_terminal_effect_for_view(ROOT_SOURCE, effect, title_view, now_ms);
+                scheduler.enqueue_terminal_effect_for_view(
+                    ROOT_SOURCE,
+                    effect,
+                    title_view,
+                    clock.now_ms(),
+                );
             }
             if let Some(effect) = working_directory_effect {
-                scheduler.enqueue_terminal_effect(ROOT_SOURCE, effect, now_ms);
+                scheduler.enqueue_terminal_effect(ROOT_SOURCE, effect, clock.now_ms());
             }
             // Aggregate every currently presented terminal surface. One tmux
             // pane's ordinary update must not release another visible pane's
@@ -801,11 +806,11 @@ impl PresentationCoordinator {
                 presented_application_synchronized,
                 synchronization.opened,
                 synchronization.activity,
-                now_ms,
+                clock.now_ms(),
             );
             scheduler.set_application_synchronization_bypassed(compositor_bypass_requested);
             let render_outcome =
-                scheduler.enqueue_render_with_accessibility(batch, accessibility, now_ms);
+                scheduler.enqueue_render_with_accessibility(batch, accessibility, clock.now_ms());
             let accepted_bypass_generation = (render_outcome
                 != crate::output_scheduler::EnqueueOutcome::DroppedForCapacity
                 && compositor_bypass_requested
@@ -814,7 +819,7 @@ impl PresentationCoordinator {
                 .flatten();
             let capacity_will_drain = scheduler.pending_bytes() != 0 || scheduler.has_render_work();
             if render_outcome != crate::output_scheduler::EnqueueOutcome::DroppedForCapacity {
-                scheduler.enqueue_bell(bell_count, now_ms);
+                scheduler.enqueue_bell(bell_count, clock.now_ms());
             }
             if render_outcome == crate::output_scheduler::EnqueueOutcome::DroppedForCapacity {
                 self.scene_renderer.invalidate();
