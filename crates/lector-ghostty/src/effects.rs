@@ -527,7 +527,7 @@ extern "C" fn effect_unknown_sequence(
 }
 
 pub(crate) fn register_effects(
-    terminal: &TerminalHandle,
+    terminal: &mut TerminalHandle,
     sink: &mut EffectSink,
 ) -> Result<(), Error> {
     terminal.set_option(

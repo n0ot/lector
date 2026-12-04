@@ -4,13 +4,10 @@ use crate::Error;
 use crate::effects::{EffectSink, register_effects};
 use crate::ffi;
 use crate::handles::{
-    KittyPlacementIteratorHandle, RenderStateHandle, RowCellsHandle, RowIteratorHandle,
-    SnapshotDecoderHandle, TerminalHandle, TrackedGridRef, cell_query, continuation_bytes,
-    grid_ref_grapheme, grid_ref_query_row, kitty_graphics_image, kitty_image_pixels,
-    kitty_image_query, kitty_placement_query, normalize_cell_style, normalize_style,
-    read_grid_cell, read_modes, render_query, render_query_into, row_cell_grapheme, row_cell_style,
-    row_cells_query, row_iterator_query, row_iterator_query_into, row_query, snapshot_bytes,
-    terminal_grid_ref, terminal_has_continuation, terminal_query, terminal_string,
+    KittyPlacementIteratorHandle, RenderRowCursor, RenderStateHandle, RowCellsHandle,
+    RowIteratorHandle, SnapshotDecoderHandle, TerminalHandle, TrackedGridRef, cell_query,
+    continuation_bytes, normalize_cell_style, normalize_style, read_modes, render_query, row_query,
+    snapshot_bytes, terminal_has_continuation, terminal_query, terminal_string,
 };
 use crate::observer::{
     ShellPhase, StreamObserver, UNBROKERED_MODE_COLOR_SCHEME_UPDATES,
@@ -147,7 +144,7 @@ impl Terminal {
         // Keep callback userdata alive until after the terminal even if a
         // later constructor step fails and local variables unwind.
         let mut effect_sink = Box::new(EffectSink::new(profile, ProgressSnapshot::default()));
-        let terminal = TerminalHandle::new(rows, cols)?;
+        let mut terminal = TerminalHandle::new(rows, cols)?;
         // Ghostty prunes complete pages when its physical line limit is
         // crossed. Keep one logical window of line headroom so a page prune
         // cannot undershoot Lector's requested window; the byte limit is
@@ -162,7 +159,7 @@ impl Terminal {
             ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
             (&KITTY_IMAGE_STORAGE_LIMIT_BYTES as *const u64).cast(),
         )?;
-        register_effects(&terminal, &mut effect_sink)?;
+        register_effects(&mut terminal, &mut effect_sink)?;
         let render_state = RenderStateHandle::new()?;
         let row_iterator = RowIteratorHandle::new()?;
         let row_cells = RowCellsHandle::new()?;
@@ -592,7 +589,7 @@ impl Terminal {
         // constructor unwinding always frees the terminal first.
         let mut effect_sink = Box::new(EffectSink::new(terminal_profile, progress));
         let decoder = SnapshotDecoderHandle::new(&bytes)?;
-        let terminal = decoder.decode()?;
+        let mut terminal = decoder.decode()?;
         drop(decoder);
 
         terminal.set_option(
@@ -603,7 +600,7 @@ impl Terminal {
             ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
             (&KITTY_IMAGE_STORAGE_LIMIT_BYTES as *const u64).cast(),
         )?;
-        register_effects(&terminal, &mut effect_sink)?;
+        register_effects(&mut terminal, &mut effect_sink)?;
         let render_state = RenderStateHandle::new()?;
         let row_iterator = RowIteratorHandle::new()?;
         let row_cells = RowCellsHandle::new()?;
@@ -694,26 +691,19 @@ impl Terminal {
     /// from the active screen. Every borrowed C handle is consumed before the
     /// method returns, so callers may retain the result across mutations.
     pub fn kitty_image_placements(&self) -> Result<Vec<KittyImagePlacementSnapshot>, Error> {
-        let graphics = terminal_query::<ffi::KittyGraphics>(
-            &self.terminal,
-            ffi::TERMINAL_DATA_KITTY_GRAPHICS,
-        )?;
-        if graphics.is_null() {
-            return Err(Error::NullHandle);
-        }
+        let graphics = self.terminal.kitty_graphics()?;
         let mut iterator = KittyPlacementIteratorHandle::new()?;
-        iterator.populate(graphics)?;
+        let mut cursor = graphics.placements(&mut iterator)?;
         let mut placements = Vec::new();
         let retained_images = self.kitty_image_cache.borrow();
         let mut current_images = BTreeMap::<u32, CachedKittyImage>::new();
-        while iterator.next() {
-            let image_id =
-                kitty_placement_query::<u32>(&iterator, ffi::KITTY_PLACEMENT_DATA_IMAGE_ID)?;
-            let image = kitty_graphics_image(graphics, image_id)?;
+        while cursor.next() {
+            let image_id = cursor.query::<u32>(ffi::KITTY_PLACEMENT_DATA_IMAGE_ID)?;
+            let image = graphics.image(image_id)?;
             let image_data = if let Some(current) = current_images.get(&image_id) {
                 current.clone()
             } else {
-                let Some(borrowed) = kitty_image_pixels(image, &self.terminal)? else {
+                let Some(borrowed) = image.pixels()? else {
                     // A placement may exist before all image pixels arrive.
                     continue;
                 };
@@ -728,33 +718,27 @@ impl Terminal {
                 current_images.insert(image_id, current.clone());
                 current
             };
-            let format = match kitty_image_query::<ffi::KittyImageFormat>(
-                image,
-                ffi::KITTY_IMAGE_DATA_FORMAT,
-            )? {
+            let format = match image.query::<ffi::KittyImageFormat>(ffi::KITTY_IMAGE_DATA_FORMAT)? {
                 ffi::KITTY_IMAGE_FORMAT_RGB => KittyImageFormatSnapshot::Rgb,
                 ffi::KITTY_IMAGE_FORMAT_RGBA => KittyImageFormatSnapshot::Rgba,
                 ffi::KITTY_IMAGE_FORMAT_GRAY_ALPHA => KittyImageFormatSnapshot::GrayAlpha,
                 ffi::KITTY_IMAGE_FORMAT_GRAY => KittyImageFormatSnapshot::Gray,
                 _ => return Err(Error::InvalidValue),
             };
-            let render = iterator.render_info(image, &self.terminal)?;
+            let render = cursor.render_info(&image)?;
             placements.push(KittyImagePlacementSnapshot {
                 image_id,
-                placement_id: kitty_placement_query(
-                    &iterator,
-                    ffi::KITTY_PLACEMENT_DATA_PLACEMENT_ID,
-                )?,
-                image_number: kitty_image_query(image, ffi::KITTY_IMAGE_DATA_NUMBER)?,
-                pixel_width: kitty_image_query(image, ffi::KITTY_IMAGE_DATA_WIDTH)?,
-                pixel_height: kitty_image_query(image, ffi::KITTY_IMAGE_DATA_HEIGHT)?,
+                placement_id: cursor.query(ffi::KITTY_PLACEMENT_DATA_PLACEMENT_ID)?,
+                image_number: image.query(ffi::KITTY_IMAGE_DATA_NUMBER)?,
+                pixel_width: image.query(ffi::KITTY_IMAGE_DATA_WIDTH)?,
+                pixel_height: image.query(ffi::KITTY_IMAGE_DATA_HEIGHT)?,
                 rendered_pixel_width: render.pixel_width,
                 rendered_pixel_height: render.pixel_height,
                 format,
                 data: Arc::clone(&image_data.data),
                 data_digest: image_data.data_digest,
-                x_offset: kitty_placement_query(&iterator, ffi::KITTY_PLACEMENT_DATA_X_OFFSET)?,
-                y_offset: kitty_placement_query(&iterator, ffi::KITTY_PLACEMENT_DATA_Y_OFFSET)?,
+                x_offset: cursor.query(ffi::KITTY_PLACEMENT_DATA_X_OFFSET)?,
+                y_offset: cursor.query(ffi::KITTY_PLACEMENT_DATA_Y_OFFSET)?,
                 viewport_col: render.viewport_col,
                 viewport_row: render.viewport_row,
                 grid_cols: render.grid_cols,
@@ -763,11 +747,8 @@ impl Terminal {
                 source_y: render.source_y,
                 source_width: render.source_width,
                 source_height: render.source_height,
-                z_index: kitty_placement_query(&iterator, ffi::KITTY_PLACEMENT_DATA_Z)?,
-                virtual_placement: kitty_placement_query(
-                    &iterator,
-                    ffi::KITTY_PLACEMENT_DATA_IS_VIRTUAL,
-                )?,
+                z_index: cursor.query(ffi::KITTY_PLACEMENT_DATA_Z)?,
+                virtual_placement: cursor.query(ffi::KITTY_PLACEMENT_DATA_IS_VIRTUAL)?,
                 visible: render.viewport_visible,
             });
         }
@@ -787,7 +768,7 @@ impl Terminal {
         self.terminal.vt_write(bytes);
     }
 
-    fn enforce_unbrokered_private_modes(&self, modes: u8) -> Result<(), Error> {
+    fn enforce_unbrokered_private_modes(&mut self, modes: u8) -> Result<(), Error> {
         for (flag, mode) in [
             (UNBROKERED_MODE_URXVT_MOUSE, ffi::MODE_URXVT_MOUSE),
             (UNBROKERED_MODE_SGR_PIXEL_MOUSE, ffi::MODE_SGR_PIXEL_MOUSE),
@@ -926,13 +907,12 @@ impl Terminal {
             let last = if row == end.0 { end.1 } else { cols };
             for col in first..last {
                 let text = if row < history {
-                    let reference = terminal_grid_ref(
-                        &self.terminal,
+                    let reference = self.terminal.grid_ref(
                         ffi::POINT_TAG_HISTORY,
                         col,
                         u32::try_from(row).map_err(|_| Error::LimitExceeded)?,
                     )?;
-                    grid_ref_grapheme(&reference)?
+                    reference.grapheme()?
                 } else {
                     Cow::Borrowed(
                         self.snapshot.rows[row - history].cells[usize::from(col)].contents(),
@@ -1093,16 +1073,6 @@ impl Terminal {
         )?;
         let rows = render_query::<u16>(&self.render_state, ffi::RENDER_STATE_DATA_ROWS)?;
         let cols = render_query::<u16>(&self.render_state, ffi::RENDER_STATE_DATA_COLS)?;
-        let mut iterator = self.row_iterator.as_ptr();
-        render_query_into(
-            &self.render_state,
-            ffi::RENDER_STATE_DATA_ROW_ITERATOR,
-            &mut iterator,
-        )?;
-        if iterator != self.row_iterator.as_ptr() {
-            return Err(Error::InvalidValue);
-        }
-
         let mut can_reuse_rows = global_dirty != ffi::RENDER_STATE_DIRTY_FULL
             && self.snapshot.rows.len() == usize::from(rows)
             && self
@@ -1115,55 +1085,58 @@ impl Terminal {
         let mut normalized_rows = Vec::with_capacity(usize::from(rows));
         let mut replacement_rows = Vec::new();
         let mut dirty_ranges = Vec::new();
+        let mut ctx = ViewportReadContext {
+            terminal: &self.terminal,
+            row_cells: &mut self.row_cells,
+            pool: &mut pool,
+            #[cfg(test)]
+            force_general_row_reads: self.force_general_row_reads,
+            #[cfg(test)]
+            snapshot_row_reads: &mut self.snapshot_row_reads,
+            #[cfg(test)]
+            snapshot_row_decodes: &mut self.snapshot_row_decodes,
+        };
+        let mut cursor = self.render_state.row_cursor(&mut self.row_iterator)?;
         for row in 0..rows {
-            if !self.row_iterator.next() {
+            if !cursor.next() {
                 return Err(Error::NoValue);
             }
-            let dirty =
-                row_iterator_query::<bool>(&self.row_iterator, ffi::RENDER_STATE_ROW_DATA_DIRTY)?;
+            let dirty = cursor.query::<bool>(ffi::RENDER_STATE_ROW_DATA_DIRTY)?;
             if dirty {
                 append_dirty_row(&mut dirty_ranges, row);
             }
             let index = usize::from(row);
             if can_reuse_rows {
                 if dirty {
-                    let snapshot_row = self.read_viewport_row(row, cols, &mut pool)?;
+                    let snapshot_row = Self::read_viewport_row(&cursor, &mut ctx, row, cols)?;
                     replacement_rows.push((index, snapshot_row));
                 }
             } else {
-                let snapshot_row = self.read_viewport_row(row, cols, &mut pool)?;
+                let snapshot_row = Self::read_viewport_row(&cursor, &mut ctx, row, cols)?;
                 normalized_rows.push(snapshot_row);
             }
-            self.row_iterator.set_dirty(false)?;
+            cursor.set_dirty(false)?;
         }
         // Detect an ABI or iteration contract change rather than silently
         // truncating a viewport.
-        if self.row_iterator.next() {
+        if cursor.next() {
             return Err(Error::InvalidValue);
         }
         if global_dirty == ffi::RENDER_STATE_DIRTY_PARTIAL && dirty_ranges.is_empty() {
             // A partial frame without row flags violates Ghostty's two-layer
             // contract. Re-read the full viewport so the safe full-damage
             // interpretation below also has an authoritative snapshot.
-            let mut iterator = self.row_iterator.as_ptr();
-            render_query_into(
-                &self.render_state,
-                ffi::RENDER_STATE_DATA_ROW_ITERATOR,
-                &mut iterator,
-            )?;
-            if iterator != self.row_iterator.as_ptr() {
-                return Err(Error::InvalidValue);
-            }
+            let mut cursor = self.render_state.row_cursor(&mut self.row_iterator)?;
             can_reuse_rows = false;
             normalized_rows.clear();
             for row in 0..rows {
-                if !self.row_iterator.next() {
+                if !cursor.next() {
                     return Err(Error::NoValue);
                 }
-                let snapshot_row = self.read_viewport_row(row, cols, &mut pool)?;
+                let snapshot_row = Self::read_viewport_row(&cursor, &mut ctx, row, cols)?;
                 normalized_rows.push(snapshot_row);
             }
-            if self.row_iterator.next() {
+            if cursor.next() {
                 return Err(Error::InvalidValue);
             }
         }
@@ -1260,16 +1233,15 @@ impl Terminal {
     /// refresh, or is decoded from the raw values alone. Every other row, and
     /// any raw value this path does not recognize, uses the general reader.
     fn read_viewport_row(
-        &mut self,
+        cursor: &RenderRowCursor<'_>,
+        ctx: &mut ViewportReadContext<'_>,
         row: u16,
         cols: u16,
-        pool: &mut PlainRowPool,
     ) -> Result<RowSnapshot, Error> {
-        let raw_row =
-            row_iterator_query::<ffi::Row>(&self.row_iterator, ffi::RENDER_STATE_ROW_DATA_RAW)?;
+        let raw_row = cursor.query::<ffi::Row>(ffi::RENDER_STATE_ROW_DATA_RAW)?;
         #[cfg(test)]
-        if self.force_general_row_reads {
-            return self.read_row_from_raw(row, cols, raw_row);
+        if ctx.force_general_row_reads {
+            return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
         }
         // The hyperlink flag may report false positives, which only send a
         // row to the general reader.
@@ -1277,55 +1249,46 @@ impl Terminal {
         if row_query::<bool>(raw_row, ffi::ROW_DATA_GRAPHEME)?
             || row_query::<bool>(raw_row, ffi::ROW_DATA_HYPERLINK)?
         {
-            pool.clear(index);
-            return self.read_row_from_raw(row, cols, raw_row);
+            ctx.pool.clear(index);
+            return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
         }
         // A styled row's cells also depend on each cell's resolved style. The
         // flag may report false positives, which only cost the style reads.
         let styled = row_query::<bool>(raw_row, ffi::ROW_DATA_STYLED)?;
         let wrapped = row_query::<bool>(raw_row, ffi::ROW_DATA_WRAP)?;
-        let Some(raw) = self.render_state.cells_raw(&self.row_iterator, cols)? else {
-            pool.clear(index);
-            return self.read_row_from_raw(row, cols, raw_row);
+        let Some(raw) = cursor.cells_raw(cols)? else {
+            ctx.pool.clear(index);
+            return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
         };
         let cells = if styled {
-            let Some(cells) = Self::read_styled_row_cells(
-                &self.row_iterator,
-                &mut self.row_cells,
-                raw,
-                index,
-                pool,
-                #[cfg(test)]
-                &mut self.snapshot_row_decodes,
-            )?
-            else {
-                pool.clear(index);
-                return self.read_row_from_raw(row, cols, raw_row);
+            let Some(cells) = Self::read_styled_row_cells(cursor, ctx, raw, index)? else {
+                ctx.pool.clear(index);
+                return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
             };
             cells
         } else {
-            let cells = if let Some(previous) = pool.find_plain(index, raw) {
+            let cells = if let Some(previous) = ctx.pool.find_plain(index, raw) {
                 previous
             } else {
                 // The row previously at this position usually differs in only
                 // a few columns (an edited line), and an identical raw cell in
                 // a plain row decodes identically.
-                let Some(cells) = decode_plain_cells(raw, pool.plain_entry(index))? else {
-                    pool.clear(index);
-                    return self.read_row_from_raw(row, cols, raw_row);
+                let Some(cells) = decode_plain_cells(raw, ctx.pool.plain_entry(index))? else {
+                    ctx.pool.clear(index);
+                    return Self::read_row_from_raw(cursor, ctx, row, cols, raw_row);
                 };
                 #[cfg(test)]
                 {
-                    self.snapshot_row_decodes = self.snapshot_row_decodes.saturating_add(1);
+                    *ctx.snapshot_row_decodes = ctx.snapshot_row_decodes.saturating_add(1);
                 }
                 Arc::new(cells)
             };
-            pool.set(index, raw, None, Arc::clone(&cells));
+            ctx.pool.set(index, raw, None, Arc::clone(&cells));
             cells
         };
         #[cfg(test)]
         {
-            self.snapshot_row_reads = self.snapshot_row_reads.saturating_add(1);
+            *ctx.snapshot_row_reads = ctx.snapshot_row_reads.saturating_add(1);
         }
         Ok(RowSnapshot { cells, wrapped })
     }
@@ -1333,73 +1296,60 @@ impl Terminal {
     /// Reads a styled row's cells, which also depend on each cell's resolved
     /// style. Returns `None` for any value the general reader must handle.
     fn read_styled_row_cells(
-        row_iterator: &RowIteratorHandle,
-        row_cells: &mut RowCellsHandle,
+        cursor: &RenderRowCursor<'_>,
+        ctx: &mut ViewportReadContext<'_>,
         raw: &[ffi::Cell],
         index: usize,
-        pool: &mut PlainRowPool,
-        #[cfg(test)] snapshot_row_decodes: &mut usize,
     ) -> Result<Option<Arc<Vec<CellSnapshot>>>, Error> {
-        let mut cells = row_cells.as_ptr();
-        row_iterator_query_into(row_iterator, ffi::RENDER_STATE_ROW_DATA_CELLS, &mut cells)?;
-        if cells != row_cells.as_ptr() {
-            return Err(Error::InvalidValue);
-        }
-        let mut styles = std::mem::take(&mut pool.scratch_styles);
+        let mut row_cells = cursor.row_cells(ctx.row_cells)?;
+        let mut styles = std::mem::take(&mut ctx.pool.scratch_styles);
         styles.clear();
         for _ in raw {
             if !row_cells.next() {
                 return Err(Error::NoValue);
             }
-            styles.push(normalize_style(row_cell_style(row_cells)?)?);
+            styles.push(normalize_style(row_cells.style()?)?);
         }
-        let cells = if let Some(previous) = pool.find_styled(index, raw, &styles) {
+        let cells = if let Some(previous) = ctx.pool.find_styled(index, raw, &styles) {
             Some(previous)
         } else {
-            let decoded = decode_styled_cells(raw, &styles, pool.styled_entry(index))?;
+            let decoded = decode_styled_cells(raw, &styles, ctx.pool.styled_entry(index))?;
             #[cfg(test)]
             if decoded.is_some() {
-                *snapshot_row_decodes = snapshot_row_decodes.saturating_add(1);
+                *ctx.snapshot_row_decodes = ctx.snapshot_row_decodes.saturating_add(1);
             }
             decoded.map(Arc::new)
         };
         if let Some(cells) = &cells {
-            pool.set(index, raw, Some(&styles), Arc::clone(cells));
+            ctx.pool.set(index, raw, Some(&styles), Arc::clone(cells));
         }
-        pool.scratch_styles = styles;
+        ctx.pool.scratch_styles = styles;
         Ok(cells)
     }
 
     fn read_row_from_raw(
-        &mut self,
+        cursor: &RenderRowCursor<'_>,
+        ctx: &mut ViewportReadContext<'_>,
         row: u16,
         cols: u16,
         raw_row: ffi::Row,
     ) -> Result<RowSnapshot, Error> {
         #[cfg(test)]
         {
-            self.snapshot_row_reads = self.snapshot_row_reads.saturating_add(1);
-            self.snapshot_row_decodes = self.snapshot_row_decodes.saturating_add(1);
+            *ctx.snapshot_row_reads = ctx.snapshot_row_reads.saturating_add(1);
+            *ctx.snapshot_row_decodes = ctx.snapshot_row_decodes.saturating_add(1);
         }
         let wrapped = row_query::<bool>(raw_row, ffi::ROW_DATA_WRAP)?;
-        let mut cells = self.row_cells.as_ptr();
-        row_iterator_query_into(
-            &self.row_iterator,
-            ffi::RENDER_STATE_ROW_DATA_CELLS,
-            &mut cells,
-        )?;
-        if cells != self.row_cells.as_ptr() {
-            return Err(Error::InvalidValue);
-        }
+        let mut row_cells = cursor.row_cells(ctx.row_cells)?;
 
         let mut normalized_cells = Vec::with_capacity(usize::from(cols));
         for col in 0..cols {
-            if !self.row_cells.next() {
+            if !row_cells.next() {
                 return Err(Error::NoValue);
             }
-            normalized_cells.push(self.read_cell(row, col)?);
+            normalized_cells.push(Self::read_cell(ctx.terminal, &row_cells, row, col)?);
         }
-        if self.row_cells.next() {
+        if row_cells.next() {
             return Err(Error::InvalidValue);
         }
         Ok(RowSnapshot {
@@ -1408,9 +1358,13 @@ impl Terminal {
         })
     }
 
-    fn read_cell(&self, row: u16, col: u16) -> Result<CellSnapshot, Error> {
-        let raw_cell =
-            row_cells_query::<ffi::Cell>(&self.row_cells, ffi::RENDER_STATE_ROW_CELLS_DATA_RAW)?;
+    fn read_cell(
+        terminal: &TerminalHandle,
+        row_cells: &crate::handles::RenderRowCells<'_, '_>,
+        row: u16,
+        col: u16,
+    ) -> Result<CellSnapshot, Error> {
+        let raw_cell = row_cells.query::<ffi::Cell>(ffi::RENDER_STATE_ROW_CELLS_DATA_RAW)?;
         let wide = cell_query::<ffi::CellWide>(raw_cell, ffi::CELL_DATA_WIDE)?;
         let (width, continuation) = match wide {
             ffi::CELL_WIDE_NARROW => (1, false),
@@ -1420,18 +1374,13 @@ impl Terminal {
             _ => return Err(Error::InvalidValue),
         };
         Ok(CellSnapshot {
-            grapheme: row_cell_grapheme(&self.row_cells)?,
+            grapheme: row_cells.grapheme()?,
             width,
             continuation,
-            style: normalize_cell_style(raw_cell, row_cell_style(&self.row_cells)?)?,
+            style: normalize_cell_style(raw_cell, row_cells.style()?)?,
             hyperlink: if cell_query(raw_cell, ffi::CELL_DATA_HAS_HYPERLINK)? {
-                let reference = terminal_grid_ref(
-                    &self.terminal,
-                    ffi::POINT_TAG_VIEWPORT,
-                    col,
-                    u32::from(row),
-                )?;
-                crate::handles::grid_ref_hyperlink(&reference)?
+                let reference = terminal.grid_ref(ffi::POINT_TAG_VIEWPORT, col, u32::from(row))?;
+                reference.hyperlink()?
             } else {
                 None
             },
@@ -1505,8 +1454,8 @@ impl Terminal {
         self.history_row_reads
             .set(self.history_row_reads.get().saturating_add(1));
         let row = u32::try_from(row).map_err(|_| Error::LimitExceeded)?;
-        let row_reference = terminal_grid_ref(&self.terminal, ffi::POINT_TAG_HISTORY, 0, row)?;
-        let raw_row = grid_ref_query_row(&row_reference)?;
+        let row_reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, 0, row)?;
+        let raw_row = row_reference.query_row()?;
         let wrapped = row_query::<bool>(raw_row, ffi::ROW_DATA_WRAP)?;
         #[cfg(test)]
         let plain_path = !self.force_general_row_reads;
@@ -1519,9 +1468,8 @@ impl Terminal {
         {
             raw.clear();
             for col in 0..cols {
-                let reference =
-                    terminal_grid_ref(&self.terminal, ffi::POINT_TAG_HISTORY, col, row)?;
-                raw.push(crate::handles::grid_ref_query_cell(&reference)?);
+                let reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, col, row)?;
+                raw.push(reference.query_cell()?);
             }
             if let Some(cells) = decode_plain_cells(raw, None)? {
                 return Ok(RowSnapshot {
@@ -1532,14 +1480,26 @@ impl Terminal {
         }
         let mut cells = Vec::with_capacity(usize::from(cols));
         for col in 0..cols {
-            let reference = terminal_grid_ref(&self.terminal, ffi::POINT_TAG_HISTORY, col, row)?;
-            cells.push(read_grid_cell(&reference)?);
+            let reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, col, row)?;
+            cells.push(reference.read_cell()?);
         }
         Ok(RowSnapshot {
             cells: Arc::new(cells),
             wrapped,
         })
     }
+}
+
+struct ViewportReadContext<'a> {
+    terminal: &'a TerminalHandle,
+    row_cells: &'a mut RowCellsHandle,
+    pool: &'a mut PlainRowPool,
+    #[cfg(test)]
+    force_general_row_reads: bool,
+    #[cfg(test)]
+    snapshot_row_reads: &'a mut usize,
+    #[cfg(test)]
+    snapshot_row_decodes: &'a mut usize,
 }
 
 fn stable_digest(bytes: &[u8]) -> u64 {

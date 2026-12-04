@@ -35,15 +35,15 @@ impl TerminalHandle {
         NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn as_ptr(&self) -> ffi::Terminal {
+    fn as_ptr(&self) -> ffi::Terminal {
         self.0.as_ptr()
     }
 
-    pub(crate) fn from_raw(handle: ffi::Terminal) -> Result<Self, Error> {
+    fn from_raw(handle: ffi::Terminal) -> Result<Self, Error> {
         NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn set_scrollback_capacity(&self, capacity: usize) -> Result<(), Error> {
+    pub(crate) fn set_scrollback_capacity(&mut self, capacity: usize) -> Result<(), Error> {
         // The C terminal starts with Ghostty's small byte limit. It can prune
         // a complete page long before the independent line limit, leaving
         // fewer rows than Lector's contract. Remove it and bound retention by
@@ -70,7 +70,7 @@ impl TerminalHandle {
     }
 
     pub(crate) fn set_option(
-        &self,
+        &mut self,
         option: ffi::TerminalOption,
         value: *const c_void,
     ) -> Result<(), Error> {
@@ -81,7 +81,7 @@ impl TerminalHandle {
         result_from_code(unsafe { ffi::ghostty_terminal_set(self.as_ptr(), option, value) })
     }
 
-    pub(crate) fn set_mode(&self, mode: ffi::Mode, value: bool) -> Result<(), Error> {
+    pub(crate) fn set_mode(&mut self, mode: ffi::Mode, value: bool) -> Result<(), Error> {
         let config = ffi::TerminalModeConfig { mode, value };
         self.set_option(
             ffi::TERMINAL_OPT_MODE,
@@ -90,7 +90,7 @@ impl TerminalHandle {
     }
 
     pub(crate) fn resize(
-        &self,
+        &mut self,
         cols: u16,
         rows: u16,
         cell_width_px: u32,
@@ -104,7 +104,7 @@ impl TerminalHandle {
         result_from_code(result)
     }
 
-    pub(crate) fn reset(&self) {
+    pub(crate) fn reset(&mut self) {
         // SAFETY: the terminal handle is valid.
         unsafe { ffi::ghostty_terminal_reset(self.as_ptr()) };
     }
@@ -141,12 +141,177 @@ impl TerminalHandle {
             _thread_bound: PhantomData,
         })
     }
+
+    pub(crate) fn kitty_graphics(&self) -> Result<KittyGraphicsRef<'_>, Error> {
+        let graphics =
+            terminal_query::<ffi::KittyGraphics>(self, ffi::TERMINAL_DATA_KITTY_GRAPHICS)?;
+        if graphics.is_null() {
+            return Err(Error::NullHandle);
+        }
+        Ok(KittyGraphicsRef {
+            terminal: self,
+            graphics,
+        })
+    }
+
+    pub(crate) fn grid_ref(
+        &self,
+        tag: ffi::PointTag,
+        col: u16,
+        row: u32,
+    ) -> Result<GridRef<'_>, Error> {
+        let point = ffi::Point::coordinate(tag, col, row);
+        let mut reference = ffi::GridRef {
+            node: std::ptr::null_mut(),
+            x: 0,
+            y: 0,
+        };
+        // SAFETY: the terminal and output are valid. Callers use a documented
+        // coordinate space and the returned `GridRef<'_>` borrows `&self` so
+        // no terminal mutation can occur while it is live.
+        result_from_code(unsafe {
+            ffi::ghostty_terminal_grid_ref(self.as_ptr(), point, &mut reference)
+        })?;
+        if reference.node.is_null() {
+            return Err(Error::NullHandle);
+        }
+        Ok(GridRef {
+            _terminal: PhantomData,
+            raw: reference,
+        })
+    }
 }
 
 impl Drop for TerminalHandle {
     fn drop(&mut self) {
         // SAFETY: this handle was created successfully and is owned here.
         unsafe { ffi::ghostty_terminal_free(self.as_ptr()) };
+    }
+}
+
+pub(crate) struct KittyGraphicsRef<'a> {
+    terminal: &'a TerminalHandle,
+    graphics: ffi::KittyGraphics,
+}
+
+impl<'a> KittyGraphicsRef<'a> {
+    pub(crate) fn placements<'b>(
+        &'b self,
+        iterator: &'b mut KittyPlacementIteratorHandle,
+    ) -> Result<KittyPlacementCursor<'b, 'a>, Error> {
+        iterator.populate(self.graphics)?;
+        Ok(KittyPlacementCursor {
+            graphics: self,
+            iterator,
+        })
+    }
+
+    pub(crate) fn image(&self, image_id: u32) -> Result<KittyGraphicsImageRef<'a>, Error> {
+        // SAFETY: the graphics handle remains valid while the borrowed
+        // `TerminalHandle` is immutable. A null result means the placement is
+        // malformed.
+        let image = unsafe { ffi::ghostty_kitty_graphics_image(self.graphics, image_id) };
+        if image.is_null() {
+            Err(Error::NullHandle)
+        } else {
+            Ok(KittyGraphicsImageRef {
+                terminal: self.terminal,
+                image,
+            })
+        }
+    }
+}
+
+pub(crate) struct KittyGraphicsImageRef<'a> {
+    terminal: &'a TerminalHandle,
+    image: ffi::KittyGraphicsImage,
+}
+
+impl<'a> KittyGraphicsImageRef<'a> {
+    pub(crate) fn query<T>(&self, tag: ffi::KittyGraphicsImageData) -> Result<T, Error> {
+        let mut value = MaybeUninit::<T>::uninit();
+        // SAFETY: private callers pair each image tag with the documented
+        // output type and the borrowed image handle remains valid while
+        // `TerminalHandle` is immutably borrowed for `'a`.
+        result_from_code(unsafe {
+            ffi::ghostty_kitty_graphics_image_get(self.image, tag, value.as_mut_ptr().cast())
+        })?;
+        // SAFETY: success promises initialization of the correctly typed output.
+        Ok(unsafe { value.assume_init() })
+    }
+
+    pub(crate) fn pixels(&self) -> Result<Option<&'a [u8]>, Error> {
+        let pixels = match self.query::<ffi::GhosttyString>(ffi::KITTY_IMAGE_DATA_PIXELS) {
+            Ok(pixels) => pixels,
+            // A placement may exist before all image pixels arrive.
+            Err(Error::NoValue) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let data_len = pixels.len;
+        let data_ptr = pixels.ptr;
+        if data_len > 0 && data_ptr.is_null() {
+            return Err(Error::NullString);
+        }
+        if data_len == 0 {
+            Ok(Some(&[]))
+        } else {
+            // SAFETY: Ghostty documents exactly `data_len` decoded bytes
+            // borrowed until the terminal mutates. Returning `&'a [u8]` ties
+            // the slice to the `&'a TerminalHandle` borrow, preventing any
+            // `&mut TerminalHandle` mutation while the slice is live.
+            Ok(Some(unsafe {
+                std::slice::from_raw_parts(data_ptr, data_len)
+            }))
+        }
+    }
+}
+
+pub(crate) struct KittyPlacementCursor<'b, 'a> {
+    graphics: &'b KittyGraphicsRef<'a>,
+    iterator: &'b mut KittyPlacementIteratorHandle,
+}
+
+impl<'b, 'a> KittyPlacementCursor<'b, 'a> {
+    pub(crate) fn next(&mut self) -> bool {
+        // SAFETY: the iterator was populated from `self.graphics` and the
+        // terminal remains immutable for the cursor's lifetime.
+        unsafe { ffi::ghostty_kitty_graphics_placement_next(self.iterator.as_ptr()) }
+    }
+
+    pub(crate) fn query<T>(&self, tag: ffi::KittyGraphicsPlacementData) -> Result<T, Error> {
+        let mut value = MaybeUninit::<T>::uninit();
+        // SAFETY: private callers pair each placement tag with the documented
+        // output type and invoke this only while the iterator is positioned.
+        result_from_code(unsafe {
+            ffi::ghostty_kitty_graphics_placement_get(
+                self.iterator.as_ptr(),
+                tag,
+                value.as_mut_ptr().cast(),
+            )
+        })?;
+        // SAFETY: success promises initialization of the correctly typed output.
+        Ok(unsafe { value.assume_init() })
+    }
+
+    pub(crate) fn render_info(
+        &self,
+        image: &KittyGraphicsImageRef<'a>,
+    ) -> Result<ffi::KittyGraphicsPlacementRenderInfo, Error> {
+        if !std::ptr::eq(image.terminal, self.graphics.terminal) {
+            return Err(Error::InvalidValue);
+        }
+        let mut render = ffi::KittyGraphicsPlacementRenderInfo::init();
+        // SAFETY: all handles belong to the same immutable `TerminalHandle`
+        // for `'a` and the sized output struct follows the official header.
+        result_from_code(unsafe {
+            ffi::ghostty_kitty_graphics_placement_render_info(
+                self.iterator.as_ptr(),
+                image.image,
+                self.graphics.terminal.as_ptr(),
+                &mut render,
+            )
+        })?;
+        Ok(render)
     }
 }
 
@@ -163,11 +328,11 @@ impl KittyPlacementIteratorHandle {
         NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn as_ptr(&self) -> ffi::KittyGraphicsPlacementIterator {
+    fn as_ptr(&self) -> ffi::KittyGraphicsPlacementIterator {
         self.0.as_ptr()
     }
 
-    pub(crate) fn populate(&mut self, graphics: ffi::KittyGraphics) -> Result<(), Error> {
+    fn populate(&mut self, graphics: ffi::KittyGraphics) -> Result<(), Error> {
         let mut handle = self.as_ptr();
         // SAFETY: both handles are valid and `handle` is writable storage for
         // the documented pre-allocated iterator query.
@@ -180,31 +345,6 @@ impl KittyPlacementIteratorHandle {
         })?;
         self.0 = NonNull::new(handle).ok_or(Error::NullHandle)?;
         Ok(())
-    }
-
-    pub(crate) fn next(&mut self) -> bool {
-        // SAFETY: the iterator is valid and the terminal remains immutable
-        // during traversal.
-        unsafe { ffi::ghostty_kitty_graphics_placement_next(self.as_ptr()) }
-    }
-
-    pub(crate) fn render_info(
-        &self,
-        image: ffi::KittyGraphicsImage,
-        terminal: &TerminalHandle,
-    ) -> Result<ffi::KittyGraphicsPlacementRenderInfo, Error> {
-        let mut render = ffi::KittyGraphicsPlacementRenderInfo::init();
-        // SAFETY: all handles are valid during this immutable traversal and
-        // the sized output struct follows the official header layout.
-        result_from_code(unsafe {
-            ffi::ghostty_kitty_graphics_placement_render_info(
-                self.as_ptr(),
-                image,
-                terminal.as_ptr(),
-                &mut render,
-            )
-        })?;
-        Ok(render)
     }
 }
 
@@ -274,7 +414,7 @@ impl RenderStateHandle {
         NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn as_ptr(&self) -> ffi::RenderState {
+    fn as_ptr(&self) -> ffi::RenderState {
         self.0.as_ptr()
     }
 
@@ -298,30 +438,19 @@ impl RenderStateHandle {
         })
     }
 
-    pub(crate) fn cells_raw<'a>(
+    pub(crate) fn row_cursor<'a>(
         &'a self,
-        row_iterator: &RowIteratorHandle,
-        cols: u16,
-    ) -> Result<Option<&'a [ffi::Cell]>, Error> {
-        let mut view = ffi::CellsView {
-            ptr: std::ptr::null(),
-            len: 0,
-        };
-        row_iterator_query_into(
-            row_iterator,
-            ffi::RENDER_STATE_ROW_DATA_CELLS_RAW,
-            &mut view,
-        )?;
-        if view.ptr.is_null() || view.len != usize::from(cols) {
-            return Ok(None);
+        row_iterator: &'a mut RowIteratorHandle,
+    ) -> Result<RenderRowCursor<'a>, Error> {
+        let mut iterator = row_iterator.as_ptr();
+        render_query_into(self, ffi::RENDER_STATE_DATA_ROW_ITERATOR, &mut iterator)?;
+        if iterator != row_iterator.as_ptr() {
+            return Err(Error::InvalidValue);
         }
-        // SAFETY: Ghostty documents the view as `len` contiguous raw cells
-        // which stay valid until the render state is next updated. The
-        // returned slice borrows `&self` (`RenderStateHandle`), preventing
-        // `RenderStateHandle::update` while the slice is live.
-        Ok(Some(unsafe {
-            std::slice::from_raw_parts(view.ptr, view.len)
-        }))
+        Ok(RenderRowCursor {
+            _render_state: self,
+            row_iterator,
+        })
     }
 }
 
@@ -329,6 +458,168 @@ impl Drop for RenderStateHandle {
     fn drop(&mut self) {
         // SAFETY: this handle was created successfully and is owned here.
         unsafe { ffi::ghostty_render_state_free(self.as_ptr()) };
+    }
+}
+
+pub(crate) struct RenderRowCursor<'a> {
+    _render_state: &'a RenderStateHandle,
+    row_iterator: &'a mut RowIteratorHandle,
+}
+
+impl<'a> RenderRowCursor<'a> {
+    pub(crate) fn next(&mut self) -> bool {
+        // SAFETY: the iterator was populated from `self._render_state`, which
+        // remains immutably borrowed for `'a`.
+        unsafe { ffi::ghostty_render_state_row_iterator_next(self.row_iterator.as_ptr()) }
+    }
+
+    pub(crate) fn set_dirty(&mut self, dirty: bool) -> Result<(), Error> {
+        // SAFETY: the iterator is positioned on the current live row and
+        // the option's documented value type is `bool`.
+        result_from_code(unsafe {
+            ffi::ghostty_render_state_row_set(
+                self.row_iterator.as_ptr(),
+                ffi::RENDER_STATE_ROW_OPTION_DIRTY,
+                (&dirty as *const bool).cast(),
+            )
+        })
+    }
+
+    pub(crate) fn query<T>(&self, tag: ffi::RenderStateRowData) -> Result<T, Error> {
+        let mut value = MaybeUninit::<T>::uninit();
+        self.query_into(tag, value.as_mut_ptr())?;
+        // SAFETY: success promises initialization of the correctly typed output.
+        Ok(unsafe { value.assume_init() })
+    }
+
+    fn query_into<T>(&self, tag: ffi::RenderStateRowData, value: *mut T) -> Result<(), Error> {
+        // SAFETY: private callers pair each tag with its documented output type.
+        result_from_code(unsafe {
+            ffi::ghostty_render_state_row_get(self.row_iterator.as_ptr(), tag, value.cast())
+        })
+    }
+
+    pub(crate) fn cells_raw(&self, cols: u16) -> Result<Option<&[ffi::Cell]>, Error> {
+        let mut view = ffi::CellsView {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+        self.query_into(ffi::RENDER_STATE_ROW_DATA_CELLS_RAW, &mut view)?;
+        if view.ptr.is_null() || view.len != usize::from(cols) {
+            return Ok(None);
+        }
+        // SAFETY: Ghostty documents the view as `len` contiguous raw cells
+        // which stay valid until the render state or row iterator is mutated.
+        // Borrowing `&self` keeps both `RenderRowCursor` (and thus
+        // `RowIteratorHandle`) and `RenderStateHandle` locked while the slice
+        // is live.
+        Ok(Some(unsafe {
+            std::slice::from_raw_parts(view.ptr, view.len)
+        }))
+    }
+
+    pub(crate) fn row_cells<'b>(
+        &'b self,
+        row_cells: &'b mut RowCellsHandle,
+    ) -> Result<RenderRowCells<'b, 'a>, Error> {
+        let mut cells = row_cells.as_ptr();
+        self.query_into(ffi::RENDER_STATE_ROW_DATA_CELLS, &mut cells)?;
+        if cells != row_cells.as_ptr() {
+            return Err(Error::InvalidValue);
+        }
+        Ok(RenderRowCells {
+            _cursor: PhantomData,
+            row_cells,
+        })
+    }
+}
+
+pub(crate) struct RenderRowCells<'b, 'a> {
+    _cursor: PhantomData<&'b RenderRowCursor<'a>>,
+    row_cells: &'b mut RowCellsHandle,
+}
+
+impl RenderRowCells<'_, '_> {
+    pub(crate) fn next(&mut self) -> bool {
+        // SAFETY: the row-cells iterator was populated for the current
+        // render row and `self._cursor` prevents advancing or updating the
+        // parent render state while this guard is live.
+        unsafe { ffi::ghostty_render_state_row_cells_next(self.row_cells.as_ptr()) }
+    }
+
+    pub(crate) fn query<T>(&self, tag: ffi::RenderStateRowCellsData) -> Result<T, Error> {
+        let mut value = MaybeUninit::<T>::uninit();
+        // SAFETY: private callers pair each tag with its documented output type.
+        let result = unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.row_cells.as_ptr(),
+                tag,
+                value.as_mut_ptr().cast(),
+            )
+        };
+        result_from_code(result)?;
+        // SAFETY: success promises initialization of the correctly typed output.
+        Ok(unsafe { value.assume_init() })
+    }
+
+    pub(crate) fn grapheme(&self) -> Result<Cow<'static, str>, Error> {
+        let mut inline = [0_u8; 16];
+        let mut output = ffi::GhosttyBuffer {
+            ptr: inline.as_mut_ptr(),
+            cap: inline.len(),
+            len: 0,
+        };
+        // SAFETY: the row-cells handle is positioned and output points to a
+        // correctly laid-out GhosttyBuffer.
+        let first = unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.row_cells.as_ptr(),
+                ffi::RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                (&mut output as *mut ffi::GhosttyBuffer).cast(),
+            )
+        };
+        if first == ffi::SUCCESS {
+            if output.len > inline.len() {
+                return Err(Error::OutOfSpace);
+            }
+            return compact_utf8_grapheme(&inline[..output.len]);
+        }
+        if first != ffi::OUT_OF_SPACE {
+            result_from_code(first)?;
+        }
+        let mut bytes = vec![0; output.len];
+        output.ptr = bytes.as_mut_ptr();
+        output.cap = bytes.len();
+        // SAFETY: `output` describes writable storage owned by `bytes`, and
+        // the row-cells iterator remains positioned on the same cell.
+        result_from_code(unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.row_cells.as_ptr(),
+                ffi::RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                (&mut output as *mut ffi::GhosttyBuffer).cast(),
+            )
+        })?;
+        if output.len > bytes.len() {
+            return Err(Error::OutOfSpace);
+        }
+        bytes.truncate(output.len);
+        String::from_utf8(bytes)
+            .map(Cow::Owned)
+            .map_err(|_| Error::InvalidUtf8)
+    }
+
+    pub(crate) fn style(&self) -> Result<ffi::Style, Error> {
+        let mut style = ffi::Style::init();
+        // SAFETY: the iterator is positioned on a live cell and `style` is a
+        // correctly initialized sized GhosttyStyle output.
+        result_from_code(unsafe {
+            ffi::ghostty_render_state_row_cells_get(
+                self.row_cells.as_ptr(),
+                ffi::RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                (&mut style as *mut ffi::Style).cast(),
+            )
+        })?;
+        Ok(style)
     }
 }
 
@@ -351,26 +642,8 @@ impl RowIteratorHandle {
         NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn as_ptr(&self) -> ffi::RenderStateRowIterator {
+    fn as_ptr(&self) -> ffi::RenderStateRowIterator {
         self.0.as_ptr()
-    }
-
-    pub(crate) fn next(&mut self) -> bool {
-        // SAFETY: the iterator was populated from the current render state
-        // and remains valid until its next render-state update.
-        unsafe { ffi::ghostty_render_state_row_iterator_next(self.as_ptr()) }
-    }
-
-    pub(crate) fn set_dirty(&mut self, dirty: bool) -> Result<(), Error> {
-        // SAFETY: the iterator is positioned on the current live row and
-        // the option's documented value type is `bool`.
-        result_from_code(unsafe {
-            ffi::ghostty_render_state_row_set(
-                self.as_ptr(),
-                ffi::RENDER_STATE_ROW_OPTION_DIRTY,
-                (&dirty as *const bool).cast(),
-            )
-        })
     }
 }
 
@@ -400,14 +673,8 @@ impl RowCellsHandle {
         NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn as_ptr(&self) -> ffi::RenderStateRowCells {
+    fn as_ptr(&self) -> ffi::RenderStateRowCells {
         self.0.as_ptr()
-    }
-
-    pub(crate) fn next(&mut self) -> bool {
-        // SAFETY: the row-cells iterator was populated for the current
-        // render row and has not been invalidated.
-        unsafe { ffi::ghostty_render_state_row_cells_next(self.as_ptr()) }
     }
 }
 
@@ -460,6 +727,127 @@ impl Drop for TrackedGridRef {
     }
 }
 
+pub(crate) struct GridRef<'a> {
+    _terminal: PhantomData<&'a TerminalHandle>,
+    raw: ffi::GridRef,
+}
+
+impl GridRef<'_> {
+    pub(crate) fn query_cell(&self) -> Result<ffi::Cell, Error> {
+        let mut cell = MaybeUninit::<ffi::Cell>::uninit();
+        // SAFETY: the untracked reference is still valid because `&'a TerminalHandle`
+        // prevents terminal mutation while `self` is live.
+        result_from_code(unsafe { ffi::ghostty_grid_ref_cell(&self.raw, cell.as_mut_ptr()) })?;
+        // SAFETY: Ghostty initialized the output on success.
+        Ok(unsafe { cell.assume_init() })
+    }
+
+    pub(crate) fn query_row(&self) -> Result<ffi::Row, Error> {
+        let mut row = MaybeUninit::<ffi::Row>::uninit();
+        // SAFETY: the untracked reference remains valid while `self` is live
+        // and output is writable.
+        result_from_code(unsafe { ffi::ghostty_grid_ref_row(&self.raw, row.as_mut_ptr()) })?;
+        // SAFETY: Ghostty initialized the output on success.
+        Ok(unsafe { row.assume_init() })
+    }
+
+    pub(crate) fn grapheme(&self) -> Result<Cow<'static, str>, Error> {
+        let mut inline = [0_u32; 8];
+        let mut len = 0;
+        // SAFETY: `inline` contains writable u32 elements and the untracked
+        // reference remains valid throughout this bounded query.
+        let first = unsafe {
+            ffi::ghostty_grid_ref_graphemes(&self.raw, inline.as_mut_ptr(), inline.len(), &mut len)
+        };
+        if first == ffi::SUCCESS {
+            if len > inline.len() {
+                return Err(Error::OutOfSpace);
+            }
+            return grapheme_from_codepoints(&inline[..len]);
+        }
+        if first != ffi::OUT_OF_SPACE {
+            result_from_code(first)?;
+        }
+        let mut codepoints = vec![0; len];
+        // SAFETY: the buffer contains `len` writable u32 elements and the
+        // untracked reference is still valid.
+        result_from_code(unsafe {
+            ffi::ghostty_grid_ref_graphemes(
+                &self.raw,
+                codepoints.as_mut_ptr(),
+                codepoints.len(),
+                &mut len,
+            )
+        })?;
+        if len > codepoints.len() {
+            return Err(Error::OutOfSpace);
+        }
+        grapheme_from_codepoints(&codepoints[..len])
+    }
+
+    pub(crate) fn hyperlink(&self) -> Result<Option<String>, Error> {
+        let mut len = 0;
+        // SAFETY: null with zero length is Ghostty's documented sizing query.
+        let first = unsafe {
+            ffi::ghostty_grid_ref_hyperlink_uri(&self.raw, std::ptr::null_mut(), 0, &mut len)
+        };
+        if first == ffi::SUCCESS && len == 0 {
+            return Ok(None);
+        }
+        if first != ffi::OUT_OF_SPACE {
+            result_from_code(first)?;
+        }
+        let mut bytes = vec![0; len];
+        // SAFETY: the buffer contains `len` writable bytes and the reference
+        // remains valid while `&self` borrows `TerminalHandle`.
+        result_from_code(unsafe {
+            ffi::ghostty_grid_ref_hyperlink_uri(
+                &self.raw,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                &mut len,
+            )
+        })?;
+        if len > bytes.len() {
+            return Err(Error::OutOfSpace);
+        }
+        bytes.truncate(len);
+        Ok(Some(
+            String::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?,
+        ))
+    }
+
+    fn style(&self) -> Result<ffi::Style, Error> {
+        let mut style = ffi::Style::init();
+        // SAFETY: `style` is a correctly initialized sized output and the
+        // untracked reference has not been invalidated.
+        result_from_code(unsafe { ffi::ghostty_grid_ref_style(&self.raw, &mut style) })?;
+        Ok(style)
+    }
+
+    pub(crate) fn read_cell(&self) -> Result<CellSnapshot, Error> {
+        let raw_cell = self.query_cell()?;
+        let wide = cell_query::<ffi::CellWide>(raw_cell, ffi::CELL_DATA_WIDE)?;
+        let (width, continuation) = match wide {
+            ffi::CELL_WIDE_NARROW => (1, false),
+            ffi::CELL_WIDE_WIDE => (2, false),
+            ffi::CELL_WIDE_SPACER_TAIL | ffi::CELL_WIDE_SPACER_HEAD => (0, true),
+            _ => return Err(Error::InvalidValue),
+        };
+        Ok(CellSnapshot {
+            grapheme: self.grapheme()?,
+            width,
+            continuation,
+            style: normalize_cell_style(raw_cell, self.style()?)?,
+            hyperlink: if cell_query(raw_cell, ffi::CELL_DATA_HAS_HYPERLINK)? {
+                self.hyperlink()?
+            } else {
+                None
+            },
+        })
+    }
+}
+
 pub(crate) fn terminal_query<T>(
     handle: &TerminalHandle,
     tag: ffi::TerminalData,
@@ -470,76 +858,6 @@ pub(crate) fn terminal_query<T>(
     let result =
         unsafe { ffi::ghostty_terminal_get(handle.as_ptr(), tag, value.as_mut_ptr().cast()) };
     result_from_code(result)?;
-    // SAFETY: success promises initialization of the correctly typed output.
-    Ok(unsafe { value.assume_init() })
-}
-
-pub(crate) fn kitty_graphics_image(
-    graphics: ffi::KittyGraphics,
-    image_id: u32,
-) -> Result<ffi::KittyGraphicsImage, Error> {
-    // SAFETY: the graphics handle remains valid while the terminal is
-    // immutable. A null result means the placement is malformed.
-    let image = unsafe { ffi::ghostty_kitty_graphics_image(graphics, image_id) };
-    if image.is_null() {
-        Err(Error::NullHandle)
-    } else {
-        Ok(image)
-    }
-}
-
-pub(crate) fn kitty_image_pixels(
-    image: ffi::KittyGraphicsImage,
-    _terminal: &TerminalHandle,
-) -> Result<Option<&[u8]>, Error> {
-    let pixels = match kitty_image_query::<ffi::GhosttyString>(image, ffi::KITTY_IMAGE_DATA_PIXELS)
-    {
-        Ok(pixels) => pixels,
-        // A placement may exist before all image pixels arrive.
-        Err(Error::NoValue) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let data_len = pixels.len;
-    let data_ptr = pixels.ptr;
-    if data_len > 0 && data_ptr.is_null() {
-        return Err(Error::NullString);
-    }
-    if data_len == 0 {
-        Ok(Some(&[]))
-    } else {
-        // SAFETY: Ghostty documents exactly `data_len` decoded bytes
-        // borrowed until the terminal mutates. Borrowing `&'a TerminalHandle`
-        // prevents mutation while the returned slice is alive.
-        Ok(Some(unsafe {
-            std::slice::from_raw_parts(data_ptr, data_len)
-        }))
-    }
-}
-
-pub(crate) fn kitty_placement_query<T>(
-    iterator: &KittyPlacementIteratorHandle,
-    tag: ffi::KittyGraphicsPlacementData,
-) -> Result<T, Error> {
-    let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: private callers pair each placement tag with the documented
-    // output type and invoke this only while the iterator is positioned.
-    result_from_code(unsafe {
-        ffi::ghostty_kitty_graphics_placement_get(iterator.as_ptr(), tag, value.as_mut_ptr().cast())
-    })?;
-    // SAFETY: success promises initialization of the correctly typed output.
-    Ok(unsafe { value.assume_init() })
-}
-
-pub(crate) fn kitty_image_query<T>(
-    image: ffi::KittyGraphicsImage,
-    tag: ffi::KittyGraphicsImageData,
-) -> Result<T, Error> {
-    let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: private callers pair each image tag with the documented output
-    // type and the borrowed image handle remains valid for this query.
-    result_from_code(unsafe {
-        ffi::ghostty_kitty_graphics_image_get(image, tag, value.as_mut_ptr().cast())
-    })?;
     // SAFETY: success promises initialization of the correctly typed output.
     Ok(unsafe { value.assume_init() })
 }
@@ -720,108 +1038,13 @@ pub(crate) fn render_query<T>(
     Ok(unsafe { value.assume_init() })
 }
 
-pub(crate) fn render_query_into<T>(
+fn render_query_into<T>(
     handle: &RenderStateHandle,
     tag: ffi::RenderStateData,
     value: *mut T,
 ) -> Result<(), Error> {
     // SAFETY: private callers pair each tag with its documented output type.
     result_from_code(unsafe { ffi::ghostty_render_state_get(handle.as_ptr(), tag, value.cast()) })
-}
-
-pub(crate) fn row_iterator_query<T>(
-    handle: &RowIteratorHandle,
-    tag: ffi::RenderStateRowData,
-) -> Result<T, Error> {
-    let mut value = MaybeUninit::<T>::uninit();
-    row_iterator_query_into(handle, tag, value.as_mut_ptr())?;
-    // SAFETY: success promises initialization of the correctly typed output.
-    Ok(unsafe { value.assume_init() })
-}
-
-pub(crate) fn row_iterator_query_into<T>(
-    handle: &RowIteratorHandle,
-    tag: ffi::RenderStateRowData,
-    value: *mut T,
-) -> Result<(), Error> {
-    // SAFETY: private callers pair each tag with its documented output type.
-    result_from_code(unsafe {
-        ffi::ghostty_render_state_row_get(handle.as_ptr(), tag, value.cast())
-    })
-}
-
-pub(crate) fn row_cells_query<T>(
-    handle: &RowCellsHandle,
-    tag: ffi::RenderStateRowCellsData,
-) -> Result<T, Error> {
-    let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: private callers pair each tag with its documented output type.
-    let result = unsafe {
-        ffi::ghostty_render_state_row_cells_get(handle.as_ptr(), tag, value.as_mut_ptr().cast())
-    };
-    result_from_code(result)?;
-    // SAFETY: success promises initialization of the correctly typed output.
-    Ok(unsafe { value.assume_init() })
-}
-
-pub(crate) fn row_cell_grapheme(handle: &RowCellsHandle) -> Result<Cow<'static, str>, Error> {
-    let mut inline = [0_u8; 16];
-    let mut output = ffi::GhosttyBuffer {
-        ptr: inline.as_mut_ptr(),
-        cap: inline.len(),
-        len: 0,
-    };
-    // SAFETY: the row-cells handle is positioned and output points to a
-    // correctly laid-out GhosttyBuffer.
-    let first = unsafe {
-        ffi::ghostty_render_state_row_cells_get(
-            handle.as_ptr(),
-            ffi::RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-            (&mut output as *mut ffi::GhosttyBuffer).cast(),
-        )
-    };
-    if first == ffi::SUCCESS {
-        if output.len > inline.len() {
-            return Err(Error::OutOfSpace);
-        }
-        return compact_utf8_grapheme(&inline[..output.len]);
-    }
-    if first != ffi::OUT_OF_SPACE {
-        result_from_code(first)?;
-    }
-    let mut bytes = vec![0; output.len];
-    output.ptr = bytes.as_mut_ptr();
-    output.cap = bytes.len();
-    // SAFETY: `output` describes writable storage owned by `bytes`, and the
-    // row-cells iterator remains positioned on the same cell.
-    result_from_code(unsafe {
-        ffi::ghostty_render_state_row_cells_get(
-            handle.as_ptr(),
-            ffi::RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
-            (&mut output as *mut ffi::GhosttyBuffer).cast(),
-        )
-    })?;
-    if output.len > bytes.len() {
-        return Err(Error::OutOfSpace);
-    }
-    bytes.truncate(output.len);
-    String::from_utf8(bytes)
-        .map(Cow::Owned)
-        .map_err(|_| Error::InvalidUtf8)
-}
-
-pub(crate) fn row_cell_style(handle: &RowCellsHandle) -> Result<ffi::Style, Error> {
-    let mut style = ffi::Style::init();
-    // SAFETY: the iterator is positioned on a live cell and `style` is a
-    // correctly initialized sized GhosttyStyle output.
-    result_from_code(unsafe {
-        ffi::ghostty_render_state_row_cells_get(
-            handle.as_ptr(),
-            ffi::RENDER_STATE_ROW_CELLS_DATA_STYLE,
-            (&mut style as *mut ffi::Style).cast(),
-        )
-    })?;
-    Ok(style)
 }
 
 // Ghostty stores erased cells' backgrounds in their content payload rather
@@ -883,137 +1106,6 @@ fn normalize_style_color(color: ffi::StyleColor) -> Result<ColorSnapshot, Error>
         }
         _ => Err(Error::InvalidValue),
     }
-}
-
-pub(crate) fn terminal_grid_ref(
-    handle: &TerminalHandle,
-    tag: ffi::PointTag,
-    col: u16,
-    row: u32,
-) -> Result<ffi::GridRef, Error> {
-    let point = ffi::Point::coordinate(tag, col, row);
-    let mut reference = ffi::GridRef {
-        node: std::ptr::null_mut(),
-        x: 0,
-        y: 0,
-    };
-    // SAFETY: the terminal and output are valid. Callers use a documented
-    // coordinate space and immediately consume the untracked reference.
-    result_from_code(unsafe {
-        ffi::ghostty_terminal_grid_ref(handle.as_ptr(), point, &mut reference)
-    })?;
-    if reference.node.is_null() {
-        return Err(Error::NullHandle);
-    }
-    Ok(reference)
-}
-
-pub(crate) fn grid_ref_query_cell(reference: &ffi::GridRef) -> Result<ffi::Cell, Error> {
-    let mut cell = MaybeUninit::<ffi::Cell>::uninit();
-    // SAFETY: the untracked reference is still valid because no terminal
-    // mutation occurs between its creation and this query.
-    result_from_code(unsafe { ffi::ghostty_grid_ref_cell(reference, cell.as_mut_ptr()) })?;
-    // SAFETY: Ghostty initialized the output on success.
-    Ok(unsafe { cell.assume_init() })
-}
-
-pub(crate) fn grid_ref_query_row(reference: &ffi::GridRef) -> Result<ffi::Row, Error> {
-    let mut row = MaybeUninit::<ffi::Row>::uninit();
-    // SAFETY: the untracked reference remains valid and output is writable.
-    result_from_code(unsafe { ffi::ghostty_grid_ref_row(reference, row.as_mut_ptr()) })?;
-    // SAFETY: Ghostty initialized the output on success.
-    Ok(unsafe { row.assume_init() })
-}
-
-pub(crate) fn grid_ref_grapheme(reference: &ffi::GridRef) -> Result<Cow<'static, str>, Error> {
-    let mut inline = [0_u32; 8];
-    let mut len = 0;
-    // SAFETY: `inline` contains writable u32 elements and the untracked
-    // reference remains valid throughout this bounded query.
-    let first = unsafe {
-        ffi::ghostty_grid_ref_graphemes(reference, inline.as_mut_ptr(), inline.len(), &mut len)
-    };
-    if first == ffi::SUCCESS {
-        if len > inline.len() {
-            return Err(Error::OutOfSpace);
-        }
-        return grapheme_from_codepoints(&inline[..len]);
-    }
-    if first != ffi::OUT_OF_SPACE {
-        result_from_code(first)?;
-    }
-    let mut codepoints = vec![0; len];
-    // SAFETY: the buffer contains `len` writable u32 elements and the
-    // untracked reference is still valid.
-    result_from_code(unsafe {
-        ffi::ghostty_grid_ref_graphemes(
-            reference,
-            codepoints.as_mut_ptr(),
-            codepoints.len(),
-            &mut len,
-        )
-    })?;
-    if len > codepoints.len() {
-        return Err(Error::OutOfSpace);
-    }
-    grapheme_from_codepoints(&codepoints[..len])
-}
-
-pub(crate) fn grid_ref_hyperlink(reference: &ffi::GridRef) -> Result<Option<String>, Error> {
-    let mut len = 0;
-    // SAFETY: null with zero length is Ghostty's documented sizing query.
-    let first = unsafe {
-        ffi::ghostty_grid_ref_hyperlink_uri(reference, std::ptr::null_mut(), 0, &mut len)
-    };
-    if first == ffi::SUCCESS && len == 0 {
-        return Ok(None);
-    }
-    if first != ffi::OUT_OF_SPACE {
-        result_from_code(first)?;
-    }
-    let mut bytes = vec![0; len];
-    // SAFETY: the buffer contains `len` writable bytes and the reference is
-    // valid until the next terminal mutation.
-    result_from_code(unsafe {
-        ffi::ghostty_grid_ref_hyperlink_uri(reference, bytes.as_mut_ptr(), bytes.len(), &mut len)
-    })?;
-    if len > bytes.len() {
-        return Err(Error::OutOfSpace);
-    }
-    bytes.truncate(len);
-    Ok(Some(
-        String::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)?,
-    ))
-}
-
-fn grid_ref_style(reference: &ffi::GridRef) -> Result<ffi::Style, Error> {
-    let mut style = ffi::Style::init();
-    // SAFETY: `style` is a correctly initialized sized output and the
-    // untracked reference has not been invalidated.
-    result_from_code(unsafe { ffi::ghostty_grid_ref_style(reference, &mut style) })?;
-    Ok(style)
-}
-
-pub(crate) fn read_grid_cell(reference: &ffi::GridRef) -> Result<CellSnapshot, Error> {
-    let raw_cell = grid_ref_query_cell(reference)?;
-    let wide = cell_query::<ffi::CellWide>(raw_cell, ffi::CELL_DATA_WIDE)?;
-    let (width, continuation) = match wide {
-        ffi::CELL_WIDE_NARROW => (1, false),
-        ffi::CELL_WIDE_WIDE => (2, false),
-        ffi::CELL_WIDE_SPACER_TAIL | ffi::CELL_WIDE_SPACER_HEAD => (0, true),
-        _ => return Err(Error::InvalidValue),
-    };
-    Ok(CellSnapshot {
-        grapheme: grid_ref_grapheme(reference)?,
-        width,
-        continuation,
-        style: normalize_cell_style(raw_cell, grid_ref_style(reference)?)?,
-        hyperlink: if cell_query(raw_cell, ffi::CELL_DATA_HAS_HYPERLINK)? {
-            grid_ref_hyperlink(reference)?
-        } else {
-            None
-        },
-    })
 }
 
 pub(crate) fn row_query<T>(row: ffi::Row, tag: ffi::RowData) -> Result<T, Error> {
