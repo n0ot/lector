@@ -5,7 +5,7 @@ use std::{
     fmt::Write,
     ops::Range,
     rc::Rc,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -68,7 +68,7 @@ pub struct OptionState {
     pub voice: Option<VoiceInfo>,
     pub voice_status: CapabilityStatus,
     pub voice_selection_status: CapabilityStatus,
-    pub voices: Option<Vec<VoiceInfo>>,
+    pub voices: Option<Arc<[VoiceInfo]>>,
     /// The host offers a voice list that has not finished loading yet.
     pub voice_list_pending: bool,
 }
@@ -260,6 +260,19 @@ pub trait Driver {
         }
     }
 
+    /// Return a shared snapshot of negotiated optional settings. Drivers that
+    /// keep an `Arc<OptionState>` override this to avoid cloning `OptionState`
+    /// on scalar reads.
+    fn option_state_snapshot(&self) -> Arc<OptionState> {
+        Arc::new(self.option_state())
+    }
+
+    /// Monotonic revision for `option_state`, when the driver tracks mutations.
+    /// Workers skip polling and republishing `option_state` while unchanged.
+    fn option_state_revision(&self) -> Option<u64> {
+        None
+    }
+
     /// Capability-aware option assignment. Callers decide how an unavailable
     /// capability is presented, while the driver guarantees it is a no-op.
     fn set_rate_option(&mut self, rate: f32) -> DriverResult<SetOptionOutcome> {
@@ -397,7 +410,7 @@ pub(crate) struct ConfiguredSpeechOptions {
 /// ordinary Lua validation path remains authoritative, but records accepted
 /// assignments instead of touching the live host.
 struct ConfigurationDriver {
-    state: OptionState,
+    state: Arc<OptionState>,
     fallback_rate: f32,
     configured: Rc<RefCell<ConfiguredSpeechOptions>>,
 }
@@ -417,12 +430,16 @@ impl Driver for ConfigurationDriver {
 
     fn set_rate(&mut self, rate: f32) -> DriverResult<()> {
         self.configured.borrow_mut().rate = Some(rate);
-        self.state.rate = Some(rate);
+        Arc::make_mut(&mut self.state).rate = Some(rate);
         Ok(())
     }
 
     fn option_state(&self) -> OptionState {
-        self.state.clone()
+        (*self.state).clone()
+    }
+
+    fn option_state_snapshot(&self) -> Arc<OptionState> {
+        Arc::clone(&self.state)
     }
 
     fn set_rate_option(&mut self, rate: f32) -> DriverResult<SetOptionOutcome> {
@@ -431,7 +448,7 @@ impl Driver for ConfigurationDriver {
         }
         self.configured.borrow_mut().rate = Some(rate);
         if self.state.rate_status == CapabilityStatus::Supported {
-            self.state.rate = Some(rate);
+            Arc::make_mut(&mut self.state).rate = Some(rate);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -442,7 +459,7 @@ impl Driver for ConfigurationDriver {
         }
         self.configured.borrow_mut().pitch = Some(pitch);
         if self.state.pitch_status == CapabilityStatus::Supported {
-            self.state.pitch = Some(pitch);
+            Arc::make_mut(&mut self.state).pitch = Some(pitch);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -453,7 +470,7 @@ impl Driver for ConfigurationDriver {
         }
         self.configured.borrow_mut().volume = Some(volume);
         if self.state.volume_status == CapabilityStatus::Supported {
-            self.state.volume = Some(volume);
+            Arc::make_mut(&mut self.state).volume = Some(volume);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -464,12 +481,13 @@ impl Driver for ConfigurationDriver {
         }
         self.configured.borrow_mut().voice = Some(voice_id.to_owned());
         if self.state.voice_status == CapabilityStatus::Supported {
-            self.state.voice = self
+            let selected = self
                 .state
                 .voices
                 .as_ref()
                 .and_then(|voices| voices.iter().find(|voice| voice.id == voice_id))
                 .cloned();
+            Arc::make_mut(&mut self.state).voice = selected;
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -496,7 +514,7 @@ impl Speech {
     pub(crate) fn configuration_candidate(&self) -> (Speech, Rc<RefCell<ConfiguredSpeechOptions>>) {
         let configured = Rc::new(RefCell::new(ConfiguredSpeechOptions::default()));
         let driver = ConfigurationDriver {
-            state: self.driver.option_state(),
+            state: self.driver.option_state_snapshot(),
             fallback_rate: self.driver.get_rate(),
             configured: Rc::clone(&configured),
         };
@@ -538,7 +556,7 @@ impl Speech {
     }
 
     pub fn tones(&self) -> bool {
-        self.tones && self.driver.option_state().sound_cues
+        self.tones && self.driver.option_state_snapshot().sound_cues
     }
 
     pub(crate) fn can_sequence_tones(&self) -> bool {
@@ -811,7 +829,7 @@ impl Speech {
     }
 
     pub fn rate(&self) -> Option<f32> {
-        self.driver.option_state().rate
+        self.driver.option_state_snapshot().rate
     }
 
     pub fn set_rate(&mut self, rate: f32) -> Result<()> {
@@ -832,7 +850,7 @@ impl Speech {
     }
 
     pub fn pitch(&self) -> Option<f32> {
-        self.driver.option_state().pitch
+        self.driver.option_state_snapshot().pitch
     }
 
     pub fn set_pitch_option(&mut self, pitch: f32) -> Result<SetOptionOutcome> {
@@ -841,7 +859,7 @@ impl Speech {
     }
 
     pub fn volume(&self) -> Option<f32> {
-        self.driver.option_state().volume
+        self.driver.option_state_snapshot().volume
     }
 
     pub fn set_volume_option(&mut self, volume: f32) -> Result<SetOptionOutcome> {
@@ -869,15 +887,15 @@ impl Speech {
     }
 
     pub fn voice(&self) -> Option<VoiceInfo> {
-        self.driver.option_state().voice
+        self.driver.option_state_snapshot().voice.clone()
     }
 
-    pub fn voices(&self) -> Option<Vec<VoiceInfo>> {
-        self.driver.option_state().voices
+    pub fn voices(&self) -> Option<Arc<[VoiceInfo]>> {
+        self.driver.option_state_snapshot().voices.clone()
     }
 
     pub fn set_voice_option(&mut self, voice_id: &str) -> Result<SetOptionOutcome> {
-        let state = self.driver.option_state();
+        let state = self.driver.option_state_snapshot();
         if state.voice_selection_status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
         }
@@ -886,7 +904,7 @@ impl Speech {
                 "speech voice list is loading; retry voice selection once it is available"
             )));
         }
-        if let Some(voices) = state.voices
+        if let Some(voices) = state.voices.as_ref()
             && !voices.iter().any(|voice| voice.id == voice_id)
         {
             return Err(Error::Driver(anyhow::anyhow!(

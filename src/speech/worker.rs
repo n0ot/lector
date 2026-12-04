@@ -41,13 +41,23 @@ enum Request {
     Pause,
     Resume,
     Toggle,
-    SetRate(f32),
+    SetRate {
+        rate: f32,
+        seq: u64,
+    },
     AdjustRate {
         increase: bool,
         announcement: Option<UtteranceId>,
+        seq: u64,
     },
-    SetPitch(f32),
-    SetVolume(f32),
+    SetPitch {
+        pitch: f32,
+        seq: u64,
+    },
+    SetVolume {
+        volume: f32,
+        seq: u64,
+    },
     SetVoice(String),
     ConfigureServer(SpeechServerSpec),
     Start(mpsc::SyncSender<std::result::Result<(), String>>),
@@ -65,10 +75,10 @@ impl Request {
             | Self::Pause
             | Self::Resume
             | Self::Toggle
-            | Self::SetRate(_)
+            | Self::SetRate { .. }
             | Self::AdjustRate { .. }
-            | Self::SetPitch(_)
-            | Self::SetVolume(_)
+            | Self::SetPitch { .. }
+            | Self::SetVolume { .. }
             | Self::SetVoice(_)
             | Self::ConfigureServer(_)
             | Self::Start(_) => 0,
@@ -80,11 +90,19 @@ impl Request {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct OptionSeqs {
+    rate: u64,
+    pitch: u64,
+    volume: u64,
+}
+
 #[derive(Default)]
 struct MailboxState {
     requests: VecDeque<Request>,
     rate_announcement: Option<UtteranceId>,
     rate_adjustments: usize,
+    next_seqs: OptionSeqs,
     speech_items: usize,
     speech_bytes: usize,
     dropped_speech_items: u64,
@@ -303,13 +321,15 @@ impl Mailbox {
         Ok(())
     }
 
-    fn enqueue_rate(&self, rate: f32) -> DriverResult<()> {
+    fn enqueue_rate(&self, rate: f32) -> DriverResult<Option<u64>> {
         let mut state = self.lock()?;
         if state.shutdown {
-            return Ok(());
+            return Ok(None);
         }
         state.rate_announcement = None;
-        let request = Request::SetRate(rate);
+        state.next_seqs.rate = state.next_seqs.rate.wrapping_add(1);
+        let seq = state.next_seqs.rate;
+        let request = Request::SetRate { rate, seq };
         if let Some(last_adjustment) = state
             .requests
             .iter()
@@ -320,7 +340,7 @@ impl Mailbox {
             if let Some(last_set) = state
                 .requests
                 .iter()
-                .rposition(|request| matches!(request, Request::SetRate(_)))
+                .rposition(|request| matches!(request, Request::SetRate { .. }))
                 .filter(|index| *index > last_adjustment)
             {
                 state.requests.remove(last_set);
@@ -329,26 +349,26 @@ impl Mailbox {
         } else {
             state
                 .requests
-                .retain(|request| !matches!(request, Request::SetRate(_)));
+                .retain(|request| !matches!(request, Request::SetRate { .. }));
             state.requests.push_front(request);
         }
         drop(state);
         self.available.notify_one();
-        Ok(())
+        Ok(Some(seq))
     }
 
     fn enqueue_rate_adjustment(
         &self,
         increase: bool,
         announcement: Option<UtteranceId>,
-    ) -> DriverResult<()> {
+    ) -> DriverResult<Option<u64>> {
         let mut state = self.lock()?;
         if state.shutdown {
-            return Ok(());
+            return Ok(None);
         }
         if state.rate_adjustments == MAX_PENDING_RATE_ADJUSTMENTS {
             // Keep terminal input responsive if a stalled backend is flooded.
-            return Ok(());
+            return Ok(None);
         }
         if announcement.is_some() {
             let _ = Self::discard_speech(&mut state);
@@ -358,13 +378,16 @@ impl Mailbox {
         }
         state.rate_announcement = announcement.clone();
         state.rate_adjustments += 1;
+        state.next_seqs.rate = state.next_seqs.rate.wrapping_add(1);
+        let seq = state.next_seqs.rate;
         state.requests.push_back(Request::AdjustRate {
             increase,
             announcement,
+            seq,
         });
         drop(state);
         self.available.notify_one();
-        Ok(())
+        Ok(Some(seq))
     }
 
     fn is_current_rate_announcement(&self, id: &UtteranceId) -> bool {
@@ -372,32 +395,38 @@ impl Mailbox {
             .is_ok_and(|state| state.rate_announcement.as_ref() == Some(id))
     }
 
-    fn enqueue_pitch(&self, pitch: f32) -> DriverResult<()> {
+    fn enqueue_pitch(&self, pitch: f32) -> DriverResult<Option<u64>> {
         let mut state = self.lock()?;
         if state.shutdown {
-            return Ok(());
+            return Ok(None);
         }
         state
             .requests
-            .retain(|request| !matches!(request, Request::SetPitch(_)));
-        state.requests.push_front(Request::SetPitch(pitch));
+            .retain(|request| !matches!(request, Request::SetPitch { .. }));
+        state.next_seqs.pitch = state.next_seqs.pitch.wrapping_add(1);
+        let seq = state.next_seqs.pitch;
+        state.requests.push_front(Request::SetPitch { pitch, seq });
         drop(state);
         self.available.notify_one();
-        Ok(())
+        Ok(Some(seq))
     }
 
-    fn enqueue_volume(&self, volume: f32) -> DriverResult<()> {
+    fn enqueue_volume(&self, volume: f32) -> DriverResult<Option<u64>> {
         let mut state = self.lock()?;
         if state.shutdown {
-            return Ok(());
+            return Ok(None);
         }
         state
             .requests
-            .retain(|request| !matches!(request, Request::SetVolume(_)));
-        state.requests.push_front(Request::SetVolume(volume));
+            .retain(|request| !matches!(request, Request::SetVolume { .. }));
+        state.next_seqs.volume = state.next_seqs.volume.wrapping_add(1);
+        let seq = state.next_seqs.volume;
+        state
+            .requests
+            .push_front(Request::SetVolume { volume, seq });
         drop(state);
         self.available.notify_one();
-        Ok(())
+        Ok(Some(seq))
     }
 
     fn enqueue_voice(&self, voice_id: String) -> DriverResult<()> {
@@ -492,6 +521,94 @@ enum NextRequest {
     Shutdown,
 }
 
+#[derive(Clone, Copy)]
+enum OptionField {
+    Rate,
+    Pitch,
+    Volume,
+}
+
+struct PublishedOptionSlot {
+    snapshot: Arc<OptionState>,
+    completed_seqs: OptionSeqs,
+    pending_rate: Option<(u64, f32)>,
+    pending_pitch: Option<(u64, f32)>,
+    pending_volume: Option<(u64, f32)>,
+}
+
+impl PublishedOptionSlot {
+    fn new(snapshot: Arc<OptionState>) -> Self {
+        Self {
+            snapshot,
+            completed_seqs: OptionSeqs::default(),
+            pending_rate: None,
+            pending_pitch: None,
+            pending_volume: None,
+        }
+    }
+
+    fn overlay_pending(&mut self, mut base: Arc<OptionState>) -> Arc<OptionState> {
+        self.pending_rate = self.pending_rate.filter(|(seq, _)| {
+            *seq > self.completed_seqs.rate && base.rate_status == CapabilityStatus::Supported
+        });
+        self.pending_pitch = self.pending_pitch.filter(|(seq, _)| {
+            *seq > self.completed_seqs.pitch && base.pitch_status == CapabilityStatus::Supported
+        });
+        self.pending_volume = self.pending_volume.filter(|(seq, _)| {
+            *seq > self.completed_seqs.volume && base.volume_status == CapabilityStatus::Supported
+        });
+
+        if self.pending_rate.is_none()
+            && self.pending_pitch.is_none()
+            && self.pending_volume.is_none()
+        {
+            return base;
+        }
+
+        let state = Arc::make_mut(&mut base);
+        if let Some((_, rate)) = self.pending_rate {
+            state.rate = Some(rate);
+        }
+        if let Some((_, pitch)) = self.pending_pitch {
+            state.pitch = Some(pitch);
+        }
+        if let Some((_, volume)) = self.pending_volume {
+            state.volume = Some(volume);
+        }
+        base
+    }
+
+    fn record_optimistic(&mut self, field: OptionField, seq: u64, value: f32) {
+        let (completed, field_status, pending) = match field {
+            OptionField::Rate => (
+                self.completed_seqs.rate,
+                self.snapshot.rate_status,
+                &mut self.pending_rate,
+            ),
+            OptionField::Pitch => (
+                self.completed_seqs.pitch,
+                self.snapshot.pitch_status,
+                &mut self.pending_pitch,
+            ),
+            OptionField::Volume => (
+                self.completed_seqs.volume,
+                self.snapshot.volume_status,
+                &mut self.pending_volume,
+            ),
+        };
+        if seq <= completed || field_status != CapabilityStatus::Supported {
+            return;
+        }
+        *pending = Some((seq, value));
+        let state = Arc::make_mut(&mut self.snapshot);
+        match field {
+            OptionField::Rate => state.rate = Some(value),
+            OptionField::Pitch => state.pitch = Some(value),
+            OptionField::Volume => state.volume = Some(value),
+        }
+    }
+}
+
 /// Moves a potentially blocking speech driver off the terminal event loop.
 ///
 /// The worker owns the backend. The foreground owns only a bounded mailbox and
@@ -501,9 +618,9 @@ enum NextRequest {
 pub struct BoundedAsyncDriver {
     mailbox: Arc<Mailbox>,
     ordered_utterances: Arc<AtomicBool>,
-    option_state: Arc<Mutex<OptionState>>,
+    option_state: Arc<Mutex<PublishedOptionSlot>>,
     initial_rate: f32,
-    requested_rate: Option<f32>,
+    requested_rate: Option<(u64, f32)>,
     worker: Option<thread::JoinHandle<()>>,
     shutdown_backend: Option<Box<dyn FnOnce() + Send>>,
     next_compatibility_id: u64,
@@ -533,9 +650,12 @@ impl BoundedAsyncDriver {
         D: Driver + Send + 'static,
     {
         let initial_rate = driver.get_rate();
-        let initial_option_state = driver.option_state();
+        let initial_option_state = driver.option_state_snapshot();
+        let initial_revision = driver.option_state_revision();
         let ordered_utterances = Arc::new(AtomicBool::new(driver.supports_ordered_utterances()));
-        let option_state = Arc::new(Mutex::new(initial_option_state));
+        let option_state = Arc::new(Mutex::new(PublishedOptionSlot::new(Arc::clone(
+            &initial_option_state,
+        ))));
         let mailbox = Arc::new(Mailbox::new());
         let worker_mailbox = Arc::clone(&mailbox);
         let worker_ordered_utterances = Arc::clone(&ordered_utterances);
@@ -548,6 +668,8 @@ impl BoundedAsyncDriver {
                     &worker_mailbox,
                     &worker_ordered_utterances,
                     &worker_option_state,
+                    initial_option_state,
+                    initial_revision,
                 );
             })?;
         Ok(Self {
@@ -560,6 +682,31 @@ impl BoundedAsyncDriver {
             shutdown_backend,
             next_compatibility_id: 1,
         })
+    }
+
+    fn read_option_status(
+        &self,
+        get_status: impl FnOnce(&OptionState) -> CapabilityStatus,
+    ) -> CapabilityStatus {
+        self.option_state
+            .lock()
+            .map(|slot| get_status(&slot.snapshot))
+            .unwrap_or(CapabilityStatus::Unknown)
+    }
+
+    fn apply_optimistic_option(
+        &self,
+        status: CapabilityStatus,
+        field: OptionField,
+        seq: u64,
+        value: f32,
+    ) {
+        if status != CapabilityStatus::Supported {
+            return;
+        }
+        if let Ok(mut slot) = self.option_state.lock() {
+            slot.record_optimistic(field, seq, value);
+        }
     }
 }
 
@@ -622,10 +769,25 @@ impl Driver for BoundedAsyncDriver {
     }
 
     fn get_rate(&self) -> f32 {
-        // Preserve the foreground snapshot of an absolute assignment. Key
-        // adjustments are computed from the backend on the worker.
-        self.requested_rate
-            .or_else(|| self.option_state.lock().ok().and_then(|state| state.rate))
+        // Preserve the foreground snapshot of an absolute assignment while the
+        // request is in flight. Once the worker completes that sequence, the
+        // backend's published snapshot is authoritative (falling back to the
+        // requested rate only before deferred startup establishes capabilities).
+        self.option_state
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                if let Some((seq, rate)) = self.requested_rate
+                    && seq > slot.completed_seqs.rate
+                {
+                    return Some(rate);
+                }
+                slot.snapshot.rate.or_else(|| {
+                    (slot.snapshot.rate_status == CapabilityStatus::Unknown)
+                        .then(|| self.requested_rate.map(|(_, rate)| rate))
+                        .flatten()
+                })
+            })
             .unwrap_or(self.initial_rate)
     }
 
@@ -633,15 +795,20 @@ impl Driver for BoundedAsyncDriver {
         if !rate_is_normalized(rate) {
             return Err(anyhow!("speech rate must be between 0 and 100 inclusive"));
         }
-        self.mailbox.enqueue_rate(rate)?;
-        self.requested_rate = Some(rate);
+        if let Some(seq) = self.mailbox.enqueue_rate(rate)? {
+            self.requested_rate = Some((seq, rate));
+        }
         Ok(())
     }
 
     fn option_state(&self) -> OptionState {
+        (*self.option_state_snapshot()).clone()
+    }
+
+    fn option_state_snapshot(&self) -> Arc<OptionState> {
         self.option_state
             .lock()
-            .map(|state| state.clone())
+            .map(|slot| Arc::clone(&slot.snapshot))
             .unwrap_or_default()
     }
 
@@ -649,20 +816,13 @@ impl Driver for BoundedAsyncDriver {
         if !rate_is_normalized(rate) {
             return Err(anyhow!("speech rate must be between 0 and 100 inclusive"));
         }
-        let status = self
-            .option_state
-            .lock()
-            .map(|state| state.rate_status)
-            .unwrap_or(CapabilityStatus::Unknown);
+        let status = self.read_option_status(|state| state.rate_status);
         if status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
         }
-        self.mailbox.enqueue_rate(rate)?;
-        self.requested_rate = Some(rate);
-        if status == CapabilityStatus::Supported
-            && let Ok(mut state) = self.option_state.lock()
-        {
-            state.rate = Some(rate);
+        if let Some(seq) = self.mailbox.enqueue_rate(rate)? {
+            self.requested_rate = Some((seq, rate));
+            self.apply_optimistic_option(status, OptionField::Rate, seq, rate);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -672,7 +832,8 @@ impl Driver for BoundedAsyncDriver {
         increase: bool,
         announcement: Option<UtteranceId>,
     ) -> DriverResult<()> {
-        self.mailbox
+        let _ = self
+            .mailbox
             .enqueue_rate_adjustment(increase, announcement)?;
         self.requested_rate = None;
         Ok(())
@@ -682,19 +843,12 @@ impl Driver for BoundedAsyncDriver {
         if !pitch.is_finite() {
             return Err(anyhow!("speech pitch must be finite"));
         }
-        let status = self
-            .option_state
-            .lock()
-            .map(|state| state.pitch_status)
-            .unwrap_or(CapabilityStatus::Unknown);
+        let status = self.read_option_status(|state| state.pitch_status);
         if status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
         }
-        self.mailbox.enqueue_pitch(pitch)?;
-        if status == CapabilityStatus::Supported
-            && let Ok(mut state) = self.option_state.lock()
-        {
-            state.pitch = Some(pitch);
+        if let Some(seq) = self.mailbox.enqueue_pitch(pitch)? {
+            self.apply_optimistic_option(status, OptionField::Pitch, seq, pitch);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -703,19 +857,12 @@ impl Driver for BoundedAsyncDriver {
         if !volume.is_finite() {
             return Err(anyhow!("speech volume must be finite"));
         }
-        let status = self
-            .option_state
-            .lock()
-            .map(|state| state.volume_status)
-            .unwrap_or(CapabilityStatus::Unknown);
+        let status = self.read_option_status(|state| state.volume_status);
         if status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
         }
-        self.mailbox.enqueue_volume(volume)?;
-        if status == CapabilityStatus::Supported
-            && let Ok(mut state) = self.option_state.lock()
-        {
-            state.volume = Some(volume);
+        if let Some(seq) = self.mailbox.enqueue_volume(volume)? {
+            self.apply_optimistic_option(status, OptionField::Volume, seq, volume);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -724,11 +871,7 @@ impl Driver for BoundedAsyncDriver {
         if voice_id.is_empty() {
             return Err(anyhow!("speech voice ID must not be empty"));
         }
-        let status = self
-            .option_state
-            .lock()
-            .map(|state| state.voice_selection_status)
-            .unwrap_or(CapabilityStatus::Unknown);
+        let status = self.read_option_status(|state| state.voice_selection_status);
         if status == CapabilityStatus::Unsupported {
             return Ok(SetOptionOutcome::Unsupported);
         }
@@ -788,14 +931,67 @@ impl BoundedAsyncDriver {
     }
 }
 
+enum PublishedOptionState {
+    Revision(u64),
+    Snapshot(Arc<OptionState>),
+}
+
+fn maybe_publish_option_state(
+    driver: &impl Driver,
+    option_state: &Mutex<PublishedOptionSlot>,
+    processed_seqs: OptionSeqs,
+    published_seqs: &mut OptionSeqs,
+    published_state: &mut PublishedOptionState,
+) {
+    let seqs_changed = processed_seqs != *published_seqs;
+    if let Some(revision) = driver.option_state_revision() {
+        if !seqs_changed
+            && matches!(published_state, PublishedOptionState::Revision(last) if *last == revision)
+        {
+            return;
+        }
+        let snapshot = driver.option_state_snapshot();
+        if let Ok(mut published) = option_state.lock() {
+            published.completed_seqs = processed_seqs;
+            published.snapshot = published.overlay_pending(snapshot);
+        }
+        *published_seqs = processed_seqs;
+        *published_state = PublishedOptionState::Revision(revision);
+        return;
+    }
+    let current = driver.option_state();
+    if !seqs_changed
+        && let PublishedOptionState::Snapshot(last_published) = published_state
+        && current == **last_published
+    {
+        return;
+    }
+    let snapshot = Arc::new(current);
+    if let Ok(mut published) = option_state.lock() {
+        published.completed_seqs = processed_seqs;
+        published.snapshot = published.overlay_pending(Arc::clone(&snapshot));
+    }
+    *published_seqs = processed_seqs;
+    *published_state = PublishedOptionState::Snapshot(snapshot);
+}
+
 fn run_worker(
     mut driver: impl Driver,
     mailbox: &Mailbox,
     ordered_utterances: &AtomicBool,
-    option_state: &Mutex<OptionState>,
+    option_state: &Mutex<PublishedOptionSlot>,
+    initial_option_state: Arc<OptionState>,
+    initial_revision: Option<u64>,
 ) {
     let mut failures = 0u64;
+    let mut processed_seqs = OptionSeqs::default();
+    let mut published_seqs = OptionSeqs::default();
+    let mut published_state = match initial_revision {
+        Some(revision) => PublishedOptionState::Revision(revision),
+        None => PublishedOptionState::Snapshot(initial_option_state),
+    };
     loop {
+        let mut published_for_start = false;
         let result = match mailbox.next_request(EVENT_POLL_INTERVAL) {
             NextRequest::Request(Request::Speak {
                 id,
@@ -809,17 +1005,26 @@ fn run_worker(
             NextRequest::Request(Request::Pause) => driver.pause(),
             NextRequest::Request(Request::Resume) => driver.resume(),
             NextRequest::Request(Request::Toggle) => driver.toggle(),
-            NextRequest::Request(Request::SetRate(rate)) => driver.set_rate(rate),
+            NextRequest::Request(Request::SetRate { rate, seq }) => {
+                processed_seqs.rate = seq;
+                driver.set_rate(rate)
+            }
             NextRequest::Request(Request::AdjustRate {
                 increase,
                 announcement,
-            }) => apply_rate_adjustment(&mut driver, increase, announcement.as_ref(), |id| {
-                mailbox.is_current_rate_announcement(id)
-            }),
-            NextRequest::Request(Request::SetPitch(pitch)) => {
+                seq,
+            }) => {
+                processed_seqs.rate = seq;
+                apply_rate_adjustment(&mut driver, increase, announcement.as_ref(), |id| {
+                    mailbox.is_current_rate_announcement(id)
+                })
+            }
+            NextRequest::Request(Request::SetPitch { pitch, seq }) => {
+                processed_seqs.pitch = seq;
                 driver.set_pitch_option(pitch).map(|_| ())
             }
-            NextRequest::Request(Request::SetVolume(volume)) => {
+            NextRequest::Request(Request::SetVolume { volume, seq }) => {
+                processed_seqs.volume = seq;
                 driver.set_volume_option(volume).map(|_| ())
             }
             NextRequest::Request(Request::SetVoice(voice_id)) => {
@@ -829,9 +1034,14 @@ fn run_worker(
             NextRequest::Request(Request::Start(completed)) => {
                 let result = driver.start();
                 ordered_utterances.store(driver.supports_ordered_utterances(), Ordering::Release);
-                if let Ok(mut published) = option_state.lock() {
-                    *published = driver.option_state();
-                }
+                maybe_publish_option_state(
+                    &driver,
+                    option_state,
+                    processed_seqs,
+                    &mut published_seqs,
+                    &mut published_state,
+                );
+                published_for_start = true;
                 let report = match &result {
                     Ok(()) => Ok(()),
                     Err(error) => Err(format!("{error:#}")),
@@ -842,9 +1052,15 @@ fn run_worker(
             NextRequest::Idle => driver.poll(),
             NextRequest::Shutdown => break,
         };
-        ordered_utterances.store(driver.supports_ordered_utterances(), Ordering::Release);
-        if let Ok(mut published) = option_state.lock() {
-            *published = driver.option_state();
+        if !published_for_start {
+            ordered_utterances.store(driver.supports_ordered_utterances(), Ordering::Release);
+            maybe_publish_option_state(
+                &driver,
+                option_state,
+                processed_seqs,
+                &mut published_seqs,
+                &mut published_state,
+            );
         }
         if let Err(error) = result {
             failures = failures.saturating_add(1);
@@ -1074,7 +1290,7 @@ mod tests {
         assert!(mailbox.is_current_rate_announcement(&latest));
         assert!(matches!(
             mailbox.next_request(Duration::ZERO),
-            NextRequest::Request(Request::SetRate(52.0))
+            NextRequest::Request(Request::SetRate { rate, .. }) if rate == 52.0
         ));
         assert!(matches!(
             mailbox.next_request(Duration::ZERO),
@@ -1082,7 +1298,7 @@ mod tests {
         ));
         assert!(matches!(
             mailbox.next_request(Duration::ZERO),
-            NextRequest::Request(Request::SetRate(65.0))
+            NextRequest::Request(Request::SetRate { rate, .. }) if rate == 65.0
         ));
         assert!(matches!(
             mailbox.next_request(Duration::ZERO),
@@ -1246,5 +1462,841 @@ mod tests {
             mailbox.next_request(Duration::ZERO),
             NextRequest::Request(Request::Toggle)
         ));
+    }
+
+    #[test]
+    fn idle_worker_ticks_do_not_republish_or_clone_unchanged_option_state() {
+        use crate::speech::{SetOptionOutcome, Speech, protocol::VoiceInfo};
+        use std::{
+            collections::BTreeMap,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize},
+            },
+        };
+
+        struct RevisionDriver {
+            state: Arc<OptionState>,
+            revision: u64,
+            polls: Arc<AtomicUsize>,
+            snapshot_reads: Arc<AtomicUsize>,
+            pending_voice_publish: Arc<AtomicBool>,
+        }
+
+        impl Driver for RevisionDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                if self
+                    .pending_voice_publish
+                    .swap(false, super::Ordering::SeqCst)
+                {
+                    let next_voice = self
+                        .state
+                        .voices
+                        .as_ref()
+                        .and_then(|voices| voices.get(1))
+                        .cloned();
+                    Arc::make_mut(&mut self.state).voice = next_voice;
+                    self.revision += 1;
+                }
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                self.state.rate.unwrap_or(50.0)
+            }
+
+            fn set_rate(&mut self, rate: f32) -> anyhow::Result<()> {
+                Arc::make_mut(&mut self.state).rate = Some(rate);
+                self.revision += 1;
+                Ok(())
+            }
+
+            fn option_state(&self) -> OptionState {
+                self.snapshot_reads.fetch_add(1, super::Ordering::SeqCst);
+                (*self.state).clone()
+            }
+
+            fn option_state_snapshot(&self) -> Arc<OptionState> {
+                self.snapshot_reads.fetch_add(1, super::Ordering::SeqCst);
+                Arc::clone(&self.state)
+            }
+
+            fn option_state_revision(&self) -> Option<u64> {
+                Some(self.revision)
+            }
+
+            fn set_pitch_option(&mut self, pitch: f32) -> anyhow::Result<SetOptionOutcome> {
+                Arc::make_mut(&mut self.state).pitch = Some(pitch);
+                self.revision += 1;
+                Ok(SetOptionOutcome::Accepted)
+            }
+        }
+
+        let voice_a = VoiceInfo {
+            id: "voice-a".to_owned(),
+            name: "Voice A".to_owned(),
+            language: "en-US".to_owned(),
+            gender: None,
+            extensions: BTreeMap::new(),
+        };
+        let voice_b = VoiceInfo {
+            id: "voice-b".to_owned(),
+            name: "Voice B".to_owned(),
+            language: "en-GB".to_owned(),
+            gender: None,
+            extensions: BTreeMap::new(),
+        };
+        let voices: Arc<[VoiceInfo]> = vec![voice_a.clone(), voice_b].into();
+        let initial_state = Arc::new(OptionState {
+            sound_cues: true,
+            rate: Some(50.0),
+            rate_status: CapabilityStatus::Supported,
+            pitch: Some(1.0),
+            pitch_status: CapabilityStatus::Supported,
+            volume: Some(0.9),
+            volume_status: CapabilityStatus::Supported,
+            voice: Some(voice_a),
+            voice_status: CapabilityStatus::Supported,
+            voice_selection_status: CapabilityStatus::Supported,
+            voices: Some(Arc::clone(&voices)),
+            voice_list_pending: false,
+        });
+        let polls = Arc::new(AtomicUsize::new(0));
+        let snapshot_reads = Arc::new(AtomicUsize::new(0));
+        let pending_voice_publish = Arc::new(AtomicBool::new(false));
+        let driver = BoundedAsyncDriver::new(RevisionDriver {
+            state: initial_state,
+            revision: 1,
+            polls: Arc::clone(&polls),
+            snapshot_reads: Arc::clone(&snapshot_reads),
+            pending_voice_publish: Arc::clone(&pending_voice_publish),
+        })
+        .unwrap();
+
+        let initial_published = driver.option_state_snapshot();
+        assert_eq!(snapshot_reads.load(super::Ordering::SeqCst), 1);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while polls.load(super::Ordering::SeqCst) < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for idle polls"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(snapshot_reads.load(super::Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(
+            &driver.option_state_snapshot(),
+            &initial_published
+        ));
+
+        let mut speech = Speech::new(Box::new(driver));
+        let strong_before = Arc::strong_count(&voices);
+        assert!(speech.tones());
+        assert_eq!(speech.rate(), Some(50.0));
+        assert_eq!(speech.pitch(), Some(1.0));
+        assert_eq!(speech.volume(), Some(0.9));
+        assert_eq!(Arc::strong_count(&voices), strong_before);
+
+        speech.set_pitch_option(0.75).unwrap();
+        let wait_pitch = Instant::now() + Duration::from_secs(1);
+        while snapshot_reads.load(super::Ordering::SeqCst) < 2 {
+            assert!(
+                Instant::now() < wait_pitch,
+                "timed out waiting for pitch publication"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(speech.pitch(), Some(0.75));
+        assert!(Arc::ptr_eq(
+            speech.voices().as_ref().expect("voice list retained"),
+            &voices
+        ));
+
+        pending_voice_publish.store(true, super::Ordering::SeqCst);
+        let wait_voice = Instant::now() + Duration::from_secs(1);
+        while speech.voice().as_ref().map(|voice| voice.id.as_str()) != Some("voice-b") {
+            assert!(
+                Instant::now() < wait_voice,
+                "timed out waiting for async voice publication"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(snapshot_reads.load(super::Ordering::SeqCst), 3);
+        assert!(Arc::ptr_eq(
+            speech.voices().as_ref().expect("voice list still shared"),
+            &voices
+        ));
+
+        let idle_after = polls.load(super::Ordering::SeqCst) + 5;
+        let wait_idle = Instant::now() + Duration::from_secs(1);
+        while polls.load(super::Ordering::SeqCst) < idle_after {
+            assert!(
+                Instant::now() < wait_idle,
+                "timed out waiting for post-update idle polls"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(snapshot_reads.load(super::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn unrevisioned_driver_idle_ticks_do_not_republish_unchanged_option_state() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct UnrevisionedDriver {
+            started: bool,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl Driver for UnrevisionedDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn option_state(&self) -> OptionState {
+                if self.started {
+                    OptionState {
+                        rate: Some(50.0),
+                        rate_status: CapabilityStatus::Supported,
+                        ..OptionState::default()
+                    }
+                } else {
+                    OptionState::default()
+                }
+            }
+
+            fn start(&mut self) -> anyhow::Result<()> {
+                self.started = true;
+                Ok(())
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut driver = BoundedAsyncDriver::new(UnrevisionedDriver {
+            started: false,
+            polls: Arc::clone(&polls),
+        })
+        .unwrap();
+        let before = driver.option_state_snapshot();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while polls.load(super::Ordering::SeqCst) < 5 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for idle polls"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(Arc::ptr_eq(&driver.option_state_snapshot(), &before));
+
+        driver.start().unwrap();
+        let after = driver.option_state_snapshot();
+        assert!(!Arc::ptr_eq(&before, &after));
+        assert_eq!(after.rate_status, CapabilityStatus::Supported);
+        assert_eq!(after.rate, Some(50.0));
+    }
+
+    #[test]
+    fn optimistic_write_rolls_back_after_non_transport_error_or_unsupported_outcome() {
+        use crate::speech::{SetOptionOutcome, protocol::VoiceInfo};
+        use anyhow::anyhow;
+        use std::{
+            collections::BTreeMap,
+            sync::{Arc, atomic::AtomicUsize},
+        };
+
+        struct RejectingOptionDriver {
+            state: Arc<OptionState>,
+            revision: u64,
+            use_revision: bool,
+            pitch_attempts: Arc<AtomicUsize>,
+            volume_attempts: Arc<AtomicUsize>,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl Driver for RejectingOptionDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                self.state.rate.unwrap_or(50.0)
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Err(anyhow!("rpc set_rate rejected"))
+            }
+
+            fn option_state(&self) -> OptionState {
+                (*self.state).clone()
+            }
+
+            fn option_state_snapshot(&self) -> Arc<OptionState> {
+                Arc::clone(&self.state)
+            }
+
+            fn option_state_revision(&self) -> Option<u64> {
+                self.use_revision.then_some(self.revision)
+            }
+
+            fn set_pitch_option(&mut self, _pitch: f32) -> anyhow::Result<SetOptionOutcome> {
+                self.pitch_attempts.fetch_add(1, super::Ordering::SeqCst);
+                Err(anyhow!("rpc set_pitch rejected"))
+            }
+
+            fn set_volume_option(&mut self, _volume: f32) -> anyhow::Result<SetOptionOutcome> {
+                self.volume_attempts.fetch_add(1, super::Ordering::SeqCst);
+                Ok(SetOptionOutcome::Unsupported)
+            }
+        }
+
+        let voices: Arc<[VoiceInfo]> = vec![VoiceInfo {
+            id: "voice-a".to_owned(),
+            name: "Voice A".to_owned(),
+            language: "en-US".to_owned(),
+            gender: None,
+            extensions: BTreeMap::new(),
+        }]
+        .into();
+
+        for use_revision in [true, false] {
+            let pitch_attempts = Arc::new(AtomicUsize::new(0));
+            let volume_attempts = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let mut driver = BoundedAsyncDriver::new(RejectingOptionDriver {
+                state: Arc::new(OptionState {
+                    rate: Some(50.0),
+                    rate_status: CapabilityStatus::Supported,
+                    pitch: Some(1.0),
+                    pitch_status: CapabilityStatus::Supported,
+                    volume: Some(0.8),
+                    volume_status: CapabilityStatus::Supported,
+                    voices: Some(Arc::clone(&voices)),
+                    ..OptionState::default()
+                }),
+                revision: 1,
+                use_revision,
+                pitch_attempts: Arc::clone(&pitch_attempts),
+                volume_attempts: Arc::clone(&volume_attempts),
+                polls: Arc::clone(&polls),
+            })
+            .unwrap();
+
+            assert_eq!(
+                driver.set_rate_option(75.0).unwrap(),
+                SetOptionOutcome::Accepted
+            );
+            assert_eq!(
+                driver.set_pitch_option(0.25).unwrap(),
+                SetOptionOutcome::Accepted
+            );
+            assert_eq!(
+                driver.set_volume_option(0.3).unwrap(),
+                SetOptionOutcome::Accepted
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while pitch_attempts.load(super::Ordering::SeqCst) < 1
+                || volume_attempts.load(super::Ordering::SeqCst) < 1
+            {
+                assert!(Instant::now() < deadline, "timed out waiting for worker");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let target_polls = polls.load(super::Ordering::SeqCst) + 2;
+            while polls.load(super::Ordering::SeqCst) < target_polls {
+                assert!(Instant::now() < deadline, "timed out waiting for reconcile");
+                thread::sleep(Duration::from_millis(2));
+            }
+
+            let snapshot = driver.option_state_snapshot();
+            assert_eq!(snapshot.rate, Some(50.0));
+            assert_eq!(driver.get_rate(), 50.0);
+            assert_eq!(snapshot.pitch, Some(1.0));
+            assert_eq!(snapshot.volume, Some(0.8));
+            assert!(Arc::ptr_eq(
+                snapshot.voices.as_ref().expect("voice list preserved"),
+                &voices
+            ));
+        }
+    }
+
+    #[test]
+    fn worker_ahead_rejected_or_clamped_write_never_leaks_to_snapshot_or_get_rate() {
+        use super::OptionField;
+        use crate::speech::SetOptionOutcome;
+        use anyhow::anyhow;
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct ClampAndRejectDriver {
+            state: Arc<OptionState>,
+            revision: u64,
+            rate_calls: Arc<AtomicUsize>,
+            pitch_calls: Arc<AtomicUsize>,
+            polls: Arc<AtomicUsize>,
+        }
+
+        impl Driver for ClampAndRejectDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                self.state.rate.unwrap_or(50.0)
+            }
+
+            fn set_rate(&mut self, rate: f32) -> anyhow::Result<()> {
+                self.rate_calls.fetch_add(1, super::Ordering::SeqCst);
+                if rate > 80.0 {
+                    return Err(anyhow!("rpc set_rate rejected"));
+                }
+                let clamped = rate.clamp(20.0, 70.0);
+                Arc::make_mut(&mut self.state).rate = Some(clamped);
+                self.revision += 1;
+                Ok(())
+            }
+
+            fn option_state(&self) -> OptionState {
+                (*self.state).clone()
+            }
+
+            fn option_state_snapshot(&self) -> Arc<OptionState> {
+                Arc::clone(&self.state)
+            }
+
+            fn option_state_revision(&self) -> Option<u64> {
+                Some(self.revision)
+            }
+
+            fn set_pitch_option(&mut self, pitch: f32) -> anyhow::Result<SetOptionOutcome> {
+                self.pitch_calls.fetch_add(1, super::Ordering::SeqCst);
+                if pitch < 0.0 {
+                    return Err(anyhow!("rpc set_pitch rejected"));
+                }
+                let clamped = pitch.clamp(0.5, 0.85);
+                Arc::make_mut(&mut self.state).pitch = Some(clamped);
+                self.revision += 1;
+                Ok(SetOptionOutcome::Accepted)
+            }
+        }
+
+        let rate_calls = Arc::new(AtomicUsize::new(0));
+        let pitch_calls = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mut driver = BoundedAsyncDriver::new(ClampAndRejectDriver {
+            state: Arc::new(OptionState {
+                rate: Some(50.0),
+                rate_status: CapabilityStatus::Supported,
+                pitch: Some(0.6),
+                pitch_status: CapabilityStatus::Supported,
+                ..OptionState::default()
+            }),
+            revision: 1,
+            rate_calls: Arc::clone(&rate_calls),
+            pitch_calls: Arc::clone(&pitch_calls),
+            polls: Arc::clone(&polls),
+        })
+        .unwrap();
+
+        // Simulate the worker rejecting a pitch write (leaving driver revision
+        // unchanged!) BEFORE `apply_optimistic_option` runs on the foreground.
+        let pitch_status = driver.read_option_status(|state| state.pitch_status);
+        let pitch_seq = driver.mailbox.enqueue_pitch(-1.0).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pitch_calls.load(super::Ordering::SeqCst) < 1
+            || driver.option_state.lock().unwrap().completed_seqs.pitch < pitch_seq
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker pitch rejection"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        driver.apply_optimistic_option(pitch_status, OptionField::Pitch, pitch_seq, -1.0);
+        assert_eq!(driver.option_state_snapshot().pitch, Some(0.6));
+
+        // Same worker-ahead race for a rejected rate write: neither snapshot
+        // nor `get_rate()` may retain the rejected value.
+        let rate_status = driver.read_option_status(|state| state.rate_status);
+        let rate_seq = driver.mailbox.enqueue_rate(90.0).unwrap().unwrap();
+        while rate_calls.load(super::Ordering::SeqCst) < 1
+            || driver.option_state.lock().unwrap().completed_seqs.rate < rate_seq
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for worker rate rejection"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        driver.requested_rate = Some((rate_seq, 90.0));
+        driver.apply_optimistic_option(rate_status, OptionField::Rate, rate_seq, 90.0);
+        assert_eq!(driver.option_state_snapshot().rate, Some(50.0));
+        assert_eq!(driver.get_rate(), 50.0);
+
+        // Simulate worker-ahead clamped pitch write before `apply_optimistic_option`.
+        let pitch_seq_2 = driver.mailbox.enqueue_pitch(0.95).unwrap().unwrap();
+        while pitch_calls.load(super::Ordering::SeqCst) < 2
+            || driver.option_state_snapshot().pitch != Some(0.85)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for clamped pitch publish"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        driver.apply_optimistic_option(pitch_status, OptionField::Pitch, pitch_seq_2, 0.95);
+        assert_eq!(driver.option_state_snapshot().pitch, Some(0.85));
+
+        // Normal foreground-first clamped writes for both pitch and rate
+        // reconcile cleanly and keep `get_rate()` aligned with `snapshot.rate`.
+        assert_eq!(
+            driver.set_pitch_option(0.2).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        assert_eq!(
+            driver.set_rate_option(80.0).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pitch_calls.load(super::Ordering::SeqCst) < 3
+            || rate_calls.load(super::Ordering::SeqCst) < 2
+            || driver.option_state_snapshot().pitch != Some(0.5)
+            || driver.option_state_snapshot().rate != Some(70.0)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for reconciled clamped rate/pitch"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let target_polls = polls.load(super::Ordering::SeqCst) + 3;
+        while polls.load(super::Ordering::SeqCst) < target_polls {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for idle polls"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(driver.option_state_snapshot().pitch, Some(0.5));
+        assert_eq!(driver.option_state_snapshot().rate, Some(70.0));
+        assert_eq!(driver.get_rate(), 70.0);
+    }
+
+    #[test]
+    fn completing_one_option_request_preserves_later_still_pending_option_fields() {
+        use crate::speech::SetOptionOutcome;
+        use std::sync::{Arc, mpsc};
+
+        struct GatedOptionDriver {
+            state: Arc<OptionState>,
+            revision: u64,
+            pitch_entered: mpsc::SyncSender<()>,
+            pitch_release: mpsc::Receiver<()>,
+            volume_entered: mpsc::SyncSender<()>,
+            volume_release: mpsc::Receiver<()>,
+        }
+
+        impl Driver for GatedOptionDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn option_state(&self) -> OptionState {
+                (*self.state).clone()
+            }
+
+            fn option_state_snapshot(&self) -> Arc<OptionState> {
+                Arc::clone(&self.state)
+            }
+
+            fn option_state_revision(&self) -> Option<u64> {
+                Some(self.revision)
+            }
+
+            fn set_pitch_option(&mut self, pitch: f32) -> anyhow::Result<SetOptionOutcome> {
+                let _ = self.pitch_entered.send(());
+                let _ = self.pitch_release.recv();
+                let clamped = pitch.clamp(0.5, 0.85);
+                Arc::make_mut(&mut self.state).pitch = Some(clamped);
+                self.revision += 1;
+                Ok(SetOptionOutcome::Accepted)
+            }
+
+            fn set_volume_option(&mut self, volume: f32) -> anyhow::Result<SetOptionOutcome> {
+                let _ = self.volume_entered.send(());
+                let _ = self.volume_release.recv();
+                let clamped = volume.clamp(0.0, 0.6);
+                Arc::make_mut(&mut self.state).volume = Some(clamped);
+                self.revision += 1;
+                Ok(SetOptionOutcome::Accepted)
+            }
+        }
+
+        let (pitch_entered_tx, pitch_entered_rx) = mpsc::sync_channel(1);
+        let (pitch_release_tx, pitch_release_rx) = mpsc::sync_channel(1);
+        let (volume_entered_tx, volume_entered_rx) = mpsc::sync_channel(1);
+        let (volume_release_tx, volume_release_rx) = mpsc::sync_channel(1);
+        let mut driver = BoundedAsyncDriver::new(GatedOptionDriver {
+            state: Arc::new(OptionState {
+                pitch: Some(0.6),
+                pitch_status: CapabilityStatus::Supported,
+                volume: Some(0.5),
+                volume_status: CapabilityStatus::Supported,
+                ..OptionState::default()
+            }),
+            revision: 1,
+            pitch_entered: pitch_entered_tx,
+            pitch_release: pitch_release_rx,
+            volume_entered: volume_entered_tx,
+            volume_release: volume_release_rx,
+        })
+        .unwrap();
+
+        assert_eq!(
+            driver.set_pitch_option(0.95).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        pitch_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered pitch setter");
+
+        // While pitch is in flight, queue volume optimistically (`0.9`).
+        assert_eq!(
+            driver.set_volume_option(0.9).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        assert_eq!(driver.option_state_snapshot().volume, Some(0.9));
+
+        // Let pitch finish (`0.95` clamped to `0.85`). Worker then immediately
+        // enters `set_volume_option` and blocks before completing volume.
+        pitch_release_tx.send(()).unwrap();
+        volume_entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered volume setter");
+
+        // Pitch completion must publish `0.85` WITHOUT erasing the pending
+        // optimistic `volume = Some(0.9)`.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while driver.option_state_snapshot().pitch != Some(0.85) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pitch completion"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(driver.option_state_snapshot().volume, Some(0.9));
+
+        // Release volume (`0.9` clamped to `0.6`) and verify final convergence.
+        volume_release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while driver.option_state_snapshot().volume != Some(0.6) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for volume completion"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(driver.option_state_snapshot().pitch, Some(0.85));
+    }
+
+    #[test]
+    fn capability_transition_to_unsupported_clears_and_blocks_optimistic_writes() {
+        use super::{OptionField, PublishedOptionSlot};
+        use crate::speech::{SetOptionOutcome, SpeechServerSpec};
+        use std::sync::{Arc, mpsc};
+
+        // 1. Unit check on `PublishedOptionSlot`: `overlay_pending` clears pending
+        // entries whose capability became Unsupported, and `record_optimistic`
+        // refuses to write when the slot capability is not Supported.
+        let mut slot = PublishedOptionSlot::new(Arc::new(OptionState {
+            rate: Some(50.0),
+            rate_status: CapabilityStatus::Supported,
+            pitch: Some(1.0),
+            pitch_status: CapabilityStatus::Supported,
+            volume: Some(0.8),
+            volume_status: CapabilityStatus::Supported,
+            ..OptionState::default()
+        }));
+        slot.record_optimistic(OptionField::Rate, 1, 75.0);
+        slot.record_optimistic(OptionField::Pitch, 1, 0.5);
+        slot.record_optimistic(OptionField::Volume, 1, 0.4);
+
+        let downgraded = Arc::new(OptionState {
+            rate_status: CapabilityStatus::Unsupported,
+            pitch_status: CapabilityStatus::Unsupported,
+            volume_status: CapabilityStatus::Unsupported,
+            ..OptionState::default()
+        });
+        slot.snapshot = slot.overlay_pending(downgraded);
+        assert_eq!(slot.snapshot.rate, None);
+        assert_eq!(slot.snapshot.pitch, None);
+        assert_eq!(slot.snapshot.volume, None);
+        assert!(slot.pending_rate.is_none());
+        assert!(slot.pending_pitch.is_none());
+        assert!(slot.pending_volume.is_none());
+
+        // Losing-the-lock ordering: `record_optimistic` arrives after the slot
+        // has already transitioned to `Unsupported` (even with `seq > completed`).
+        slot.record_optimistic(OptionField::Rate, 2, 80.0);
+        slot.record_optimistic(OptionField::Pitch, 2, 0.6);
+        slot.record_optimistic(OptionField::Volume, 2, 0.3);
+        assert_eq!(slot.snapshot.rate, None);
+        assert_eq!(slot.snapshot.pitch, None);
+        assert_eq!(slot.snapshot.volume, None);
+        assert!(slot.pending_rate.is_none());
+        assert!(slot.pending_pitch.is_none());
+        assert!(slot.pending_volume.is_none());
+
+        // 2. End-to-end worker check: server reconfiguration drops capability
+        // support while an option request is in flight (`configure_server`
+        // uses `push_front`, so it executes before a queued `SetPitch`).
+        struct ReconfiguringDriver {
+            state: Arc<OptionState>,
+            revision: u64,
+            configure_entered: mpsc::SyncSender<()>,
+            configure_release: mpsc::Receiver<()>,
+        }
+
+        impl Driver for ReconfiguringDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn option_state(&self) -> OptionState {
+                (*self.state).clone()
+            }
+
+            fn option_state_snapshot(&self) -> Arc<OptionState> {
+                Arc::clone(&self.state)
+            }
+
+            fn option_state_revision(&self) -> Option<u64> {
+                Some(self.revision)
+            }
+
+            fn configure_server(&mut self, _spec: SpeechServerSpec) -> anyhow::Result<()> {
+                let _ = self.configure_entered.send(());
+                let _ = self.configure_release.recv();
+                self.state = Arc::new(OptionState {
+                    pitch_status: CapabilityStatus::Unsupported,
+                    ..OptionState::default()
+                });
+                self.revision += 1;
+                Ok(())
+            }
+
+            fn set_pitch_option(&mut self, _pitch: f32) -> anyhow::Result<SetOptionOutcome> {
+                Ok(SetOptionOutcome::Unsupported)
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let mut driver = BoundedAsyncDriver::new(ReconfiguringDriver {
+            state: Arc::new(OptionState {
+                pitch: Some(1.0),
+                pitch_status: CapabilityStatus::Supported,
+                ..OptionState::default()
+            }),
+            revision: 1,
+            configure_entered: entered_tx,
+            configure_release: release_rx,
+        })
+        .unwrap();
+
+        driver.configure_server(SpeechServerSpec::Native).unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered configure_server");
+
+        // Foreground reads `Supported` before `configure_server` publishes,
+        // enqueues `SetPitch`, and applies optimistic `0.4`.
+        assert_eq!(
+            driver.set_pitch_option(0.4).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        assert_eq!(driver.option_state_snapshot().pitch, Some(0.4));
+
+        // Let `configure_server` finish and downgrade `pitch_status` to
+        // `Unsupported`: `overlay_pending` must drop the pending `0.4`.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while driver.option_state_snapshot().pitch_status != CapabilityStatus::Unsupported {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Unsupported capability publication"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(driver.option_state_snapshot().pitch, None);
     }
 }

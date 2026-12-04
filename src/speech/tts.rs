@@ -1,5 +1,6 @@
 use super::{CapabilityStatus, Driver, OptionState, SetOptionOutcome};
 use anyhow::Result as DriverResult;
+use std::sync::Arc;
 use tts::{
     Tts,
     host::RateScale,
@@ -27,6 +28,8 @@ pub struct TtsDriver {
     pitch_bounds: Option<(f32, f32)>,
     volume: Option<f32>,
     volume_bounds: Option<(f32, f32)>,
+    option_state: Arc<OptionState>,
+    option_revision: u64,
 }
 
 impl TtsDriver {
@@ -65,6 +68,27 @@ impl TtsDriver {
         } else {
             (None, None)
         };
+        let option_state = Arc::new(OptionState {
+            rate: rate_scale.map(|_| rate),
+            rate_status: if rate_scale.is_some() {
+                CapabilityStatus::Supported
+            } else {
+                CapabilityStatus::Unsupported
+            },
+            pitch,
+            pitch_status: if pitch_bounds.is_some() {
+                CapabilityStatus::Supported
+            } else {
+                CapabilityStatus::Unsupported
+            },
+            volume,
+            volume_status: if volume_bounds.is_some() {
+                CapabilityStatus::Supported
+            } else {
+                CapabilityStatus::Unsupported
+            },
+            ..OptionState::default()
+        });
         Ok(TtsDriver {
             tts,
             rate,
@@ -73,6 +97,8 @@ impl TtsDriver {
             pitch_bounds,
             volume,
             volume_bounds,
+            option_state,
+            option_revision: 0,
         })
     }
 }
@@ -118,46 +144,21 @@ impl Driver for TtsDriver {
             .into());
         }
         self.rate = scale.normalize(native_rate);
+        Arc::make_mut(&mut self.option_state).rate = Some(self.rate);
+        self.option_revision = self.option_revision.wrapping_add(1);
         Ok(())
     }
 
     fn option_state(&self) -> OptionState {
-        if self.rate_scale.is_some() {
-            OptionState {
-                rate: Some(self.rate),
-                rate_status: CapabilityStatus::Supported,
-                pitch: self.pitch,
-                pitch_status: if self.pitch_bounds.is_some() {
-                    CapabilityStatus::Supported
-                } else {
-                    CapabilityStatus::Unsupported
-                },
-                volume: self.volume,
-                volume_status: if self.volume_bounds.is_some() {
-                    CapabilityStatus::Supported
-                } else {
-                    CapabilityStatus::Unsupported
-                },
-                ..OptionState::default()
-            }
-        } else {
-            OptionState {
-                rate_status: CapabilityStatus::Unsupported,
-                pitch: self.pitch,
-                pitch_status: if self.pitch_bounds.is_some() {
-                    CapabilityStatus::Supported
-                } else {
-                    CapabilityStatus::Unsupported
-                },
-                volume: self.volume,
-                volume_status: if self.volume_bounds.is_some() {
-                    CapabilityStatus::Supported
-                } else {
-                    CapabilityStatus::Unsupported
-                },
-                ..OptionState::default()
-            }
-        }
+        (*self.option_state).clone()
+    }
+
+    fn option_state_snapshot(&self) -> Arc<OptionState> {
+        Arc::clone(&self.option_state)
+    }
+
+    fn option_state_revision(&self) -> Option<u64> {
+        Some(self.option_revision)
     }
 
     fn set_rate_option(&mut self, rate: f32) -> DriverResult<SetOptionOutcome> {
@@ -178,6 +179,8 @@ impl Driver for TtsDriver {
         let pitch = pitch.clamp(min, max);
         self.tts.set_pitch(pitch).map_err(backend_error)?;
         self.pitch = Some(pitch);
+        Arc::make_mut(&mut self.option_state).pitch = Some(pitch);
+        self.option_revision = self.option_revision.wrapping_add(1);
         Ok(SetOptionOutcome::Accepted)
     }
 
@@ -191,6 +194,8 @@ impl Driver for TtsDriver {
         let volume = volume.clamp(min, max);
         self.tts.set_volume(volume).map_err(backend_error)?;
         self.volume = Some(volume);
+        Arc::make_mut(&mut self.option_state).volume = Some(volume);
+        self.option_revision = self.option_revision.wrapping_add(1);
         Ok(SetOptionOutcome::Accepted)
     }
 }

@@ -11,6 +11,7 @@ use crate::{
 };
 use anyhow::{Context, anyhow};
 use mlua::{Error, IntoLua, Lua, Result, Value};
+use std::sync::Arc;
 
 pub(super) fn get(access: &ReaderAccess, name: &str) -> Result<OptionValue> {
     access.with(|sr| get_option(sr, name).map_err(Error::external))
@@ -91,7 +92,7 @@ pub(super) enum OptionValue {
     Number(Option<f32>),
     Text(Option<String>),
     Server(SpeechServerSpec),
-    Voices(Option<Vec<VoiceInfo>>),
+    Voices(Option<Arc<[VoiceInfo]>>),
 }
 
 impl IntoLua for OptionValue {
