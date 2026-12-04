@@ -1548,4 +1548,157 @@ mod tests {
         assert_eq!(*pitches.borrow(), [-2.0, 2.5]);
         assert_eq!(*volumes.borrow(), [-2.0, 2.5]);
     }
+
+    #[test]
+    fn symbols_proxy_stays_synced_with_symbol_map_after_full_table_assignment() {
+        let mut reader = screen_reader();
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r##"
+                    local proxy = lector.symbols
+                    assert(next(lector.symbols) == nil)
+
+                    local initial = {
+                        ["!"] = { "bang", "all", "never", false },
+                        ["?"] = { "query", "most", "before", true },
+                    }
+                    lector.symbols = initial
+
+                    assert(lector.symbols == proxy)
+                    assert(next(lector.symbols) == nil)
+                    assert(lector.symbols["."] == nil)
+                    assert(lector.symbols["!"][1] == "bang")
+                    assert(lector.symbols["?"][1] == "query")
+
+                    lector.symbols["!"] = { "exclaim", "some", "after", true }
+                    assert(lector.symbols["!"][1] == "exclaim")
+                    assert(lector.symbols["!"][2] == "some")
+                    assert(lector.symbols["!"][3] == "after")
+                    assert(lector.symbols["!"][4] == true)
+                    assert(initial["!"][1] == "bang")
+
+                    lector.symbols["?"] = nil
+                    assert(lector.symbols["?"] == nil)
+
+                    lector.symbols["@"] = { "at", "all", "never", false }
+                    assert(lector.symbols["@"][1] == "at")
+                    assert(initial["@"] == nil)
+
+                    initial["!"] = { "mutated", "none", "never", false }
+                    initial["#"] = { "hash", "all", "never", false }
+                    assert(lector.symbols["!"][1] == "exclaim")
+                    assert(lector.symbols["#"] == nil)
+                "##,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        let bang = reader
+            .speech()
+            .symbol("!")
+            .expect("updated symbol should exist in SymbolMap");
+        assert_eq!(bang.replacement, "exclaim");
+        assert!(bang.level == Level::Some);
+        assert_eq!(bang.include_original.to_string(), "after");
+        assert!(bang.repeat);
+        assert!(reader.speech().symbol("?").is_none());
+        assert_eq!(reader.speech().symbol("@").unwrap().replacement, "at");
+        assert!(reader.speech().symbol("#").is_none());
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r##"
+                    lector.symbols = {
+                        ["#"] = { "pound", "all", "never", false },
+                    }
+                    assert(next(lector.symbols) == nil)
+                    assert(lector.symbols["!"] == nil)
+                    assert(lector.symbols["@"] == nil)
+                    assert(lector.symbols["#"][1] == "pound")
+
+                    lector.symbols["#"] = nil
+                    assert(lector.symbols["#"] == nil)
+                "##,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert!(reader.speech().symbol("!").is_none());
+        assert!(reader.speech().symbol("@").is_none());
+        assert!(reader.speech().symbol("#").is_none());
+    }
+
+    #[test]
+    fn symbols_full_table_assignment_rejects_invalid_tables_without_partial_mutation() {
+        let mut reader = screen_reader();
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r#"
+                    lector.symbols = {
+                        ["!"] = { "bang", "all", "never", false },
+                    }
+
+                    local invalid_tables = {
+                        "not-a-table",
+                        123,
+                        { [1] = { "one", "all", "never", false } },
+                        { ["?"] = "not-a-table" },
+                        { ["?"] = { "query", "all", "never" } },
+                        {
+                            ["@"] = { "at", "all", "never", false },
+                            ["?"] = { "query", "invalid-level", "never", false },
+                        },
+                        {
+                            ["@"] = { "at", "all", "never", false },
+                            ["?"] = { "query", "all", "invalid-include", false },
+                        },
+                        {
+                            ["@"] = { "at", "all", "never", false },
+                            ["?"] = { true, "all", "never", false },
+                        },
+                        {
+                            ["@"] = { "at", "all", "never", false },
+                            ["?"] = { nil, "all", "never", false },
+                        },
+                    }
+
+                    for _, candidate in ipairs(invalid_tables) do
+                        assert(not pcall(function() lector.symbols = candidate end))
+                        assert(lector.symbols["!"][1] == "bang")
+                        assert(lector.symbols["@"] == nil)
+                        assert(lector.symbols["?"] == nil)
+                    end
+                    assert(not pcall(function() lector.symbols = nil end))
+                    assert(lector.symbols["!"][1] == "bang")
+                "#,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert_eq!(reader.speech().symbol("!").unwrap().replacement, "bang");
+        assert!(reader.speech().symbol("@").is_none());
+        assert!(reader.speech().symbol("?").is_none());
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r#"
+                    lector.symbols["!"] = nil
+                    assert(lector.symbols["!"] == nil)
+                "#,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert!(reader.speech().symbol("!").is_none());
+    }
 }

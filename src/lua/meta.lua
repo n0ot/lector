@@ -371,13 +371,7 @@ local tbl_lector_mt = {
                 end
             end
 
-            callbacks.clear_symbols()
-
-            for symbol, replacement_def in pairs(v) do
-                callbacks.set_symbol(symbol, replacement_def)
-            end
-
-            tbl_lector_symbols = setmetatable(v, tbl_lector_symbols_mt)
+            callbacks.replace_symbols(v)
         elseif k == "bindings" then
             error("assign individual bindings via lector.bindings[key] = value", 2)
         elseif k == "hooks" then

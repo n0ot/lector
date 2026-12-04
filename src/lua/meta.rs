@@ -18,7 +18,7 @@ macro_rules! add_callbacks_common {
         set_binding = $set_binding:expr,
         get_binding = $get_binding:expr,
         get_symbol = $get_symbol:expr,
-        clear_symbols = $clear_symbols:expr,
+        replace_symbols = $replace_symbols:expr,
         set_hook = $set_hook:expr,
         get_hook = $get_hook:expr,
         get_clipboard_text = $get_clipboard_text:expr,
@@ -35,7 +35,7 @@ macro_rules! add_callbacks_common {
         $tbl.set("set_binding", $set_binding)?;
         $tbl.set("get_binding", $get_binding)?;
         $tbl.set("get_symbol", $get_symbol)?;
-        $tbl.set("clear_symbols", $clear_symbols)?;
+        $tbl.set("replace_symbols", $replace_symbols)?;
         $tbl.set("set_hook", $set_hook)?;
         $tbl.set("get_hook", $get_hook)?;
         $tbl.set("get_clipboard_text", $get_clipboard_text)?;
@@ -84,24 +84,7 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
     let set_symbol = lua.create_function({
         let access = access.clone();
         move |_, (key, value): (String, mlua::Value)| {
-            let symbol = match value {
-                Value::Nil => None,
-                Value::Table(table) => Some((
-                    table.get::<String>(1)?,
-                    table
-                        .get::<String>(2)?
-                        .parse::<symbols::Level>()
-                        .context("parse level")
-                        .to_lua_result()?,
-                    table
-                        .get::<String>(3)?
-                        .parse::<symbols::IncludeOriginal>()
-                        .context("parse include_original")
-                        .to_lua_result()?,
-                    table.get::<bool>(4)?,
-                )),
-                _ => return Err(Error::runtime("symbol value must be a table or nil")),
-            };
+            let symbol = parse_symbol_value(value)?;
             access.with_mut(|sr| {
                 if let Some((replacement, level, include_original, repeat)) = symbol {
                     sr.speech_mut()
@@ -152,11 +135,26 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
             }
         }
     })?;
-    let clear_symbols = lua.create_function({
+    let replace_symbols = lua.create_function({
         let access = access.clone();
-        move |_, ()| {
+        move |_, table: Table| {
+            let mut parsed = Vec::new();
+            for pair in table.pairs::<Value, Value>() {
+                let (key, value) = pair?;
+                let Value::String(key) = key else {
+                    return Err(Error::runtime("symbol name must be a string"));
+                };
+                let key = lua_utf8(&key, "symbol name").to_lua_result()?;
+                if let Some(symbol) = parse_symbol_value(value)? {
+                    parsed.push((key, symbol));
+                }
+            }
             with_screen_reader_mut(&access, |sr| {
                 sr.speech_mut().clear_symbols();
+                for (key, (replacement, level, include_original, repeat)) in parsed {
+                    sr.speech_mut()
+                        .set_symbol(&key, &replacement, level, include_original, repeat);
+                }
                 Ok(())
             })
         }
@@ -237,7 +235,7 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
         set_binding = set_binding,
         get_binding = get_binding,
         get_symbol = get_symbol,
-        clear_symbols = clear_symbols,
+        replace_symbols = replace_symbols,
         set_hook = set_hook,
         get_hook = get_hook,
         get_clipboard_text = get_clipboard_text,
@@ -247,6 +245,29 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
         get_clipboard_index = get_clipboard_index,
         set_clipboard_index = set_clipboard_index,
     )
+}
+
+fn parse_symbol_value(
+    value: Value,
+) -> Result<Option<(String, symbols::Level, symbols::IncludeOriginal, bool)>> {
+    match value {
+        Value::Nil => Ok(None),
+        Value::Table(table) => Ok(Some((
+            table.get::<String>(1)?,
+            table
+                .get::<String>(2)?
+                .parse::<symbols::Level>()
+                .context("parse level")
+                .to_lua_result()?,
+            table
+                .get::<String>(3)?
+                .parse::<symbols::IncludeOriginal>()
+                .context("parse include_original")
+                .to_lua_result()?,
+            table.get::<bool>(4)?,
+        ))),
+        _ => Err(Error::runtime("symbol value must be a table or nil")),
+    }
 }
 
 fn clipboard_register(name: &str) -> anyhow::Result<ClipboardRegister> {
