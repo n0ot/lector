@@ -265,8 +265,12 @@ impl TableModel {
     }
 
     pub(crate) fn cell_bounds_for_row(&self, row: u16, col_idx: usize) -> Option<Range<u16>> {
-        if let Some(spans) = self.row_spans.get(&row) {
-            return spans.get(col_idx).cloned();
+        if let Some(span) = self
+            .row_spans
+            .get(&row)
+            .and_then(|spans| spans.get(col_idx))
+        {
+            return Some(span.clone());
         }
         self.columns
             .get(col_idx)
@@ -277,7 +281,9 @@ impl TableModel {
         let Some(delim) = self.delimiter else {
             return;
         };
-        if let Some(spans) = pipe_row_cell_spans(view.screen(), row, delim) {
+        if let Some(spans) = pipe_row_cell_spans(view.screen(), row, delim)
+            && spans.len() == self.columns.len()
+        {
             self.row_spans.insert(row, spans);
         } else {
             self.row_spans.remove(&row);

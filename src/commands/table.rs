@@ -537,14 +537,12 @@ fn ensure_state(sr: &mut ScreenReader, view: &mut View) -> bool {
 
 fn move_to_cell(view: &mut View, state: &TableState, row: u16) {
     let row = state.model().clamp_row(row);
-    if let Some(span) = state.cell_bounds_for_row(row) {
-        let target_col = if span.is_empty() {
-            span.start
-        } else {
-            first_text_col(view, row, span.start, span.end - 1).unwrap_or(span.start)
-        };
-        view.set_review_cursor_position((row, target_col));
-    }
+    let target_col = match state.cell_bounds_for_row(row) {
+        Some(span) if span.is_empty() => span.start,
+        Some(span) => first_text_col(view, row, span.start, span.end - 1).unwrap_or(span.start),
+        None => view.review_cursor_position().1,
+    };
+    view.set_review_cursor_position((row, target_col));
 }
 
 fn current_cell_text_bounds(sr: &ScreenReader, view: &View) -> Option<(u16, u16)> {
@@ -786,5 +784,24 @@ mod tests {
         view.process_changes(b"\x1B[3;1H|a|b|c|");
         character_read(&mut sr, &mut view).unwrap();
         assert_eq!(output.borrow().as_slice(), ["b"]);
+    }
+
+    #[test]
+    fn pipe_row_redraw_with_fewer_columns_still_moves_across_rows() {
+        let (mut sr, _output) = screen_reader();
+        let mut view = View::new(5, 20);
+        view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a|b|c|\r\n|d|e|f|");
+        view.set_review_cursor_position((2, 5));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+
+        // Redraw row 3 in-place with fewer columns (`|d|e|`).
+        view.process_changes(b"\x1B[4;1H|d|e|\x1B[K");
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 3);
+
+        row_move(&mut sr, &mut view, RowMove::Previous).unwrap();
+        assert_eq!(view.review_cursor_position().0, 2);
     }
 }
