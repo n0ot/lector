@@ -525,29 +525,49 @@ fn ensure_state(sr: &mut ScreenReader, view: &mut View) -> bool {
             move_to_cell(view, state, target_row);
         }
         let (cursor_row, cursor_col) = view.review_cursor_position();
-        if let Some(current_col) = state
-            .model()
-            .matched_column_for_row_col(cursor_row, cursor_col)
-            && current_col < state.model().column_count()
+        if cursor_row != row {
+            state.model_mut().refresh_pipe_row(view, cursor_row);
+        }
+        if state.unmatched_cursor() == Some((cursor_row, cursor_col))
+            && state.cell_bounds_for_row(cursor_row).is_none()
         {
-            state.set_current_col(current_col);
-        } else if state.current_col() >= state.model().column_count() {
-            state.set_current_col(0);
+            // Keep `current_col` stable while the cursor stays on the missing-cell placeholder.
+        } else {
+            state.set_unmatched_cursor(None);
+            if let Some(current_col) = state
+                .model()
+                .matched_column_for_row_col(cursor_row, cursor_col)
+                && current_col < state.model().column_count()
+            {
+                state.set_current_col(current_col);
+            } else if state.current_col() >= state.model().column_count() {
+                state.set_current_col(0);
+            }
         }
     }
     true
 }
 
-fn move_to_cell(view: &mut View, state: &TableState, row: u16) {
+fn move_to_cell(view: &mut View, state: &mut TableState, row: u16) {
     let row = state.model().clamp_row(row);
     let target_col = match state.cell_bounds_for_row(row) {
-        Some(span) if span.is_empty() => span.start,
-        Some(span) => first_text_col(view, row, span.start, span.end - 1).unwrap_or(span.start),
-        None => state
-            .model()
-            .past_row_spans_col(row)
-            .unwrap_or_else(|| view.review_cursor_position().1)
-            .min(view.size().1.saturating_sub(1)),
+        Some(span) if span.is_empty() => {
+            state.set_unmatched_cursor(None);
+            span.start
+        }
+        Some(span) => {
+            state.set_unmatched_cursor(None);
+            first_text_col(view, row, span.start, span.end - 1).unwrap_or(span.start)
+        }
+        None => {
+            let col = state
+                .model()
+                .past_row_spans_col(row)
+                .unwrap_or_else(|| view.review_cursor_position().1)
+                .min(view.size().1.saturating_sub(1));
+            state.set_unmatched_cursor(Some((row, col)));
+            col
+        }
     };
     view.set_review_cursor_position((row, target_col));
 }
@@ -880,5 +900,79 @@ mod tests {
         assert_eq!(view.review_cursor_position(), (2, 5));
         assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
         assert_eq!(output.borrow().as_slice(), ["c"]);
+    }
+
+    #[test]
+    fn right_edge_narrowed_rows_preserve_column_index_and_clear_on_external_move() {
+        // Case A: `|longer|ee` fills all 10 columns (no trailing pipe).
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(5, 10);
+        view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a|b|c|\r\n|d|e|f|");
+        view.set_review_cursor_position((2, 5));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        view.process_changes(b"\x1B[4;1H|longer|ee");
+        output.borrow_mut().clear();
+
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 3);
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        character_read(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        row_move(&mut sr, &mut view, RowMove::Previous).unwrap();
+        assert_eq!(view.review_cursor_position(), (2, 5));
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        assert_eq!(output.borrow().as_slice(), ["c"]);
+
+        // External cursor move off the placeholder clears unmatched_cursor and syncs column.
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert!(
+            sr.table_session()
+                .navigation()
+                .unwrap()
+                .unmatched_cursor()
+                .is_some()
+        );
+        view.set_review_cursor_position((3, 1));
+        output.borrow_mut().clear();
+        character_read(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 0);
+        assert!(
+            sr.table_session()
+                .navigation()
+                .unwrap()
+                .unmatched_cursor()
+                .is_none()
+        );
+        assert_eq!(output.borrow().as_slice(), ["l"]);
+
+        // Case B: `|long|e||` in a 9-column view (trailing empty cell ends at cols - 1).
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(5, 9);
+        view.process_changes(b"|A|B|C|D|\r\n|-|-|-|-|\r\n|a|b|c|d|\r\n|e|f|g|h|");
+        view.set_review_cursor_position((2, 7));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 3);
+        view.process_changes(b"\x1B[4;1H|long|e||");
+        output.borrow_mut().clear();
+
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 3);
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 3);
+
+        character_read(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 3);
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        row_move(&mut sr, &mut view, RowMove::Previous).unwrap();
+        assert_eq!(view.review_cursor_position(), (2, 7));
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 3);
+        assert_eq!(output.borrow().as_slice(), ["d"]);
     }
 }

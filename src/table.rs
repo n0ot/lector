@@ -182,6 +182,7 @@ pub(crate) struct TableModel {
 pub(crate) struct TableState {
     model: TableModel,
     current_col: usize,
+    unmatched_cursor: Option<(u16, u16)>,
 }
 
 impl Column {
@@ -201,7 +202,11 @@ impl Column {
 
 impl TableState {
     pub(crate) fn new(model: TableModel, current_col: usize) -> Self {
-        Self { model, current_col }
+        Self {
+            model,
+            current_col,
+            unmatched_cursor: None,
+        }
     }
 
     pub(crate) fn model(&self) -> &TableModel {
@@ -218,6 +223,14 @@ impl TableState {
 
     pub(crate) fn set_current_col(&mut self, current_col: usize) {
         self.current_col = current_col;
+    }
+
+    pub(crate) fn unmatched_cursor(&self) -> Option<(u16, u16)> {
+        self.unmatched_cursor
+    }
+
+    pub(crate) fn set_unmatched_cursor(&mut self, cursor: Option<(u16, u16)>) {
+        self.unmatched_cursor = cursor;
     }
 
     pub(crate) fn current_column(&self) -> Option<&Column> {
