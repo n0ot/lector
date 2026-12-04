@@ -1,12 +1,14 @@
 use crate::{keymap::InputMode, terminal::TerminalSnapshot, view::View};
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 mod detection;
 
-pub(crate) use detection::{detect, detect_manual_from_header};
+pub(crate) use detection::{
+    DetectedTableKind, detect, detect_for_source, detect_manual_from_header, is_separator_text,
+};
 use detection::{
-    is_separator_row, pipe_delimited_cell_slice, pipe_delimited_cell_text,
-    row_has_fixed_width_columns,
+    has_outer_pipe_delimiters, is_separator_row, pipe_delimited_cell_slice,
+    pipe_delimited_cell_text, pipe_row_cell_spans, row_has_fixed_width_columns,
 };
 
 pub(crate) trait TerminalSurface {
@@ -34,10 +36,38 @@ impl TerminalSurface for TerminalSnapshot {
     }
 }
 
+/// Sorted, unique display-column tabstops shared between live and Review table setup.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Tabstops(Vec<u16>);
+
+impl Tabstops {
+    pub(crate) fn as_slice(&self) -> &[u16] {
+        &self.0
+    }
+
+    pub(crate) fn toggle(&mut self, col: u16) -> TabstopChange {
+        match self.0.binary_search(&col) {
+            Ok(index) => {
+                self.0.remove(index);
+                TabstopChange::Removed
+            }
+            Err(index) => {
+                self.0.insert(index, col);
+                TabstopChange::Added
+            }
+        }
+    }
+
+    pub(crate) fn at_or_before(&self, col: u16) -> Option<(usize, u16)> {
+        let index = self.0.partition_point(|candidate| *candidate <= col);
+        index.checked_sub(1).map(|index| (index, self.0[index]))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct SetupState {
     header_row: u16,
-    tabstops: Vec<u16>,
+    tabstops: Tabstops,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -52,20 +82,11 @@ impl SetupState {
     }
 
     pub(crate) fn tabstops(&self) -> &[u16] {
-        &self.tabstops
+        self.tabstops.as_slice()
     }
 
     pub(crate) fn toggle_tabstop(&mut self, col: u16) -> TabstopChange {
-        match self.tabstops.binary_search(&col) {
-            Ok(index) => {
-                self.tabstops.remove(index);
-                TabstopChange::Removed
-            }
-            Err(index) => {
-                self.tabstops.insert(index, col);
-                TabstopChange::Added
-            }
-        }
+        self.tabstops.toggle(col)
     }
 }
 
@@ -119,7 +140,7 @@ impl Session {
         self.navigation = None;
         self.setup = Some(SetupState {
             header_row,
-            tabstops: Vec::new(),
+            tabstops: Tabstops::default(),
         });
         previous
     }
@@ -152,6 +173,7 @@ pub(crate) struct TableModel {
     top: u16,
     bottom: u16,
     columns: Vec<Column>,
+    row_spans: BTreeMap<u16, Vec<Range<u16>>>,
     header_row: Option<u16>,
     delimiter: Option<char>,
 }
@@ -160,6 +182,7 @@ pub(crate) struct TableModel {
 pub(crate) struct TableState {
     model: TableModel,
     current_col: usize,
+    unmatched_cursor: Option<(u16, u16)>,
 }
 
 impl Column {
@@ -179,11 +202,19 @@ impl Column {
 
 impl TableState {
     pub(crate) fn new(model: TableModel, current_col: usize) -> Self {
-        Self { model, current_col }
+        Self {
+            model,
+            current_col,
+            unmatched_cursor: None,
+        }
     }
 
     pub(crate) fn model(&self) -> &TableModel {
         &self.model
+    }
+
+    pub(crate) fn model_mut(&mut self) -> &mut TableModel {
+        &mut self.model
     }
 
     pub(crate) fn current_col(&self) -> usize {
@@ -194,8 +225,20 @@ impl TableState {
         self.current_col = current_col;
     }
 
+    pub(crate) fn unmatched_cursor(&self) -> Option<(u16, u16)> {
+        self.unmatched_cursor
+    }
+
+    pub(crate) fn set_unmatched_cursor(&mut self, cursor: Option<(u16, u16)>) {
+        self.unmatched_cursor = cursor;
+    }
+
     pub(crate) fn current_column(&self) -> Option<&Column> {
         self.model.columns.get(self.current_col)
+    }
+
+    pub(crate) fn cell_bounds_for_row(&self, row: u16) -> Option<Range<u16>> {
+        self.model.cell_bounds_for_row(row, self.current_col)
     }
 }
 
@@ -212,6 +255,7 @@ impl TableModel {
             top,
             bottom,
             columns,
+            row_spans: BTreeMap::new(),
             header_row,
             delimiter,
         }
@@ -233,13 +277,57 @@ impl TableModel {
         self.header_row
     }
 
-    pub fn column_for_col(&self, col: u16) -> usize {
-        for (idx, column) in self.columns.iter().enumerate() {
-            if col >= column.start && col <= column.end {
-                return idx;
-            }
+    pub(crate) fn cell_bounds_for_row(&self, row: u16, col_idx: usize) -> Option<Range<u16>> {
+        if let Some(spans) = self.row_spans.get(&row) {
+            return spans.get(col_idx).cloned();
         }
-        0
+        self.columns
+            .get(col_idx)
+            .map(|col| col.start..col.end.saturating_add(1))
+    }
+
+    pub(crate) fn refresh_pipe_row<V: TerminalSurface + ?Sized>(&mut self, view: &V, row: u16) {
+        let Some(delim) = self.delimiter else {
+            return;
+        };
+        if let Some(spans) = pipe_row_cell_spans(view.screen(), row, delim) {
+            self.row_spans.insert(row, spans);
+        } else {
+            self.row_spans.remove(&row);
+        }
+    }
+
+    pub(crate) fn matched_column_for_row_col(&self, row: u16, col: u16) -> Option<usize> {
+        if let Some(spans) = self.row_spans.get(&row) {
+            if let Some(idx) = spans
+                .iter()
+                .position(|span| !span.is_empty() && col >= span.start && col < span.end)
+            {
+                return Some(idx);
+            }
+            return spans
+                .iter()
+                .position(|span| span.is_empty() && col == span.start);
+        }
+        self.columns
+            .iter()
+            .position(|column| col >= column.start && col <= column.end)
+    }
+
+    pub(crate) fn column_for_row_col(&self, row: u16, col: u16) -> usize {
+        self.matched_column_for_row_col(row, col).unwrap_or(0)
+    }
+
+    pub(crate) fn past_row_spans_col(&self, row: u16) -> Option<u16> {
+        self.row_spans.get(&row).and_then(|spans| {
+            spans.last().map(|span| {
+                if span.is_empty() {
+                    span.start.saturating_add(1)
+                } else {
+                    span.end
+                }
+            })
+        })
     }
 
     pub fn clamp_row(&self, row: u16) -> u16 {
@@ -268,9 +356,9 @@ impl TableModel {
         col_idx: usize,
     ) -> (String, Vec<Range<usize>>) {
         let screen = view.screen();
-        if self.delimiter == Some('|') {
+        if let Some(delim) = self.delimiter {
             let (line, links) = screen.contents_with_links(row, 0, row, view.size().1);
-            if let Some(text) = pipe_delimited_cell_slice(&line, col_idx) {
+            if let Some(text) = pipe_delimited_cell_slice(&line, col_idx, delim) {
                 if text.is_empty() {
                     return (String::new(), Vec::new());
                 }
@@ -383,10 +471,10 @@ impl TableModel {
         row: u16,
         preferred: usize,
     ) -> usize {
-        if self.delimiter == Some('|') {
+        if let Some(delim) = self.delimiter {
             let line = view.line(row);
             return nearest_matching_column(self.columns.len(), preferred, |col| {
-                pipe_delimited_cell_text(&line, col).is_some_and(|text| !text.is_empty())
+                pipe_delimited_cell_text(&line, col, delim).is_some_and(|text| !text.is_empty())
             });
         }
         nearest_matching_column(self.columns.len(), preferred, |col| {
@@ -403,19 +491,33 @@ impl TableModel {
             return false;
         }
 
-        if self.delimiter.is_none() {
-            return !row_has_fixed_width_columns(view.screen(), row);
-        }
+        let Some(delim) = self.delimiter else {
+            if row_has_fixed_width_columns(view.screen(), row) {
+                return false;
+            }
+            let respects_cuts = self.columns.iter().skip(1).all(|col| {
+                view.screen().cell(row, col.start).is_none_or(|cell| {
+                    !cell.is_wide_continuation() && cell.contents().trim().is_empty()
+                })
+            });
+            if !respects_cuts {
+                return true;
+            }
+            return (0..self.columns.len())
+                .filter(|&col| !self.cell_text(view, row, col).is_empty())
+                .take(2)
+                .count()
+                < 2;
+        };
 
         let line = view.line(row);
-        let trimmed = line.trim();
-        if !(trimmed.starts_with('|') && trimmed.ends_with('|')) {
+        if !has_outer_pipe_delimiters(&line, delim) {
             return false;
         }
 
         (0..self.columns.len())
             .filter(|&col| {
-                pipe_delimited_cell_text(trimmed, col).is_some_and(|text| !text.is_empty())
+                pipe_delimited_cell_text(&line, col, delim).is_some_and(|text| !text.is_empty())
             })
             .take(2)
             .count()
@@ -547,6 +649,7 @@ mod tests {
                 top: 4,
                 bottom: 8,
                 columns: vec![Column { start: 0, end: 2 }, Column { start: 3, end: 7 }],
+                row_spans: BTreeMap::new(),
                 header_row: Some(4),
                 delimiter: None,
             },
@@ -571,6 +674,7 @@ mod tests {
                 top: 0,
                 bottom: 2,
                 columns: vec![Column { start: 0, end: 2 }, Column { start: 3, end: 5 }],
+                row_spans: BTreeMap::new(),
                 header_row: Some(0),
                 delimiter: None,
             },
@@ -597,7 +701,7 @@ mod tests {
     fn toggling_tabstops_keeps_them_sorted_and_unique() {
         let mut setup = SetupState {
             header_row: 0,
-            tabstops: Vec::new(),
+            tabstops: Tabstops::default(),
         };
         assert_eq!(setup.toggle_tabstop(8), TabstopChange::Added);
         assert_eq!(setup.toggle_tabstop(3), TabstopChange::Added);
@@ -609,12 +713,12 @@ mod tests {
 
     #[test]
     fn pipe_cell_text_handles_optional_outer_delimiters_and_missing_cells() {
-        assert_eq!(pipe_delimited_cell_text("A | B | C", 0), Some("A"));
-        assert_eq!(pipe_delimited_cell_text("A | B | C", 2), Some("C"));
-        assert_eq!(pipe_delimited_cell_text("| A | B |", 0), Some("A"));
-        assert_eq!(pipe_delimited_cell_text("| A | B |", 1), Some("B"));
-        assert_eq!(pipe_delimited_cell_text("| A | B |", 9), Some(""));
-        assert_eq!(pipe_delimited_cell_text("no delimiters", 0), None);
+        assert_eq!(pipe_delimited_cell_text("A | B | C", 0, '|'), Some("A"));
+        assert_eq!(pipe_delimited_cell_text("A | B | C", 2, '|'), Some("C"));
+        assert_eq!(pipe_delimited_cell_text("| A | B |", 0, '|'), Some("A"));
+        assert_eq!(pipe_delimited_cell_text("| A | B |", 1, '|'), Some("B"));
+        assert_eq!(pipe_delimited_cell_text("| A | B |", 9, '|'), Some(""));
+        assert_eq!(pipe_delimited_cell_text("no delimiters", 0, '|'), None);
     }
 
     #[test]
@@ -681,5 +785,178 @@ mod tests {
         assert_eq!(model.header_text(&snapshot, 0).as_deref(), Some("Name"));
         assert_eq!(model.cell_text(&snapshot, 2, 0), "Ada");
         assert_eq!(model.cell_text(&snapshot, 2, 1), "37");
+    }
+
+    #[test]
+    fn unicode_box_pipe_table_detects_headers_separators_and_cells() {
+        let view = view_with_lines(
+            6,
+            24,
+            &[
+                "┌───────┬─────┐",
+                "│ Label │ Qty │",
+                "├───────┼─────┤",
+                "│ alpha │ 10  │",
+                "│ beta  │ 25  │",
+                "└───────┴─────┘",
+            ],
+        );
+
+        let model = detect(&view, 0).expect("detect unicode box table from top border");
+        assert_eq!(model.top(), 0);
+        assert_eq!(model.bottom(), 5);
+        assert_eq!(model.header_row(), Some(1));
+        assert_eq!(model.column_count(), 2);
+        assert!(model.is_skippable_row(&view, 0));
+        assert!(model.is_skippable_row(&view, 2));
+        assert!(model.is_skippable_row(&view, 5));
+        assert_eq!(model.header_text(&view, 0).as_deref(), Some("Label"));
+        assert_eq!(model.header_text(&view, 1).as_deref(), Some("Qty"));
+        assert_eq!(model.cell_text(&view, 3, 0), "alpha");
+        assert_eq!(model.cell_text(&view, 3, 1), "10");
+        assert_eq!(model.next_data_row(&view, 1), Some(3));
+        assert_eq!(model.next_data_row(&view, 4), None);
+    }
+
+    #[test]
+    fn escaped_pipe_delimiters_stay_inside_cells() {
+        let view = view_with_lines(
+            4,
+            32,
+            &[
+                "| Key | Expr   |",
+                "| --- | ------ |",
+                r"| k1  | a \| b |",
+                r"| k2  | c \\|  |",
+            ],
+        );
+
+        let model = detect(&view, 2).expect("detect pipe table with escaped cell");
+        assert_eq!(model.header_row(), Some(0));
+        assert_eq!(model.column_count(), 2);
+        assert_eq!(model.cell_text(&view, 2, 0), "k1");
+        assert_eq!(model.cell_text(&view, 2, 1), r"a \| b");
+        // Row 3 has an even number of backslashes (`\\|`), so the pipe splits into 3 cells
+        // and ends the 2-column table at row 2.
+        assert_eq!(model.bottom(), 2);
+    }
+
+    #[test]
+    fn unicode_box_drawing_separators_require_three_structural_chars() {
+        let view = view_with_lines(6, 24, &["┌──┬──┐", "├──┼──┤", "━━━╋━━━", "──", "--", "-"]);
+
+        assert!(is_separator_row(&view, 0));
+        assert!(is_separator_row(&view, 1));
+        assert!(is_separator_row(&view, 2));
+        assert!(!is_separator_row(&view, 3));
+        assert!(!is_separator_row(&view, 4));
+        assert!(!is_separator_row(&view, 5));
+    }
+
+    #[test]
+    fn adjacent_single_space_command_line_is_excluded_from_fixed_width_table() {
+        let view = view_with_lines(
+            5,
+            24,
+            &["$ tool list", "ID   STATE", "a1   ready", "b2   idle", "$ "],
+        );
+
+        let model = detect(&view, 2).expect("detect fixed-width table");
+        assert_eq!(model.top(), 1);
+        assert_eq!(model.bottom(), 3);
+        assert_eq!(model.header_row(), Some(1));
+        assert_eq!(model.cell_text(&view, 2, 0), "a1");
+        assert_eq!(model.cell_text(&view, 2, 1), "ready");
+    }
+
+    #[test]
+    fn headerless_boxed_pipe_and_bottom_bordered_fixed_width_preserve_all_data_rows() {
+        let pipe_view = view_with_lines(4, 16, &["┌──┬──┐", "│a │1 │", "│b │2 │", "└──┴──┘"]);
+        let pipe_model = detect(&pipe_view, 1).expect("detect headerless boxed pipe table");
+        assert_eq!(pipe_model.top(), 0);
+        assert_eq!(pipe_model.bottom(), 3);
+        assert_eq!(pipe_model.header_row(), None);
+        assert_eq!(pipe_model.nearest_data_row(&pipe_view, 0), Some(1));
+        assert_eq!(pipe_model.next_data_row(&pipe_view, 1), Some(2));
+        assert_eq!(pipe_model.next_data_row(&pipe_view, 2), None);
+        assert_eq!(pipe_model.cell_text(&pipe_view, 1, 0), "a");
+        assert_eq!(pipe_model.cell_text(&pipe_view, 2, 1), "2");
+
+        let fixed_view = view_with_lines(3, 16, &["1  2  3", "4  5  6", "-------"]);
+        let fixed_model = detect(&fixed_view, 1).expect("detect bottom-bordered fixed-width table");
+        assert_eq!(fixed_model.top(), 0);
+        assert_eq!(fixed_model.bottom(), 2);
+        assert_eq!(fixed_model.header_row(), None);
+        assert_eq!(fixed_model.cell_text(&fixed_view, 0, 0), "1");
+        assert_eq!(fixed_model.cell_text(&fixed_view, 1, 2), "6");
+    }
+
+    #[test]
+    fn soft_wrapped_rows_do_not_form_live_table() {
+        let view = view_with_lines(4, 14, &["alpha   beta   gamma", "delta   eps"]);
+        assert!(view.screen().row_wrapped(0));
+        assert!(detect(&view, 0).is_none());
+        assert!(detect(&view, 1).is_none());
+        assert!(detect(&view, 2).is_none());
+    }
+
+    #[test]
+    fn combining_mark_on_pipe_keeps_cell_intact_in_live_mode() {
+        let view = view_with_lines(
+            3,
+            32,
+            &[
+                "| A | B | C |",
+                "|---|---|---|",
+                "| a |\u{0301} b | c | d |",
+            ],
+        );
+        let model = detect(&view, 2).expect("detect pipe table with combining mark");
+        assert_eq!(model.column_count(), 3);
+        assert_eq!(model.cell_text(&view, 2, 0), "a |\u{0301} b");
+        assert_eq!(model.cell_text(&view, 2, 1), "c");
+        assert_eq!(model.cell_text(&view, 2, 2), "d");
+    }
+
+    #[test]
+    fn banner_rows_are_skippable_consistently_in_live_mode() {
+        let pipe_view = view_with_lines(
+            5,
+            24,
+            &[
+                "| Name | Qty |",
+                "| ---- | --- |",
+                "| a    | 1   |",
+                "| Sec  |     |",
+                "| b    | 2   |",
+            ],
+        );
+        let pipe_model = detect(&pipe_view, 2).expect("detect pipe table with banner");
+        assert!(pipe_model.is_skippable_row(&pipe_view, 3));
+        assert_eq!(pipe_model.next_data_row(&pipe_view, 2), Some(4));
+
+        let fixed_view = view_with_lines(4, 24, &["ID   VAL", "a    1", "Section", "b    2"]);
+        let fixed_model = detect(&fixed_view, 1).expect("detect fixed table with banner");
+        assert!(fixed_model.is_skippable_row(&fixed_view, 2));
+        assert_eq!(fixed_model.next_data_row(&fixed_view, 1), Some(3));
+    }
+
+    #[test]
+    fn fixed_width_header_fallback_never_skips_numeric_first_row() {
+        let view = view_with_lines(3, 16, &["1  2", "x  3", "----"]);
+        let model = detect(&view, 0).expect("detect numeric-first fixed-width table");
+        assert_eq!(model.header_row(), None);
+        assert_eq!(model.nearest_data_row(&view, 0), Some(0));
+        assert_eq!(model.next_data_row(&view, 0), Some(1));
+        assert_eq!(model.cell_text(&view, 0, 0), "1");
+        assert_eq!(model.cell_text(&view, 1, 0), "x");
+    }
+
+    #[test]
+    fn manual_detection_rejects_soft_wrapped_header_row() {
+        let wrapped = view_with_lines(4, 10, &["alpha   beta", "gamma   delta"]);
+        assert!(wrapped.screen().row_wrapped(0));
+        assert!(detect_manual_from_header(&wrapped, 0, &[8]).is_none());
+        assert!(detect_manual_from_header(&wrapped, 1, &[8]).is_none());
     }
 }

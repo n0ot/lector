@@ -1,33 +1,443 @@
 use super::{Column, TableModel, TerminalSurface};
+use crate::review::document::ReviewDocument;
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
+use unicode_segmentation::UnicodeSegmentation;
 
 type View = dyn TerminalSurface;
 
-pub(super) fn pipe_delimited_cell_text(line: &str, col_idx: usize) -> Option<&str> {
-    pipe_delimited_cell_slice(line, col_idx).map(str::trim)
+const ANCHOR_RADIUS: usize = 2;
+const PIPE_DELIMITERS: [char; 2] = ['|', '│'];
+
+#[derive(Clone, Debug)]
+pub(crate) struct DetectedPipeRow {
+    pub(crate) row: usize,
+    pub(crate) left: u16,
+    pub(crate) right: u16,
+    pub(crate) cell_spans: Vec<Range<u16>>,
 }
 
-pub(super) fn pipe_delimited_cell_slice(line: &str, col_idx: usize) -> Option<&str> {
-    let (leading_delimiter, _) = pipe_cell_layout(line.trim())?;
-    Some(
-        line.split('|')
-            .nth(col_idx.saturating_add(leading_delimiter))
-            .unwrap_or_default(),
-    )
+#[derive(Clone, Debug)]
+pub(crate) enum DetectedTableKind {
+    Pipe {
+        delimiter: char,
+        columns: Vec<Column>,
+        rows: Vec<DetectedPipeRow>,
+    },
+    FixedWidth {
+        left: u16,
+        columns: Vec<Column>,
+        rows: Vec<usize>,
+    },
 }
 
-fn pipe_cell_layout(line: &str) -> Option<(usize, usize)> {
-    let delimiters = line.matches('|').count();
-    if delimiters == 0 {
+#[derive(Clone, Debug)]
+pub(crate) struct DetectedTable {
+    pub(crate) top: usize,
+    pub(crate) bottom: usize,
+    pub(crate) header_row: Option<usize>,
+    pub(crate) kind: DetectedTableKind,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DelimiterPos {
+    col: u16,
+    byte: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CachedRow {
+    text: String,
+    occupied: Vec<bool>,
+    line_end: u16,
+    pipe_delims: Vec<DelimiterPos>,
+    bar_delims: Vec<DelimiterPos>,
+    is_blank: bool,
+    is_separator: bool,
+    has_letters: bool,
+    has_fixed_width_columns: bool,
+}
+
+impl CachedRow {
+    fn cell_has_text(&self, col: u16) -> bool {
+        self.occupied
+            .get(usize::from(col))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn range_is_blank(&self, start: u16, end: u16) -> bool {
+        if start > end || self.occupied.is_empty() {
+            return true;
+        }
+        let start = usize::from(start);
+        if start >= self.occupied.len() {
+            return true;
+        }
+        let end = usize::from(end).min(self.occupied.len() - 1);
+        !self.occupied[start..=end].iter().any(|&occupied| occupied)
+    }
+
+    fn first_occupied_col(&self) -> Option<u16> {
+        self.occupied
+            .iter()
+            .position(|&occupied| occupied)
+            .and_then(|idx| u16::try_from(idx).ok())
+    }
+
+    fn delims(&self, delim: char) -> &[DelimiterPos] {
+        match delim {
+            '|' => &self.pipe_delims,
+            '│' => &self.bar_delims,
+            _ => &[],
+        }
+    }
+
+    fn has_leading_border(&self, delim: char) -> bool {
+        self.delims(delim)
+            .first()
+            .is_some_and(|first| self.text[..first.byte].trim().is_empty())
+    }
+
+    fn is_pipe_banner_row(&self, delim: char) -> bool {
+        let delims = self.delims(delim);
+        let (Some(first), Some(last)) = (delims.first(), delims.last()) else {
+            return false;
+        };
+        let delim_len = delim.len_utf8();
+        let has_leading = self.text[..first.byte].trim().is_empty();
+        let has_trailing = self.text[last.byte + delim_len..].trim().is_empty();
+        if !has_leading || !has_trailing {
+            return false;
+        }
+        delims
+            .windows(2)
+            .filter(|pair| {
+                !self.text[pair[0].byte + delim_len..pair[1].byte]
+                    .trim()
+                    .is_empty()
+            })
+            .take(2)
+            .count()
+            <= 1
+    }
+
+    fn pipe_cell_spans(&self, delim: char) -> Option<Vec<Range<u16>>> {
+        let delims = self.delims(delim);
+        let first = delims.first()?;
+        let last = delims.last()?;
+        let delim_len = delim.len_utf8();
+        let has_leading = self.text[..first.byte].trim().is_empty();
+        let has_trailing = self.text[last.byte + delim_len..].trim().is_empty();
+        if delims.len() == 1 && has_leading && has_trailing {
+            return None;
+        }
+
+        let mut spans = Vec::with_capacity(delims.len() + 1);
+        if !has_leading {
+            let start = self.first_occupied_col().unwrap_or(0).min(first.col);
+            spans.push(start..first.col);
+        }
+        for pair in delims.windows(2) {
+            spans.push(pair[0].col.saturating_add(1)..pair[1].col);
+        }
+        if !has_trailing {
+            let start = last.col.saturating_add(1);
+            let end = self.line_end.max(start);
+            spans.push(start..end);
+        }
+        (!spans.is_empty()).then_some(spans)
+    }
+}
+
+#[derive(Default)]
+struct RowBuilder {
+    text: String,
+    occupied: Vec<bool>,
+    pending_spaces: usize,
+    last_occupied_end: u16,
+    pipe_delims: Vec<DelimiterPos>,
+    bar_delims: Vec<DelimiterPos>,
+    consecutive_backslashes: usize,
+}
+
+impl RowBuilder {
+    fn push(&mut self, col: u16, grapheme: &str, wide_continuation: bool) {
+        if wide_continuation || !grapheme.trim().is_empty() {
+            let idx = usize::from(col);
+            if self.occupied.len() < idx {
+                self.occupied.resize(idx, false);
+            }
+            if self.occupied.len() == idx {
+                self.occupied.push(true);
+            } else {
+                self.occupied[idx] = true;
+            }
+            self.last_occupied_end = self.last_occupied_end.max(col.saturating_add(1));
+        }
+
+        if wide_continuation {
+            return;
+        }
+
+        if grapheme.is_empty() {
+            self.pending_spaces += 1;
+            self.consecutive_backslashes = 0;
+            return;
+        }
+
+        if self.pending_spaces > 0 {
+            self.text
+                .extend(std::iter::repeat_n(' ', self.pending_spaces));
+            self.pending_spaces = 0;
+        }
+
+        if grapheme == "\\" {
+            self.consecutive_backslashes += 1;
+        } else {
+            if self.consecutive_backslashes.is_multiple_of(2) {
+                if grapheme == "|" {
+                    self.pipe_delims.push(DelimiterPos {
+                        col,
+                        byte: self.text.len(),
+                    });
+                } else if grapheme == "│" {
+                    self.bar_delims.push(DelimiterPos {
+                        col,
+                        byte: self.text.len(),
+                    });
+                }
+            }
+            self.consecutive_backslashes = 0;
+        }
+
+        self.text.push_str(grapheme);
+    }
+
+    fn finish(self, raw_line_end: u16) -> CachedRow {
+        let is_blank = self.occupied.is_empty();
+        let is_separator = !is_blank && is_separator_text(&self.text);
+        let has_letters = !is_blank && self.text.chars().any(char::is_alphabetic);
+        let has_fixed_width_columns = !is_blank && fixed_width_column_count(&self.text) >= 2;
+        CachedRow {
+            text: self.text,
+            occupied: self.occupied,
+            line_end: raw_line_end.max(self.last_occupied_end),
+            pipe_delims: self.pipe_delims,
+            bar_delims: self.bar_delims,
+            is_blank,
+            is_separator,
+            has_letters,
+            has_fixed_width_columns,
+        }
+    }
+}
+
+pub(crate) trait TableSource {
+    fn row_count(&self) -> usize;
+    fn col_count(&self) -> u16;
+    fn is_soft_wrapped_part(&self, _row: usize) -> bool {
+        false
+    }
+    fn load_row(&self, row: usize) -> CachedRow;
+}
+
+impl<T: TerminalSurface + ?Sized> TableSource for T {
+    fn row_count(&self) -> usize {
+        usize::from(self.size().0)
+    }
+
+    fn col_count(&self) -> u16 {
+        self.size().1
+    }
+
+    fn is_soft_wrapped_part(&self, row: usize) -> bool {
+        let Ok(row_u16) = u16::try_from(row) else {
+            return false;
+        };
+        let screen = self.screen();
+        screen.row_wrapped(row_u16)
+            || row_u16
+                .checked_sub(1)
+                .is_some_and(|previous| screen.row_wrapped(previous))
+    }
+
+    fn load_row(&self, row: usize) -> CachedRow {
+        let Ok(row_u16) = u16::try_from(row) else {
+            return CachedRow::default();
+        };
+        let screen = self.screen();
+        let cols = self.size().1;
+        let mut builder = RowBuilder::default();
+        for col in 0..cols {
+            if let Some(cell) = screen.cell(row_u16, col) {
+                builder.push(col, cell.contents(), cell.is_wide_continuation());
+            }
+        }
+        builder.finish(0)
+    }
+}
+
+impl TableSource for ReviewDocument {
+    fn row_count(&self) -> usize {
+        self.row_count()
+    }
+
+    fn col_count(&self) -> u16 {
+        self.capture_cols()
+    }
+
+    fn is_soft_wrapped_part(&self, row: usize) -> bool {
+        self.is_wrapped_row(row)
+            || row
+                .checked_sub(1)
+                .is_some_and(|previous| self.is_wrapped_row(previous))
+    }
+
+    fn load_row(&self, row: usize) -> CachedRow {
+        let mut builder = RowBuilder::default();
+        let raw_line_end = self.visit_row_cells(row, |col, text, wide_continuation| {
+            builder.push(col, text, wide_continuation);
+        });
+        builder.finish(raw_line_end)
+    }
+}
+
+struct RowCache<'a, S: TableSource + ?Sized> {
+    source: &'a S,
+    row_count: usize,
+    col_count: u16,
+    rows: HashMap<usize, CachedRow>,
+}
+
+impl<'a, S: TableSource + ?Sized> RowCache<'a, S> {
+    fn new(source: &'a S) -> Self {
+        Self {
+            source,
+            row_count: source.row_count(),
+            col_count: source.col_count(),
+            rows: HashMap::new(),
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    fn col_count(&self) -> u16 {
+        self.col_count
+    }
+
+    fn is_soft_wrapped_part(&self, row: usize) -> bool {
+        self.source.is_soft_wrapped_part(row)
+    }
+
+    fn get(&mut self, row: usize) -> &CachedRow {
+        self.rows
+            .entry(row)
+            .or_insert_with(|| self.source.load_row(row))
+    }
+}
+
+fn unescaped_delimiter_bytes(line: &str, delim: char) -> Vec<usize> {
+    let mut encoded = [0u8; 4];
+    let delim_str = delim.encode_utf8(&mut encoded);
+    let mut positions = Vec::new();
+    let mut backslashes = 0usize;
+    for (byte, grapheme) in line.grapheme_indices(true) {
+        if grapheme == "\\" {
+            backslashes += 1;
+        } else {
+            if grapheme == delim_str && backslashes.is_multiple_of(2) {
+                positions.push(byte);
+            }
+            backslashes = 0;
+        }
+    }
+    positions
+}
+
+fn pipe_cell_byte_ranges(line: &str, delim: char) -> Option<(bool, bool, Vec<Range<usize>>)> {
+    let delims = unescaped_delimiter_bytes(line, delim);
+    let &first = delims.first()?;
+    let &last = delims.last()?;
+    let delim_len = delim.len_utf8();
+    let has_leading = line[..first].trim().is_empty();
+    let has_trailing = line[last + delim_len..].trim().is_empty();
+    if delims.len() == 1 && has_leading && has_trailing {
         return None;
     }
-    let leading = usize::from(line.starts_with('|'));
-    let trailing = usize::from(line.ends_with('|'));
-    let cells = delimiters + 1 - leading - trailing;
-    (cells > 0).then_some((leading, cells))
+
+    let mut ranges = Vec::with_capacity(delims.len() + 1);
+    if !has_leading {
+        ranges.push(0..first);
+    }
+    for pair in delims.windows(2) {
+        ranges.push(pair[0] + delim_len..pair[1]);
+    }
+    if !has_trailing {
+        ranges.push(last + delim_len..line.len());
+    }
+    (!ranges.is_empty()).then_some((has_leading, has_trailing, ranges))
+}
+
+pub(super) fn pipe_delimited_cell_text(line: &str, col_idx: usize, delim: char) -> Option<&str> {
+    pipe_delimited_cell_slice(line, col_idx, delim).map(str::trim)
+}
+
+pub(super) fn pipe_delimited_cell_slice(line: &str, col_idx: usize, delim: char) -> Option<&str> {
+    let (_, _, ranges) = pipe_cell_byte_ranges(line, delim)?;
+    Some(ranges.get(col_idx).map_or("", |range| &line[range.clone()]))
+}
+
+pub(super) fn has_outer_pipe_delimiters(line: &str, delim: char) -> bool {
+    pipe_cell_byte_ranges(line, delim).is_some_and(|(leading, trailing, _)| leading && trailing)
+}
+
+pub(super) fn pipe_row_cell_spans(view: &View, row: u16, delim: char) -> Option<Vec<Range<u16>>> {
+    view.load_row(usize::from(row)).pipe_cell_spans(delim)
 }
 
 pub(crate) fn detect(view: &View, row: u16) -> Option<TableModel> {
-    detect_pipe_table(view, row).or_else(|| detect_fixed_width_table(view, row))
+    let detected = detect_for_source(view, usize::from(row))?;
+    let top = u16::try_from(detected.top).ok()?;
+    let bottom = u16::try_from(detected.bottom).ok()?;
+    let header_row = detected.header_row.map(u16::try_from).transpose().ok()?;
+    let (columns, row_spans, delimiter) = match detected.kind {
+        DetectedTableKind::Pipe {
+            delimiter,
+            columns,
+            rows,
+        } => {
+            let mut row_spans = BTreeMap::new();
+            for pipe_row in rows {
+                if let Ok(row_u16) = u16::try_from(pipe_row.row) {
+                    row_spans.insert(row_u16, pipe_row.cell_spans);
+                }
+            }
+            (columns, row_spans, Some(delimiter))
+        }
+        DetectedTableKind::FixedWidth { columns, .. } => (columns, BTreeMap::new(), None),
+    };
+    Some(TableModel {
+        top,
+        bottom,
+        columns,
+        row_spans,
+        header_row,
+        delimiter,
+    })
+}
+
+/// Runs the canonical pipe and fixed-width table detector against any `TableSource`.
+pub(crate) fn detect_for_source<S: TableSource + ?Sized>(
+    source: &S,
+    row: usize,
+) -> Option<DetectedTable> {
+    let mut cache = RowCache::new(source);
+    detect_pipe(&mut cache, row).or_else(|| detect_fixed_width(&mut cache, row))
 }
 
 pub(crate) fn detect_manual_from_header(
@@ -49,166 +459,205 @@ pub(crate) fn detect_manual_from_header(
     starts.sort_unstable();
     starts.dedup();
 
-    let columns = columns_from_starts(cols, &starts);
+    let mut columns = columns_from_starts(cols, &starts);
     if columns.len() < 2 {
         return None;
     }
 
-    let mut top = header_row;
-    while top > 0 && row_is_manual_table_row(view, top - 1) {
+    let mut cache = RowCache::new(view);
+    let header_idx = usize::from(header_row);
+    if cache.is_soft_wrapped_part(header_idx) {
+        return None;
+    }
+    let mut top = header_idx;
+    while top > 0 && row_is_manual_table_row(&mut cache, top - 1) {
         top -= 1;
     }
 
-    let mut bottom = header_row;
-    while bottom + 1 < rows && row_is_manual_table_row(view, bottom + 1) {
+    let mut bottom = header_idx;
+    while bottom + 1 < cache.row_count() && row_is_manual_table_row(&mut cache, bottom + 1) {
         bottom += 1;
     }
 
-    let mut columns = columns;
-    columns.retain(|col| column_has_content(view, top, bottom, col.start, col.end));
+    columns.retain(|col| column_has_content(&mut cache, top, bottom, col.start, col.end));
     if columns.len() < 2 {
         return None;
     }
 
     Some(TableModel {
-        top,
-        bottom,
+        top: u16::try_from(top).ok()?,
+        bottom: u16::try_from(bottom).ok()?,
         columns,
+        row_spans: BTreeMap::new(),
         header_row: Some(header_row),
         delimiter: None,
     })
 }
 
-fn detect_pipe_table(view: &View, row: u16) -> Option<TableModel> {
-    let rows = view.size().0;
-    let anchor = nearest_pipe_row(view, row)?;
-
-    let mut top = anchor;
-    while top > 0 && row_is_pipe_table_row(view, top - 1) {
-        top -= 1;
-    }
-
-    let mut bottom = anchor;
-    while bottom + 1 < rows && row_is_pipe_table_row(view, bottom + 1) {
-        bottom += 1;
-    }
-
-    let header_row = find_pipe_header_row_in_bounds(view, top, bottom)?;
-
-    let columns = detect_pipe_columns(view, top, bottom, header_row)?;
-    if columns.len() < 2 {
+fn detect_pipe<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    anchor_row: usize,
+) -> Option<DetectedTable> {
+    let row_count = cache.row_count();
+    if row_count == 0 {
         return None;
     }
 
-    let header_row = detect_header_row(view, top, bottom, &columns, Some('|')).or(Some(header_row));
-
-    Some(TableModel {
-        top,
-        bottom,
-        columns,
-        header_row,
-        delimiter: Some('|'),
-    })
-}
-
-fn nearest_pipe_row(view: &View, row: u16) -> Option<u16> {
-    let rows = view.size().0;
-    if rows == 0 {
-        return None;
-    }
-
-    if row_is_pipe_table_row(view, row) {
-        return Some(row);
-    }
-
-    for offset in 1..=6u16 {
-        if row >= offset {
-            let up = row - offset;
-            if row_is_pipe_table_row(view, up) {
-                return Some(up);
+    for delimiter in PIPE_DELIMITERS {
+        let Some(anchor) = nearest_row(cache, anchor_row, ANCHOR_RADIUS, |cache, row| {
+            !cache.is_soft_wrapped_part(row) && {
+                let cached = cache.get(row);
+                !cached.is_separator
+                    && cached
+                        .pipe_cell_spans(delimiter)
+                        .is_some_and(|spans| spans.len() >= 2)
             }
+        }) else {
+            continue;
+        };
+
+        let expected_cols = cache.get(anchor).pipe_cell_spans(delimiter)?.len();
+        let mut top = anchor;
+        while top > 0 && row_is_pipe_compatible(cache, top - 1, delimiter, expected_cols) {
+            top -= 1;
         }
 
-        let down = row + offset;
-        if down < rows && row_is_pipe_table_row(view, down) {
-            return Some(down);
+        let mut bottom = anchor;
+        while bottom + 1 < row_count
+            && row_is_pipe_compatible(cache, bottom + 1, delimiter, expected_cols)
+        {
+            bottom += 1;
         }
+
+        let header_row = find_pipe_header_row(cache, top, bottom, delimiter);
+
+        let mut rows = Vec::new();
+        let mut representative_spans = None;
+        for row in top..=bottom {
+            let cached = cache.get(row);
+            if cached.is_separator || cached.is_pipe_banner_row(delimiter) {
+                continue;
+            }
+            let Some(cell_spans) = cached.pipe_cell_spans(delimiter) else {
+                continue;
+            };
+            if Some(row) == header_row || representative_spans.is_none() {
+                representative_spans = Some(cell_spans.clone());
+            }
+            let left = if cached.has_leading_border(delimiter) {
+                cell_spans
+                    .first()
+                    .map_or(0, |span| span.start.saturating_sub(1))
+            } else {
+                cell_spans.first().map_or(0, |span| span.start)
+            };
+            let right = cached
+                .line_end
+                .max(cell_spans.last().map_or(0, |span| span.end));
+            rows.push(DetectedPipeRow {
+                row,
+                left,
+                right,
+                cell_spans,
+            });
+        }
+
+        let data_rows = rows
+            .iter()
+            .filter(|row| Some(row.row) != header_row)
+            .count();
+        if data_rows == 0 || (header_row.is_none() && data_rows < 2) {
+            continue;
+        }
+
+        let columns = representative_spans?
+            .into_iter()
+            .map(|span| Column {
+                start: span.start,
+                end: span.end.saturating_sub(1).max(span.start),
+            })
+            .collect::<Vec<_>>();
+        if columns.len() < 2 {
+            continue;
+        }
+
+        return Some(DetectedTable {
+            top,
+            bottom,
+            header_row,
+            kind: DetectedTableKind::Pipe {
+                delimiter,
+                columns,
+                rows,
+            },
+        });
     }
 
     None
 }
 
-fn find_pipe_header_row_in_bounds(view: &View, top: u16, bottom: u16) -> Option<u16> {
-    (top..=bottom).find(|&row| row_looks_like_pipe_header(view, row))
-}
-
-fn row_looks_like_pipe_header(view: &View, row: u16) -> bool {
-    let line = view.line(row);
-    let trimmed = line.trim();
-    if trimmed.is_empty() || is_separator_row(view, row) {
-        return false;
-    }
-    if trimmed.matches('|').count() < 1 {
-        return false;
-    }
-
-    let Some((leading_delimiter, cell_count)) = pipe_cell_layout(trimmed) else {
-        return false;
-    };
-
-    trimmed
-        .split('|')
-        .skip(leading_delimiter)
-        .take(cell_count)
-        .filter(|cell| !cell.trim().is_empty())
-        .take(2)
-        .count()
-        >= 2
-}
-
-fn row_is_pipe_table_row(view: &View, row: u16) -> bool {
-    !row_is_blank(view, row) && (is_separator_row(view, row) || view.line(row).contains('|'))
-}
-
-fn detect_pipe_columns(view: &View, top: u16, bottom: u16, header_row: u16) -> Option<Vec<Column>> {
-    let positions = delimiter_positions(view, header_row, '|');
-    if positions.is_empty() {
-        return None;
-    }
-
-    let mut columns = columns_from_delimiter_positions(view, &positions);
-    columns.retain(|col| column_has_content(view, top, bottom, col.start, col.end));
-
-    if columns.len() < 2 {
-        return None;
-    }
-
-    Some(columns)
-}
-
-fn columns_from_delimiter_positions(view: &View, positions: &[u16]) -> Vec<Column> {
-    let mut columns = Vec::new();
-    let mut start = 0u16;
-    let last_col = view.size().1.saturating_sub(1);
-
-    for pos in positions.iter().copied() {
-        if pos > start {
-            columns.push(Column {
-                start,
-                end: pos.saturating_sub(1),
-            });
+fn find_pipe_header_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    top: usize,
+    bottom: usize,
+    delimiter: char,
+) -> Option<usize> {
+    for row in top..bottom {
+        if row > top
+            && cache.get(row).is_separator
+            && has_content_row_below(cache, row, bottom, Some(delimiter))
+        {
+            let mut candidate = row - 1;
+            loop {
+                let cached = cache.get(candidate);
+                if !cached.is_separator && !cached.is_blank && !cached.is_pipe_banner_row(delimiter)
+                {
+                    return Some(candidate);
+                }
+                if candidate == top {
+                    break;
+                }
+                candidate -= 1;
+            }
         }
-        start = pos.saturating_add(1);
     }
+    None
+}
 
-    if start <= last_col {
-        columns.push(Column {
-            start,
-            end: last_col,
-        });
+fn has_content_row_below<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    after_row: usize,
+    bottom: usize,
+    pipe_delimiter: Option<char>,
+) -> bool {
+    (after_row.saturating_add(1)..=bottom).any(|row| {
+        let cached = cache.get(row);
+        if cached.is_blank || cached.is_separator {
+            return false;
+        }
+        pipe_delimiter.is_none_or(|delim| !cached.is_pipe_banner_row(delim))
+    })
+}
+
+fn row_is_pipe_compatible<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+    delimiter: char,
+    expected_cols: usize,
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
+        return false;
     }
-
-    columns
+    let cached = cache.get(row);
+    if cached.is_blank {
+        return false;
+    }
+    if cached.is_separator {
+        return true;
+    }
+    cached
+        .pipe_cell_spans(delimiter)
+        .is_some_and(|spans| spans.len() == expected_cols)
 }
 
 fn columns_from_starts(cols: u16, starts: &[u16]) -> Vec<Column> {
@@ -234,117 +683,281 @@ fn columns_from_starts(cols: u16, starts: &[u16]) -> Vec<Column> {
     columns
 }
 
-fn detect_fixed_width_table(view: &View, row: u16) -> Option<TableModel> {
-    let (rows, cols) = view.size();
-    if rows == 0 || cols == 0 {
+fn detect_fixed_width<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    anchor_row: usize,
+) -> Option<DetectedTable> {
+    let row_count = cache.row_count();
+    let cols = cache.col_count();
+    if row_count == 0 || cols == 0 {
         return None;
     }
 
-    let anchor = if row_is_fixed_width_candidate(view, row) {
-        row
-    } else {
-        nearest_fixed_width_candidate(view, row)?
-    };
+    let anchor = nearest_row(cache, anchor_row, ANCHOR_RADIUS, |cache, row| {
+        row_is_fixed_width_candidate(cache, row)
+    })?;
 
     let mut top = anchor;
-    while top > 0 && row_is_fixed_width_candidate(view, top - 1) {
+    while top > 0 && row_is_fixed_width_candidate(cache, top - 1) {
         top -= 1;
     }
 
     let mut bottom = anchor;
-    while bottom + 1 < rows && row_is_fixed_width_candidate(view, bottom + 1) {
+    while bottom + 1 < row_count && row_is_fixed_width_candidate(cache, bottom + 1) {
         bottom += 1;
     }
 
-    let structural_rows: Vec<u16> = (top..=bottom)
-        .filter(|candidate| {
-            !is_separator_row(view, *candidate) && row_has_fixed_width_columns(view, *candidate)
+    let mut structural_rows: Vec<usize> = (top..=bottom)
+        .filter(|&row| row_is_fixed_width_structural(cache, row))
+        .collect();
+    if structural_rows.is_empty() {
+        return None;
+    }
+
+    let (columns, header_row) = if structural_rows.len() >= 2 {
+        // Exclude adjacent non-table lines (such as a single-space command line before
+        // CLI table output) from becoming the outer table boundary.
+        while top < bottom && !row_is_fixed_width_boundary(cache, top) {
+            top += 1;
+        }
+        while bottom > top && !row_is_fixed_width_boundary(cache, bottom) {
+            bottom -= 1;
+        }
+        structural_rows.retain(|&row| row >= top && row <= bottom);
+        if structural_rows.len() < 2 {
+            return None;
+        }
+
+        let header_hint =
+            choose_fixed_width_header_row(cache, &structural_rows, cols).or_else(|| {
+                (top..=bottom).find(|&row| {
+                    !cache.is_soft_wrapped_part(row) && {
+                        let cached = cache.get(row);
+                        !cached.is_separator && cached.has_letters
+                    }
+                })
+            });
+
+        let mut columns =
+            detect_fixed_width_columns(cache, top, bottom, cols, &structural_rows, header_hint)?;
+        columns.retain(|col| column_has_content(cache, top, bottom, col.start, col.end));
+        if columns.len() < 2 {
+            return None;
+        }
+        let header_row = detect_fixed_width_header_row(cache, top, bottom);
+        (columns, header_row)
+    } else {
+        // When only one row has >=2-space gaps (for instance a 2-column table where
+        // one cell leaves a single-space gutter), accept adjacent rows whose text
+        // aligns cleanly on both sides of the header cuts.
+        let header_hint = structural_rows[0];
+        let candidate_rows: Vec<usize> = (top..=bottom)
+            .filter(|&row| {
+                !cache.is_soft_wrapped_part(row) && {
+                    let cached = cache.get(row);
+                    !cached.is_blank && !cached.is_separator
+                }
+            })
+            .collect();
+        if candidate_rows.len() < 2 {
+            return None;
+        }
+        let mut columns = detect_fixed_width_columns_from_header(
+            cache,
+            top,
+            bottom,
+            cols,
+            &candidate_rows,
+            header_hint,
+        )?;
+        while top < bottom && !row_is_aligned_fixed_width_row(cache, top, &columns) {
+            top += 1;
+        }
+        while bottom > top && !row_is_aligned_fixed_width_row(cache, bottom, &columns) {
+            bottom -= 1;
+        }
+        columns.retain(|col| column_has_content(cache, top, bottom, col.start, col.end));
+        if columns.len() < 2 {
+            return None;
+        }
+        let header_row = detect_fixed_width_header_row(cache, top, bottom);
+        (columns, header_row)
+    };
+
+    let left = columns.first().map_or(0, |col| col.start);
+    let rows: Vec<usize> = (top..=bottom)
+        .filter(|&row| {
+            !cache.get(row).is_separator && row_is_aligned_fixed_width_row(cache, row, &columns)
         })
         .collect();
-
-    if structural_rows.len() < 2 {
+    let data_count = rows.iter().filter(|&&row| Some(row) != header_row).count();
+    if data_count == 0 || (header_row.is_none() && data_count < 2) {
         return None;
     }
 
-    let header_hint = choose_fixed_width_header_row(view, &structural_rows).or_else(|| {
-        (top..=bottom).find(|&candidate| {
-            !is_separator_row(view, candidate) && row_has_letters(view, candidate)
-        })
-    });
-
-    let mut columns =
-        detect_fixed_width_columns(view, top, bottom, cols, &structural_rows, header_hint)?;
-    columns.retain(|col| column_has_content(view, top, bottom, col.start, col.end));
-
-    if columns.len() < 2 {
-        return None;
-    }
-
-    let header_row = detect_header_row(view, top, bottom, &columns, None);
-
-    Some(TableModel {
+    Some(DetectedTable {
         top,
         bottom,
-        columns,
         header_row,
-        delimiter: None,
+        kind: DetectedTableKind::FixedWidth {
+            left,
+            columns,
+            rows,
+        },
     })
 }
 
-fn row_is_fixed_width_candidate(view: &View, row: u16) -> bool {
-    if row_is_blank(view, row) {
+fn row_is_aligned_fixed_width_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+    columns: &[Column],
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
         return false;
     }
-
-    is_separator_row(view, row)
-        || row_has_fixed_width_columns(view, row)
-        || row_is_fixed_width_continuation(view, row)
-}
-
-fn row_is_manual_table_row(view: &View, row: u16) -> bool {
-    if row_is_blank(view, row) {
+    let cached = cache.get(row);
+    if cached.is_blank {
         return false;
     }
-    is_separator_row(view, row)
-        || row_has_fixed_width_columns(view, row)
-        || row_is_fixed_width_continuation(view, row)
-        || view.line(row).contains('|')
+    if cached.is_separator || cached.has_fixed_width_columns {
+        return true;
+    }
+    let respects_cuts = columns
+        .iter()
+        .skip(1)
+        .all(|col| !cached.cell_has_text(col.start));
+    if !respects_cuts {
+        return false;
+    }
+    columns
+        .iter()
+        .filter(|col| !cached.range_is_blank(col.start, col.end))
+        .take(2)
+        .count()
+        >= 2
 }
 
-fn nearest_fixed_width_candidate(view: &View, row: u16) -> Option<u16> {
-    let rows = view.size().0;
-    if rows == 0 {
+fn nearest_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    anchor: usize,
+    radius: usize,
+    mut predicate: impl FnMut(&mut RowCache<'_, S>, usize) -> bool,
+) -> Option<usize> {
+    let row_count = cache.row_count();
+    if row_count == 0 {
         return None;
     }
-
-    for offset in 1..=2u16 {
-        if row >= offset {
-            let up = row - offset;
-            if row_is_fixed_width_candidate(view, up) {
-                return Some(up);
-            }
+    if anchor < row_count && predicate(cache, anchor) {
+        return Some(anchor);
+    }
+    for offset in 1..=radius {
+        if let Some(up) = anchor.checked_sub(offset)
+            && up < row_count
+            && predicate(cache, up)
+        {
+            return Some(up);
         }
-
-        let down = row + offset;
-        if down < rows && row_is_fixed_width_candidate(view, down) {
+        let down = anchor.saturating_add(offset);
+        if down < row_count && predicate(cache, down) {
             return Some(down);
         }
     }
-
     None
 }
 
-fn detect_fixed_width_columns(
-    view: &View,
-    top: u16,
-    bottom: u16,
+fn row_is_fixed_width_structural<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
+        return false;
+    }
+    let cached = cache.get(row);
+    !cached.is_separator && cached.has_fixed_width_columns
+}
+
+fn row_is_fixed_width_boundary<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
+        return false;
+    }
+    let cached = cache.get(row);
+    cached.is_separator || cached.has_fixed_width_columns
+}
+
+fn row_is_fixed_width_candidate<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
+        return false;
+    }
+    {
+        let cached = cache.get(row);
+        if cached.is_blank {
+            return false;
+        }
+        if cached.is_separator || cached.has_fixed_width_columns {
+            return true;
+        }
+    }
+    row_is_fixed_width_continuation(cache, row)
+}
+
+fn row_is_manual_table_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
+        return false;
+    }
+    {
+        let cached = cache.get(row);
+        if cached.is_blank {
+            return false;
+        }
+        if cached.is_separator
+            || cached.has_fixed_width_columns
+            || !cached.pipe_delims.is_empty()
+            || !cached.bar_delims.is_empty()
+        {
+            return true;
+        }
+    }
+    row_is_fixed_width_continuation(cache, row)
+}
+
+fn row_is_fixed_width_continuation<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+) -> bool {
+    if cache.is_soft_wrapped_part(row) {
+        return false;
+    }
+    {
+        let cached = cache.get(row);
+        if cached.is_blank || cached.has_fixed_width_columns {
+            return false;
+        }
+    }
+    let row_count = cache.row_count();
+    (row > 0 && row_is_fixed_width_structural(cache, row - 1))
+        || (row + 1 < row_count && row_is_fixed_width_structural(cache, row + 1))
+}
+
+fn detect_fixed_width_columns<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    top: usize,
+    bottom: usize,
     cols: u16,
-    structural_rows: &[u16],
-    header_row: Option<u16>,
+    structural_rows: &[usize],
+    header_row: Option<usize>,
 ) -> Option<Vec<Column>> {
     if let Some(header_row) = header_row
         && let Some(columns) = detect_fixed_width_columns_from_header(
-            view,
+            cache,
             top,
             bottom,
             cols,
@@ -355,47 +968,61 @@ fn detect_fixed_width_columns(
         return Some(columns);
     }
 
-    detect_fixed_width_columns_from_blanks(view, top, bottom, cols, structural_rows, header_row)
+    detect_fixed_width_columns_from_blanks(cache, top, bottom, cols, structural_rows, header_row)
 }
 
-fn detect_fixed_width_columns_from_header(
-    view: &View,
-    top: u16,
-    bottom: u16,
+fn detect_fixed_width_columns_from_header<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    top: usize,
+    bottom: usize,
     cols: u16,
-    structural_rows: &[u16],
-    header_row: u16,
+    structural_rows: &[usize],
+    header_row: usize,
 ) -> Option<Vec<Column>> {
     if cols == 0 {
         return None;
     }
 
-    let cuts = supported_header_cuts(view, structural_rows, header_row, cols);
-
+    let cuts = supported_header_cuts(cache, structural_rows, header_row, cols);
     if cuts.is_empty() {
         return None;
     }
 
+    let min_start = (top..=bottom)
+        .filter_map(|row| {
+            let cached = cache.get(row);
+            (!cached.is_separator)
+                .then(|| cached.first_occupied_col())
+                .flatten()
+        })
+        .min()
+        .unwrap_or(0);
+
     let mut starts = Vec::with_capacity(cuts.len() + 1);
-    starts.push(0);
-    starts.extend(cuts);
+    starts.push(min_start);
+    starts.extend(cuts.into_iter().filter(|&cut| cut > min_start));
     starts.sort_unstable();
     starts.dedup();
 
     let mut columns = columns_from_starts(cols, &starts);
-    columns.retain(|col| column_has_content(view, top, bottom, col.start, col.end));
-    if columns.len() < 2 {
-        return None;
-    }
-    Some(columns)
+    columns.retain(|col| column_has_content(cache, top, bottom, col.start, col.end));
+    (columns.len() >= 2).then_some(columns)
 }
 
-fn choose_fixed_width_header_row(view: &View, structural_rows: &[u16]) -> Option<u16> {
-    for row in structural_rows.iter().copied() {
-        if is_separator_row(view, row) || !row_has_letters(view, row) {
+fn choose_fixed_width_header_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    structural_rows: &[usize],
+    cols: u16,
+) -> Option<usize> {
+    for &row in structural_rows {
+        let eligible = {
+            let cached = cache.get(row);
+            !cached.is_separator && cached.has_letters
+        };
+        if !eligible {
             continue;
         }
-        let cuts = supported_header_cuts(view, structural_rows, row, view.size().1);
+        let cuts = supported_header_cuts(cache, structural_rows, row, cols);
         if cuts.len() >= 2 {
             return Some(row);
         }
@@ -403,21 +1030,21 @@ fn choose_fixed_width_header_row(view: &View, structural_rows: &[u16]) -> Option
     None
 }
 
-fn supported_header_cuts(
-    view: &View,
-    structural_rows: &[u16],
-    header_row: u16,
+fn supported_header_cuts<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    structural_rows: &[usize],
+    header_row: usize,
     cols: u16,
 ) -> Vec<u16> {
     let mut cuts = Vec::new();
     let mut seen_text = false;
     let mut gap_start: Option<u16> = None;
     for col in 0..cols {
-        let has_text = cell_has_text(view, header_row, col);
+        let has_text = cache.get(header_row).cell_has_text(col);
         match (gap_start, has_text) {
             (Some(start), true) => {
                 let end = col.saturating_sub(1);
-                if let Some(cut) = supported_cut_in_gap(view, structural_rows, start, end) {
+                if let Some(cut) = supported_cut_in_gap(cache, structural_rows, start, end) {
                     cuts.push(cut);
                 }
                 gap_start = None;
@@ -435,19 +1062,19 @@ fn supported_header_cuts(
     cuts
 }
 
-fn detect_fixed_width_columns_from_blanks(
-    view: &View,
-    top: u16,
-    bottom: u16,
+fn detect_fixed_width_columns_from_blanks<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    top: usize,
+    bottom: usize,
     cols: u16,
-    structural_rows: &[u16],
-    header_row: Option<u16>,
+    structural_rows: &[usize],
+    header_row: Option<usize>,
 ) -> Option<Vec<Column>> {
     if cols == 0 || structural_rows.is_empty() {
         return None;
     }
 
-    let mut blank_counts = vec![0usize; cols as usize];
+    let mut blank_counts = vec![0usize; usize::from(cols)];
     let row_count = structural_rows.len();
     let blank_threshold = if row_count <= 2 {
         row_count
@@ -457,22 +1084,18 @@ fn detect_fixed_width_columns_from_blanks(
     };
     let min_gap_run = if row_count <= 4 { 1 } else { 2 };
 
-    for col in 0..cols {
-        for row in structural_rows {
-            let has_content = view
-                .screen()
-                .cell(*row, col)
-                .map(|cell| cell.is_wide_continuation() || !cell.contents().trim().is_empty())
-                .unwrap_or(false);
-
-            if !has_content {
-                blank_counts[col as usize] += 1;
+    for &row in structural_rows {
+        let cached = cache.get(row);
+        for (col, count) in blank_counts.iter_mut().enumerate() {
+            if !cached.cell_has_text(col as u16) {
+                *count += 1;
             }
         }
     }
 
-    let mostly_blank: Vec<bool> = (0..cols)
-        .map(|col| blank_counts[col as usize] >= blank_threshold)
+    let mostly_blank: Vec<bool> = blank_counts
+        .iter()
+        .map(|&count| count >= blank_threshold)
         .collect();
 
     let mut columns = Vec::new();
@@ -480,16 +1103,16 @@ fn detect_fixed_width_columns_from_blanks(
     let mut col = 0u16;
 
     while col < cols {
-        if mostly_blank[col as usize] {
+        if mostly_blank[usize::from(col)] {
             let run_start = col;
-            while col + 1 < cols && mostly_blank[(col + 1) as usize] {
+            while col + 1 < cols && mostly_blank[usize::from(col + 1)] {
                 col += 1;
             }
             let run_end = col;
             let run_len = run_end.saturating_sub(run_start) + 1;
 
             let header_blank = header_row
-                .map(|row| row_range_is_blank(view, row, run_start, run_end))
+                .map(|row| cache.get(row).range_is_blank(run_start, run_end))
                 .unwrap_or(true);
             if run_len >= min_gap_run && header_blank {
                 if let Some(s) = start.take() {
@@ -514,19 +1137,19 @@ fn detect_fixed_width_columns_from_blanks(
         });
     }
 
-    columns.retain(|col| column_has_content(view, top, bottom, col.start, col.end));
-
-    if columns.len() < 2 {
-        return None;
-    }
-
-    Some(columns)
+    columns.retain(|col| column_has_content(cache, top, bottom, col.start, col.end));
+    (columns.len() >= 2).then_some(columns)
 }
 
-fn supported_cut_in_gap(view: &View, structural_rows: &[u16], start: u16, end: u16) -> Option<u16> {
+fn supported_cut_in_gap<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    structural_rows: &[usize],
+    start: u16,
+    end: u16,
+) -> Option<u16> {
     let mut best: Option<(usize, u16)> = None;
     for cut in start..=end {
-        let blank_rows = blank_count_at_cut(view, structural_rows, cut);
+        let blank_rows = blank_count_at_cut(cache, structural_rows, cut);
         if blank_rows * 3 < structural_rows.len() * 2 {
             continue;
         }
@@ -543,57 +1166,21 @@ fn supported_cut_in_gap(view: &View, structural_rows: &[u16], start: u16, end: u
     best.map(|(_, cut)| cut)
 }
 
-fn blank_count_at_cut(view: &View, structural_rows: &[u16], cut: u16) -> usize {
+fn blank_count_at_cut<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    structural_rows: &[usize],
+    cut: u16,
+) -> usize {
     structural_rows
         .iter()
         .copied()
-        .filter(|row| !cell_has_text(view, *row, cut))
+        .filter(|&row| !cache.get(row).cell_has_text(cut))
         .count()
 }
 
-fn cell_has_text(view: &View, row: u16, col: u16) -> bool {
-    view.screen()
-        .cell(row, col)
-        .map(|cell| cell.is_wide_continuation() || !cell.contents().trim().is_empty())
-        .unwrap_or(false)
-}
-
-fn row_range_is_blank(view: &View, row: u16, start: u16, end: u16) -> bool {
-    for col in start..=end {
-        if let Some(cell) = view.screen().cell(row, col)
-            && (cell.is_wide_continuation() || !cell.contents().trim().is_empty())
-        {
-            return false;
-        }
-    }
-    true
-}
-
-fn row_is_blank(view: &View, row: u16) -> bool {
-    let (_, cols) = view.size();
-    for col in 0..cols {
-        if let Some(cell) = view.screen().cell(row, col)
-            && (cell.is_wide_continuation() || !cell.contents().trim().is_empty())
-        {
-            return false;
-        }
-    }
-    true
-}
-
-pub(super) fn row_has_fixed_width_columns(view: &(dyn TerminalSurface + '_), row: u16) -> bool {
+pub(super) fn row_has_fixed_width_columns(view: &View, row: u16) -> bool {
     let line = view.line(row);
     fixed_width_column_count(&line) >= 2
-}
-
-fn row_is_fixed_width_continuation(view: &View, row: u16) -> bool {
-    if row_is_blank(view, row) || row_has_fixed_width_columns(view, row) {
-        return false;
-    }
-
-    let rows = view.size().0;
-    (row > 0 && row_has_fixed_width_columns(view, row - 1))
-        || (row + 1 < rows && row_has_fixed_width_columns(view, row + 1))
 }
 
 fn fixed_width_column_count(line: &str) -> usize {
@@ -625,30 +1212,23 @@ fn fixed_width_column_count(line: &str) -> usize {
     columns
 }
 
-fn detect_header_row(
-    view: &View,
-    top: u16,
-    bottom: u16,
-    columns: &[Column],
-    delimiter: Option<char>,
-) -> Option<u16> {
+fn detect_fixed_width_header_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    top: usize,
+    bottom: usize,
+) -> Option<usize> {
     if top >= bottom {
         return None;
     }
 
-    let model = TableModel {
-        top,
-        bottom,
-        columns: columns.to_vec(),
-        header_row: None,
-        delimiter,
-    };
-
-    for row in top..=bottom {
-        if is_separator_row(view, row) && row > top {
+    for row in top..bottom {
+        if row > top
+            && cache.get(row).is_separator
+            && has_content_row_below(cache, row, bottom, None)
+        {
             let mut candidate = row - 1;
             loop {
-                if !model.is_skippable_row(view, candidate) {
+                if row_is_fixed_width_structural(cache, candidate) {
                     return Some(candidate);
                 }
                 if candidate == top {
@@ -659,57 +1239,116 @@ fn detect_header_row(
         }
     }
 
-    (top..=bottom).find(|&row| !model.is_skippable_row(view, row) && row_has_letters(view, row))
+    (top..=bottom)
+        .find(|&row| row_is_fixed_width_structural(cache, row))
+        .filter(|&row| cache.get(row).has_letters)
 }
 
-fn delimiter_positions(view: &View, row: u16, delim: char) -> Vec<u16> {
-    let (_, cols) = view.size();
-    let mut encoded = [0; 4];
-    let needle = delim.encode_utf8(&mut encoded);
-    let mut positions = Vec::new();
-
-    for col in 0..cols {
-        if let Some(cell) = view.screen().cell(row, col)
-            && cell.contents() == needle
-        {
-            positions.push(col);
-        }
-    }
-
-    positions
-}
-
-fn column_has_content(view: &View, top: u16, bottom: u16, start: u16, end: u16) -> bool {
+fn column_has_content<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    top: usize,
+    bottom: usize,
+    start: u16,
+    end: u16,
+) -> bool {
     for row in top..=bottom {
-        if is_separator_row(view, row) {
+        let cached = cache.get(row);
+        if cached.is_separator {
             continue;
         }
-        for col in start..=end {
-            if let Some(cell) = view.screen().cell(row, col)
-                && (cell.is_wide_continuation() || !cell.contents().trim().is_empty())
-            {
-                return true;
-            }
+        if !cached.range_is_blank(start, end) {
+            return true;
         }
     }
     false
 }
 
-fn row_has_letters(view: &View, row: u16) -> bool {
+pub(super) fn is_separator_row(view: &View, row: u16) -> bool {
     let line = view.line(row);
-    line.chars().any(|c| c.is_alphabetic())
+    is_separator_text(&line)
 }
 
-pub(super) fn is_separator_row(view: &(dyn TerminalSurface + '_), row: u16) -> bool {
-    let line = view.line(row);
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
+/// Returns whether a row consists solely of table border/separator punctuation
+/// (ASCII or Unicode box-drawing) with at least three structural characters.
+pub(crate) fn is_separator_text(text: &str) -> bool {
+    let mut structural = 0usize;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(
+            ch,
+            '-' | '='
+                | '+'
+                | ':'
+                | '_'
+                | '|'
+                | '│'
+                | '─'
+                | '━'
+                | '┼'
+                | '╋'
+                | '┬'
+                | '┴'
+                | '├'
+                | '┤'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+        ) {
+            structural += 1;
+        } else {
+            return false;
+        }
+    }
+    structural >= 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::View;
+    use std::cell::RefCell;
+
+    struct CountingSource {
+        view: View,
+        loads: RefCell<HashMap<usize, usize>>,
     }
 
-    trimmed.chars().all(|ch| match ch {
-        '-' | '=' | '+' | '|' | '_' | ':' => true,
-        _ if ch.is_whitespace() => true,
-        _ => false,
-    })
+    impl TableSource for CountingSource {
+        fn row_count(&self) -> usize {
+            usize::from(self.view.size().0)
+        }
+
+        fn col_count(&self) -> u16 {
+            self.view.size().1
+        }
+
+        fn load_row(&self, row: usize) -> CachedRow {
+            *self.loads.borrow_mut().entry(row).or_insert(0) += 1;
+            TableSource::load_row(&self.view, row)
+        }
+    }
+
+    #[test]
+    fn detection_loads_each_candidate_row_at_most_once() {
+        let mut view = View::new(8, 80);
+        view.process_changes(
+            b"ID   NAME     AGE  CITY\r\n1    Alpha    31   North\r\n2    Beta     28   South\r\n3    Gamma    45   East\r\n4    Delta    19   West",
+        );
+        let source = CountingSource {
+            view,
+            loads: RefCell::new(HashMap::new()),
+        };
+
+        let detected = detect_for_source(&source, 2).expect("detect fixed-width table");
+        assert_eq!(detected.top, 0);
+        assert_eq!(detected.bottom, 4);
+        assert!(
+            source.loads.borrow().values().all(|&count| count == 1),
+            "expected at most 1 load per row, got {:?}",
+            source.loads.borrow()
+        );
+    }
 }
