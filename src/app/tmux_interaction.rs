@@ -995,7 +995,13 @@ impl App {
             let Some(actual_index) = actual_index else {
                 self.tmux_carrier_leases.remove(&key);
                 self.rejected_tmux_carrier_indices.remove(&key);
-                if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
+                if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
+                    && connection.topology.is_internal_window_link(
+                        lease.session_id,
+                        lease.index,
+                        lease.window_id,
+                    )
+                {
                     Arc::make_mut(&mut connection.topology).forget_internal_window_link(
                         lease.session_id,
                         lease.index,
@@ -1008,7 +1014,14 @@ impl App {
                 continue;
             };
 
-            if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
+            if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
+                && (actual_index != lease.index
+                    || !connection.topology.is_internal_window_link(
+                        lease.session_id,
+                        actual_index,
+                        lease.window_id,
+                    ))
+            {
                 let topology = Arc::make_mut(&mut connection.topology);
                 if actual_index != lease.index {
                     topology.forget_internal_window_link(

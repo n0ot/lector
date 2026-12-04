@@ -1253,8 +1253,11 @@ impl TmuxConnectionState {
                                 if connection.topology.capture_matches_pane_layout(metadata) {
                                     // A layout notification can arrive before the corresponding
                                     // inventory. Keep reconciliation at the accepted capture size.
-                                    step.sync_topology = Arc::make_mut(&mut connection.topology)
-                                        .update_pane_capture_size(metadata);
+                                    step.sync_topology = connection
+                                        .topology
+                                        .needs_pane_capture_size_update(metadata)
+                                        && Arc::make_mut(&mut connection.topology)
+                                            .update_pane_capture_size(metadata);
                                 } else if !capture.geometry_retried {
                                     step.request_resync = true;
                                     connection.bootstrap_geometry_retries.insert(pane_id);
@@ -1349,9 +1352,10 @@ impl TmuxConnectionState {
                                     && capture.output.is_some()
                                     && capture.metadata.capture_basis_matches(&post_metadata) =>
                             {
-                                if Arc::make_mut(&mut connection.topology)
-                                    .update_pane_capture_metadata(&post_metadata)
-                                    .is_ok()
+                                if connection.topology.pane(post_metadata.pane_id).is_some()
+                                    && Arc::make_mut(&mut connection.topology)
+                                        .update_pane_capture_metadata(&post_metadata)
+                                        .is_ok()
                                 {
                                     step.pane_resync_result = Some(TmuxPaneResyncResult::Success(
                                         post_metadata,
@@ -1638,6 +1642,9 @@ impl TmuxConnectionState {
                         name == b"config-error",
                         String::from_utf8_lossy(&arguments).into_owned(),
                     ));
+                } else if !crate::tmux_model::TmuxTopology::accepts_notification(&name) {
+                    // Unmodeled notifications never alter topology; avoid
+                    // snapshotting keys or cloning a shared Arc<TmuxTopology>.
                 } else {
                     let inventory_phase = connection.inventory_phase;
                     let previous_panes = connection

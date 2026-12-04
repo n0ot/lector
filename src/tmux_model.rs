@@ -510,6 +510,12 @@ impl TmuxTopology {
         size.unwrap_or((pane.width, pane.height)) == (metadata.width, metadata.height)
     }
 
+    pub(crate) fn needs_pane_capture_size_update(&self, metadata: &PaneCaptureMetadata) -> bool {
+        self.panes
+            .get(&metadata.pane_id)
+            .is_some_and(|pane| (pane.width, pane.height) != (metadata.width, metadata.height))
+    }
+
     pub(crate) fn update_pane_capture_size(&mut self, metadata: &PaneCaptureMetadata) -> bool {
         let Some(pane) = self.panes.get_mut(&metadata.pane_id) else {
             return false;
@@ -561,14 +567,22 @@ impl TmuxTopology {
         Ok(())
     }
 
+    #[must_use]
+    pub(crate) fn accepts_notification(name: &[u8]) -> bool {
+        NotificationKind::parse(name).is_some()
+    }
+
     pub fn apply_notification(
         &mut self,
         name: &[u8],
         arguments: &[u8],
     ) -> Result<ReconcileOutcome, TopologyError> {
-        match name {
-            b"sessions-changed" => Ok(self.require_resync()),
-            b"session-changed" => {
+        let Some(kind) = NotificationKind::parse(name) else {
+            return Ok(ReconcileOutcome::Ignored);
+        };
+        match kind {
+            NotificationKind::SessionsChanged => Ok(self.require_resync()),
+            NotificationKind::SessionChanged => {
                 let (id, name) = split_first(arguments)?;
                 let id = parse_session_id(id)?;
                 let name = text(name, "session name")?.to_owned();
@@ -584,7 +598,7 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"session-renamed" => {
+            NotificationKind::SessionRenamed => {
                 let Some(id) = self.attached_session else {
                     return Ok(self.require_resync());
                 };
@@ -595,7 +609,7 @@ impl TmuxTopology {
                 session.name = name;
                 Ok(ReconcileOutcome::Applied)
             }
-            b"session-window-changed" => {
+            NotificationKind::SessionWindowChanged => {
                 let (session, window) = split_first(arguments)?;
                 let session_id = parse_session_id(session)?;
                 let window_id = parse_window_id(single_field(window)?)?;
@@ -614,7 +628,7 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"window-renamed" | b"unlinked-window-renamed" => {
+            NotificationKind::WindowRenamed => {
                 let (window, name) = split_first(arguments)?;
                 let window_id = parse_window_id(window)?;
                 let missing = !self.windows.contains_key(&window_id);
@@ -628,7 +642,7 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"window-pane-changed" => {
+            NotificationKind::WindowPaneChanged => {
                 let (window, pane) = split_first(arguments)?;
                 let window_id = parse_window_id(window)?;
                 let pane_id = parse_pane_id(single_field(pane)?)?;
@@ -647,14 +661,14 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"window-add" | b"unlinked-window-add" => {
+            NotificationKind::WindowAdd => {
                 let window_id = parse_window_id(single_field(arguments)?)?;
                 self.windows
                     .entry(window_id)
                     .or_insert_with(|| empty_window(window_id));
                 Ok(self.require_resync())
             }
-            b"window-close" => {
+            NotificationKind::WindowClose => {
                 // tmux also emits this notification when a winlink is removed
                 // from a session other than the one currently attached to the
                 // control client. The record contains only the stable window
@@ -665,7 +679,7 @@ impl TmuxTopology {
                 parse_window_id(single_field(arguments)?)?;
                 Ok(self.require_resync())
             }
-            b"unlinked-window-close" => {
+            NotificationKind::UnlinkedWindowClose => {
                 let window_id = parse_window_id(single_field(arguments)?)?;
                 if self
                     .windows
@@ -677,17 +691,16 @@ impl TmuxTopology {
                 self.remove_window(window_id);
                 Ok(ReconcileOutcome::Applied)
             }
-            b"layout-change" => {
+            NotificationKind::LayoutChange => {
                 self.apply_layout_change(arguments)?;
                 Ok(self.require_resync())
             }
-            b"pane-mode-changed" => Ok(self.require_resync()),
-            b"pane-exited" => {
+            NotificationKind::PaneModeChanged => Ok(self.require_resync()),
+            NotificationKind::PaneExited => {
                 let pane_id = parse_pane_id(single_field(arguments)?)?;
                 self.remove_pane(pane_id);
                 Ok(ReconcileOutcome::Applied)
             }
-            _ => Ok(ReconcileOutcome::Ignored),
         }
     }
 
@@ -1396,6 +1409,42 @@ fn parse_id(bytes: &[u8], prefix: u8, kind: &'static str) -> Result<u64, Topolog
     text(digits, "id")?
         .parse()
         .map_err(|_| TopologyError::InvalidId { kind })
+}
+
+#[derive(Clone, Copy)]
+enum NotificationKind {
+    SessionsChanged,
+    SessionChanged,
+    SessionRenamed,
+    SessionWindowChanged,
+    WindowRenamed,
+    WindowPaneChanged,
+    WindowAdd,
+    WindowClose,
+    UnlinkedWindowClose,
+    LayoutChange,
+    PaneModeChanged,
+    PaneExited,
+}
+
+impl NotificationKind {
+    fn parse(name: &[u8]) -> Option<Self> {
+        match name {
+            b"sessions-changed" => Some(Self::SessionsChanged),
+            b"session-changed" => Some(Self::SessionChanged),
+            b"session-renamed" => Some(Self::SessionRenamed),
+            b"session-window-changed" => Some(Self::SessionWindowChanged),
+            b"window-renamed" | b"unlinked-window-renamed" => Some(Self::WindowRenamed),
+            b"window-pane-changed" => Some(Self::WindowPaneChanged),
+            b"window-add" | b"unlinked-window-add" => Some(Self::WindowAdd),
+            b"window-close" => Some(Self::WindowClose),
+            b"unlinked-window-close" => Some(Self::UnlinkedWindowClose),
+            b"layout-change" => Some(Self::LayoutChange),
+            b"pane-mode-changed" => Some(Self::PaneModeChanged),
+            b"pane-exited" => Some(Self::PaneExited),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

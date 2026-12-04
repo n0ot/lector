@@ -3558,4 +3558,39 @@ mod tests {
         assert_eq!(Arc::strong_count(&original_topology), 1);
         assert_eq!(Arc::strong_count(&app.tmux_connections[&1].topology), 2);
     }
+
+    #[test]
+    fn noop_bootstrap_capture_and_ignored_notification_keep_shared_topology_arc() {
+        let (mut app, mut sr, mut physical) = bootstrap_test_app();
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        assert_eq!(Arc::strong_count(&app.tmux_connections[&1].topology), 2);
+        let shared = Arc::clone(&app.tmux_connections[&1].topology);
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Notification {
+                name: b"subscription-changed".to_vec(),
+                arguments: b"%0".to_vec(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        let metadata = vec![b"R\t%20\t0\t0\t10\t4\t0\t0\t0\t1\t\t0\t0\t0".to_vec()];
+        for output in [metadata, Vec::new(), Vec::new(), vec![b"ready".to_vec()]] {
+            bootstrap_reply(
+                &mut app,
+                &mut sr,
+                &mut physical,
+                CommandStatus::Success,
+                output,
+            );
+        }
+        assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+    }
 }

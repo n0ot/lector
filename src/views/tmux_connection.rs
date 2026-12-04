@@ -333,6 +333,9 @@ impl TmuxConnectionView {
         pending_escape: &[u8],
         now_ms: u128,
     ) -> std::result::Result<(), TmuxPaneError> {
+        if self.topology.pane(metadata.pane_id).is_none() {
+            return Err(TmuxPaneError::UnknownPane(metadata.pane_id.0));
+        }
         Arc::make_mut(&mut self.topology)
             .update_pane_capture_metadata(metadata)
             .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
@@ -348,6 +351,9 @@ impl TmuxConnectionView {
         line_flags: bool,
         now_ms: u128,
     ) -> std::result::Result<(), TmuxPaneError> {
+        if self.topology.pane(metadata.pane_id).is_none() {
+            return Err(TmuxPaneError::UnknownPane(metadata.pane_id.0));
+        }
         Arc::make_mut(&mut self.topology)
             .update_pane_capture_metadata(metadata)
             .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
