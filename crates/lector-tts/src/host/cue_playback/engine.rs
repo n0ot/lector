@@ -34,6 +34,12 @@ pub(super) struct CueEngine {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaybackKind {
+    Cue,
+    Readback,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct PcmFormat {
     rate: u32,
     channels: u16,
@@ -81,6 +87,9 @@ impl CueEngine {
 
     pub(super) fn idle(&self) {
         if self.idle_timeout().is_some_and(|timeout| timeout.is_zero()) {
+            if let Some((_, node)) = self.nodes.borrow().front() {
+                unsafe { node.stop() };
+            }
             // Pause releases the hardware but keeps the prepared graph.
             unsafe { self.engine.pause() };
         }
@@ -88,6 +97,13 @@ impl CueEngine {
 
     fn node_for(&self, clip: &Clip) -> Retained<AVAudioPlayerNode> {
         let mut nodes = self.nodes.borrow_mut();
+        // Only the most recently used format can have a running player.
+        if let Some((format, previous)) = nodes.front()
+            && *format != clip.format
+            && unsafe { previous.isPlaying() }
+        {
+            unsafe { previous.stop() };
+        }
         if let Some(index) = nodes.iter().position(|(format, _)| *format == clip.format) {
             let entry = nodes.remove(index).expect("matching output node");
             let node = entry.1.clone();
@@ -140,19 +156,30 @@ impl CueEngine {
         };
         let stereo = hardware_channels == 2 && mixer_channels == 2;
         clip.route_readback(stereo)?;
-        self.play(clip, volume)
+        self.play(clip, volume, PlaybackKind::Readback)
     }
 
-    pub(super) fn play(&self, clip: &Clip, volume: f32) -> Result<NodePlayback, Error> {
+    pub(super) fn play_cue(&self, clip: &Clip, volume: f32) -> Result<NodePlayback, Error> {
+        self.play(clip, volume, PlaybackKind::Cue)
+    }
+
+    fn play(&self, clip: &Clip, volume: f32, kind: PlaybackKind) -> Result<NodePlayback, Error> {
         if self.idle_since.get().is_none() {
             return Err(Error::OperationFailed("use occupied cue output engine"));
         }
         let node = self.node_for(clip);
         self.start()?;
+        // Readback word offsets need a fresh sample clock. Standalone cues
+        // only need to observe the clock advance after submitting this buffer.
+        let was_playing = unsafe { node.isPlaying() };
+        let reuse = was_playing && kind == PlaybackKind::Cue;
+        if was_playing && !reuse {
+            unsafe { node.stop() };
+        }
         let done = Arc::new(AtomicBool::new(false));
         let finished = Arc::clone(&done);
         let complete = RcBlock::new(move |_| finished.store(true, Ordering::Release));
-        unsafe {
+        let start_frame = unsafe {
             node.setVolume(volume);
             node.scheduleBuffer_atTime_options_completionCallbackType_completionHandler(
                 &clip.buffer,
@@ -161,8 +188,13 @@ impl CueEngine {
                 AVAudioPlayerNodeCompletionCallbackType::DataPlayedBack,
                 RcBlock::as_ptr(&complete),
             );
-            node.play();
-        }
+            if reuse {
+                player_frame(&node)
+            } else {
+                node.play();
+                Some(0)
+            }
+        };
         self.idle_since.set(None);
         Ok(NodePlayback {
             idle_since: Rc::clone(&self.idle_since),
@@ -171,6 +203,8 @@ impl CueEngine {
             done,
             sample_rate: clip.format.rate,
             frames: unsafe { clip.buffer.frameLength() },
+            start_frame,
+            kind,
         })
     }
 }
@@ -330,17 +364,24 @@ pub(super) struct NodePlayback {
     done: Arc<AtomicBool>,
     sample_rate: u32,
     frames: u32,
+    start_frame: Option<i64>,
+    kind: PlaybackKind,
+}
+
+fn player_frame(node: &AVAudioPlayerNode) -> Option<i64> {
+    unsafe {
+        node.lastRenderTime()
+            .and_then(|time| node.playerTimeForNodeTime(&time))
+            .map(|time| time.sampleTime())
+    }
 }
 
 impl NodePlayback {
     pub(super) fn time(&self) -> f64 {
-        unsafe {
-            self.node
-                .lastRenderTime()
-                .and_then(|time| self.node.playerTimeForNodeTime(&time))
-                .and_then(|time| u32::try_from(time.sampleTime()).ok())
-                .map_or(0.0, |frame| f64::from(frame) / f64::from(self.sample_rate))
-        }
+        self.start_frame
+            .zip(player_frame(&self.node))
+            .and_then(|(start, frame)| u32::try_from(frame.saturating_sub(start)).ok())
+            .map_or(0.0, |frame| f64::from(frame) / f64::from(self.sample_rate))
     }
 
     pub(super) fn duration(&self) -> f64 {
@@ -370,8 +411,10 @@ impl NodePlayback {
 
 impl Drop for NodePlayback {
     fn drop(&mut self) {
-        // Clear this buffer and reset the node timeline while the graph runs.
-        unsafe { self.node.stop() };
+        // Only a fully drained standalone cue leaves an empty player to reuse.
+        if self.kind == PlaybackKind::Readback || !self.done.load(Ordering::Acquire) {
+            unsafe { self.node.stop() };
+        }
         self.idle_since.set(Some(Instant::now()));
     }
 }
