@@ -14,9 +14,21 @@ pub(crate) fn plain_url_at(text: &str, offset: usize) -> Option<&str> {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i-u:https?)://[^\s<>"'`]+"#).expect("URL pattern must be valid")
     });
+    if offset >= text.len() || !text.is_char_boundary(offset) || text.as_bytes()[offset] == b'\n' {
+        return None;
+    }
+    let line_start = text[..offset].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = text[offset..]
+        .find('\n')
+        .map_or(text.len(), |index| offset + index);
+    let line = &text[line_start..line_end];
     let pattern = &*URL;
-    for found in pattern.find_iter(text) {
-        if text[..found.start()]
+    for found in pattern.find_iter(line) {
+        let doc_start = line_start + found.start();
+        if doc_start > offset {
+            break;
+        }
+        if line[..found.start()]
             .chars()
             .next_back()
             .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '/' | '.'))
@@ -53,8 +65,8 @@ pub(crate) fn plain_url_at(text: &str, offset: usize) -> Option<&str> {
                 break;
             }
         }
-        if offset >= found.start()
-            && offset < found.start() + candidate.len()
+        if offset >= doc_start
+            && offset < doc_start + candidate.len()
             && validate_open_url(candidate).is_ok()
         {
             return Some(candidate);
@@ -194,6 +206,34 @@ mod tests {
             plain_url_at("https://one.test\nhttps://two.test", 25),
             Some("https://two.test")
         );
+    }
+
+    #[test]
+    fn plain_url_at_bounds_matches_to_enclosing_line_with_wide_text() {
+        let text =
+            "pre https://first.test/a\n界 https://second.test/b?k=1, after\n\nhttps://third.test";
+        let line1_url = text.find("https://first.test/a").unwrap();
+        let line2_url = text.find("https://second.test/b?k=1").unwrap();
+        let line3_url = text.find("https://third.test").unwrap();
+        let newline = text.find('\n').unwrap();
+        assert_eq!(
+            plain_url_at(text, line1_url + 10),
+            Some("https://first.test/a")
+        );
+        assert_eq!(plain_url_at(text, newline), None);
+        assert_eq!(
+            plain_url_at(text, line2_url),
+            Some("https://second.test/b?k=1")
+        );
+        assert_eq!(
+            plain_url_at(text, line2_url + "https://second.test/b?k=1".len()),
+            None
+        );
+        assert_eq!(
+            plain_url_at(text, line3_url + 5),
+            Some("https://third.test")
+        );
+        assert_eq!(plain_url_at(text, text.len()), None);
     }
 
     #[test]

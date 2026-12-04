@@ -6,7 +6,7 @@ use crate::{
     view::View,
 };
 use regex::RegexBuilder;
-use std::ops::Range;
+use std::{borrow::Cow, io::Write, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,7 +38,7 @@ pub(crate) enum SearchFailure {
 
 #[derive(Clone, Debug)]
 struct Cell {
-    text: String,
+    text: Cow<'static, str>,
     wide_continuation: bool,
     style: Style,
     hyperlink: Option<String>,
@@ -96,48 +96,41 @@ pub(crate) struct ReviewDocument {
 }
 
 impl ReviewDocument {
+    #[cfg(test)]
     pub(crate) fn capture(view: &mut View) -> (Self, HistoryPosition, usize) {
+        let snapshot = view.snapshot_with_history();
+        Self::capture_with_snapshot(view, snapshot)
+    }
+
+    pub(crate) fn capture_with_snapshot(
+        view: &View,
+        snapshot: TerminalSnapshot,
+    ) -> (Self, HistoryPosition, usize) {
         let history_len = view.scrollback_len();
         let (capture_rows, capture_cols) = view.size();
         let initial = view.review_history_position();
         let initial_top = history_len.saturating_sub(view.scrollback());
-        let snapshot = view.snapshot_with_history();
         let document = Self::from_snapshot(snapshot, capture_cols);
         let initial = document.clamp(initial);
         let max_top = document.max_viewport_top(usize::from(capture_rows));
         (document, initial, initial_top.min(max_top))
     }
 
-    pub(crate) fn from_snapshot(snapshot: TerminalSnapshot, capture_cols: u16) -> Self {
+    pub(crate) fn from_snapshot(mut snapshot: TerminalSnapshot, capture_cols: u16) -> Self {
         let alternate_screen = snapshot.alternate_screen();
         let marks = snapshot.semantic_marks.clone();
         let mut rows = Vec::with_capacity(snapshot.scrollback.len() + snapshot.rows.len());
-        for source_row in snapshot.scrollback.iter().chain(snapshot.rows.iter()) {
-            let mut cells = Vec::with_capacity(usize::from(capture_cols));
-            let mut end = 0;
-            for col in 0..capture_cols {
-                let cell = source_row.cells.get(usize::from(col));
-                let text = cell.map_or("", |cell| cell.contents()).to_string();
-                let wide_continuation = cell.is_some_and(|cell| cell.is_wide_continuation());
-                if !text.is_empty() || wide_continuation {
-                    end = col.saturating_add(1);
-                }
-                cells.push(Cell {
-                    text,
-                    wide_continuation,
-                    hyperlink: cell.and_then(|cell| cell.hyperlink.clone()),
-                    style: cell.map_or_else(Style::default, |cell| cell.style.clone()),
-                });
+        for source_row in &mut snapshot.scrollback {
+            rows.push(row_from_snapshot_mut(source_row, capture_cols));
+        }
+        if let Some(live_rows) = Arc::get_mut(&mut snapshot.rows) {
+            for source_row in live_rows {
+                rows.push(row_from_snapshot_mut(source_row, capture_cols));
             }
-            let wrapped = source_row.wrapped;
-            if wrapped {
-                end = capture_cols;
+        } else {
+            for source_row in snapshot.rows.iter() {
+                rows.push(row_from_shared_snapshot(source_row, capture_cols));
             }
-            rows.push(Row {
-                cells,
-                wrapped,
-                end,
-            });
         }
         let mut document = Self {
             rows,
@@ -166,16 +159,21 @@ impl ReviewDocument {
                 wrapped: false,
                 end: 0,
             };
-            let text: String = line
-                .chars()
-                .flat_map(|ch| {
+            let escaped;
+            let text: &str = if line.chars().any(char::is_control) {
+                let mut buffer = String::with_capacity(line.len());
+                for ch in line.chars() {
                     if ch.is_control() {
-                        ch.escape_default().collect::<Vec<_>>()
+                        buffer.extend(ch.escape_default());
                     } else {
-                        vec![ch]
+                        buffer.push(ch);
                     }
-                })
-                .collect();
+                }
+                escaped = buffer;
+                &escaped
+            } else {
+                line.as_str()
+            };
             for grapheme in text.graphemes(true) {
                 let width = grapheme.width().clamp(1, 2) as u16;
                 if u32::from(row.end) + u32::from(width) > u32::from(cols) {
@@ -183,7 +181,7 @@ impl ReviewDocument {
                     // is inert and keeps wrapped row coordinates rectangular.
                     while row.end < cols {
                         row.cells.push(Cell {
-                            text: " ".into(),
+                            text: Cow::Borrowed(" "),
                             wide_continuation: false,
                             style: Style::default(),
                             hyperlink: None,
@@ -199,14 +197,14 @@ impl ReviewDocument {
                     };
                 }
                 row.cells.push(Cell {
-                    text: grapheme.to_owned(),
+                    text: Cow::Owned(grapheme.to_owned()),
                     wide_continuation: false,
                     style: Style::default(),
                     hyperlink: None,
                 });
                 if width == 2 {
                     row.cells.push(Cell {
-                        text: String::new(),
+                        text: Cow::Borrowed(""),
                         wide_continuation: true,
                         style: Style::default(),
                         hyperlink: None,
@@ -226,7 +224,7 @@ impl ReviewDocument {
         }
         for row in &mut rows {
             row.cells.resize_with(usize::from(cols), || Cell {
-                text: " ".into(),
+                text: Cow::Borrowed(" "),
                 wide_continuation: false,
                 style: Style::default(),
                 hyperlink: None,
@@ -271,8 +269,27 @@ impl ReviewDocument {
         if let Some(uri) = &self.cell(position.row, position.col)?.hyperlink {
             return Some(uri.clone());
         }
-        let offset = self.flat_positions.iter().position(|p| *p == position)?;
+        let offset = self.offset_for_position(position)?;
         super::links::plain_url_at(&self.flat_text, offset).map(str::to_owned)
+    }
+
+    fn offset_for_position(&self, position: HistoryPosition) -> Option<usize> {
+        let row = self.rows.get(position.row)?;
+        let row_start = self
+            .flat_positions
+            .partition_point(|candidate| candidate.row < position.row);
+        let row_len = self.flat_positions[row_start..]
+            .partition_point(|candidate| candidate.row == position.row);
+        // Hard line breaks push a trailing `(row, 0)` after the row's cells;
+        // exclude it so the remaining per-row slice stays monotonic by `col`.
+        let cell_len = if row.wrapped {
+            row_len
+        } else {
+            row_len.saturating_sub(1)
+        };
+        let row_slice = &self.flat_positions[row_start..row_start + cell_len];
+        let rel = row_slice.partition_point(|candidate| *candidate < position);
+        (row_slice.get(rel) == Some(&position)).then_some(row_start + rel)
     }
 
     pub(crate) fn row_count(&self) -> usize {
@@ -407,7 +424,7 @@ impl ReviewDocument {
 
     pub(crate) fn cell_text(&self, position: HistoryPosition) -> &str {
         self.cell(position.row, position.col)
-            .map_or("", |cell| cell.text.as_str())
+            .map_or("", |cell| cell.text.as_ref())
     }
 
     fn review_link(&self, position: HistoryPosition) -> Option<&str> {
@@ -707,7 +724,7 @@ impl ReviewDocument {
         style: WordStyle,
     ) -> Option<HistoryPosition> {
         let cells = &self.positions;
-        let index = cells.iter().position(|value| *value == position)?;
+        let index = cells.binary_search(&position).ok()?;
         let mut i = index + 1;
         while i < cells.len() && self.same_word(cells[i - 1], cells[i], style) {
             i += 1;
@@ -724,7 +741,7 @@ impl ReviewDocument {
         style: WordStyle,
     ) -> Option<HistoryPosition> {
         let cells = &self.positions;
-        let index = cells.iter().position(|value| *value == position)?;
+        let index = cells.binary_search(&position).ok()?;
         let mut i = index.checked_sub(1)?;
         while i > 0 && self.word_class(cells[i], style) == 0 {
             i -= 1;
@@ -745,7 +762,7 @@ impl ReviewDocument {
         style: WordStyle,
     ) -> Option<HistoryPosition> {
         let cells = &self.positions;
-        let index = cells.iter().position(|value| *value == position)?;
+        let index = cells.binary_search(&position).ok()?;
         let mut i = index + 1;
         while i < cells.len() && self.word_class(cells[i], style) == 0 {
             i += 1;
@@ -848,10 +865,10 @@ impl ReviewDocument {
             _ => return None,
         };
         let positions = &self.positions;
-        let start_index = positions.iter().position(|value| *value == start)?;
+        let start_index = positions.binary_search(&start).ok()?;
         let mut depth = 0usize;
         if forward {
-            for &candidate in positions.iter().skip(start_index + 1) {
+            for &candidate in &positions[start_index + 1..] {
                 match self.cell_char(candidate) {
                     Some(value) if value == ch => depth += 1,
                     Some(value) if value == mate && depth == 0 => return Some(candidate),
@@ -860,7 +877,7 @@ impl ReviewDocument {
                 }
             }
         } else {
-            for &candidate in positions.iter().take(start_index).rev() {
+            for &candidate in positions[..start_index].iter().rev() {
                 match self.cell_char(candidate) {
                     Some(value) if value == ch => depth += 1,
                     Some(value) if value == mate && depth == 0 => return Some(candidate),
@@ -894,7 +911,7 @@ impl ReviewDocument {
         forward: bool,
     ) -> Option<HistoryPosition> {
         let positions = &self.positions;
-        let index = positions.iter().position(|value| *value == position)?;
+        let index = positions.binary_search(&position).ok()?;
         if forward {
             positions.get(index + 1).copied()
         } else {
@@ -938,13 +955,13 @@ impl ReviewDocument {
     pub(crate) fn word_search(&self, position: HistoryPosition, whole: bool) -> Option<WordSearch> {
         let position = self.clamp(position);
         let line = self.logical_line_range(position.row);
-        let cells: Vec<_> = self
-            .positions
-            .iter()
-            .copied()
-            .filter(|p| line.contains(&p.row))
-            .collect();
-        let current = cells.iter().position(|p| *p >= position)?;
+        let start = self.positions.partition_point(|p| p.row < line.start);
+        let end = start + self.positions[start..].partition_point(|p| p.row < line.end);
+        let cells = &self.positions[start..end];
+        let current = cells.partition_point(|p| *p < position);
+        if current >= cells.len() {
+            return None;
+        }
         let keyword =
             (current..cells.len()).find(|&i| self.word_class(cells[i], WordStyle::Word) == 1);
         let (index, style) = if let Some(index) = keyword {
@@ -1003,48 +1020,31 @@ impl ReviewDocument {
         // Literal word matches cannot split a displayed grapheme. Whole-word
         // boundaries use the same alphanumeric/underscore classification as
         // Review movement, rather than the regex engine's broader Unicode \w.
-        let mut boundaries = Vec::new();
-        if matches!(mode, SearchMode::Word { .. }) {
-            boundaries.extend(self.flat_text.grapheme_indices(true).map(|(offset, text)| {
-                (
-                    offset,
-                    text.chars().next().is_some_and(is_keyword_character),
-                )
-            }));
-            boundaries.push((self.flat_text.len(), false));
-        }
         let candidates: Box<dyn Iterator<Item = regex::Match<'_>> + '_> = match mode {
             SearchMode::Regex => Box::new(regex.find_iter(&self.flat_text)),
-            SearchMode::Word { .. } => {
+            SearchMode::Word { whole_keyword } => {
                 let mut offset = Some(0);
                 let regex = &regex;
-                let boundaries = &boundaries;
                 Box::new(std::iter::from_fn(move || {
-                    let found = regex.find_at(&self.flat_text, offset?)?;
-                    // A rejected partial-grapheme match must not hide a later
-                    // overlapping match that begins at a complete grapheme.
-                    let next = boundaries.partition_point(|(start, _)| *start <= found.start());
-                    offset = boundaries.get(next).map(|(start, _)| *start);
-                    Some(found)
+                    loop {
+                        let found = regex.find_at(&self.flat_text, offset?)?;
+                        let start = inspect_grapheme_boundary(&self.flat_text, found.start());
+                        // A rejected partial-grapheme match must not hide a later
+                        // overlapping match that begins at a complete grapheme.
+                        offset = start.next_boundary;
+                        if !start.at_boundary || (whole_keyword && start.prev_is_keyword) {
+                            continue;
+                        }
+                        let end = inspect_grapheme_boundary(&self.flat_text, found.end());
+                        if !end.at_boundary || (whole_keyword && end.cur_is_keyword) {
+                            continue;
+                        }
+                        return Some(found);
+                    }
                 }))
             }
         };
         let matches = candidates
-            .filter(|found| {
-                let SearchMode::Word { whole_keyword } = mode else {
-                    return true;
-                };
-                let Ok(start) =
-                    boundaries.binary_search_by_key(&found.start(), |(offset, _)| *offset)
-                else {
-                    return false;
-                };
-                let Ok(end) = boundaries.binary_search_by_key(&found.end(), |(offset, _)| *offset)
-                else {
-                    return false;
-                };
-                !whole_keyword || ((start == 0 || !boundaries[start - 1].1) && !boundaries[end].1)
-            })
             .filter_map(|found| self.position_for_offset(found.start()))
             .collect::<Vec<_>>();
         if matches.is_empty() {
@@ -1108,7 +1108,7 @@ impl ReviewDocument {
                 let text = if cell.text.is_empty() {
                     " "
                 } else {
-                    cell.text.as_str()
+                    cell.text.as_ref()
                 };
                 self.flat_text.push_str(text);
                 self.flat_positions.extend(std::iter::repeat_n(
@@ -1196,9 +1196,7 @@ impl ReviewDocument {
         count: usize,
     ) -> Option<(HistoryPosition, HistoryPosition)> {
         let positions = &self.positions;
-        let mut index = positions
-            .iter()
-            .position(|candidate| *candidate == position)?;
+        let mut index = positions.binary_search(&position).ok()?;
         if self.word_class(positions[index], style) == 0 {
             while index < positions.len() && self.word_class(positions[index], style) == 0 {
                 index += 1;
@@ -1250,10 +1248,7 @@ impl ReviewDocument {
     }
 
     pub(crate) fn previous_position(&self, position: HistoryPosition) -> Option<HistoryPosition> {
-        let index = self
-            .positions
-            .iter()
-            .position(|candidate| *candidate == position)?;
+        let index = self.positions.binary_search(&position).ok()?;
         index
             .checked_sub(1)
             .and_then(|index| self.positions.get(index).copied())
@@ -1318,19 +1313,145 @@ fn write_style(bytes: &mut Vec<u8>, style: &Style) {
     bytes.push(b'm');
 }
 
+fn row_from_snapshot_mut(row: &mut crate::terminal::Row, capture_cols: u16) -> Row {
+    let wrapped = row.wrapped;
+    if let Some(cells) = Arc::get_mut(&mut row.cells) {
+        build_snapshot_row(capture_cols, wrapped, |col| {
+            cells.get_mut(col).map(|cell| {
+                (
+                    std::mem::take(&mut cell.grapheme),
+                    cell.is_wide_continuation(),
+                    cell.hyperlink.take(),
+                    cell.style.clone(),
+                )
+            })
+        })
+    } else {
+        row_from_shared_snapshot(row, capture_cols)
+    }
+}
+
+fn row_from_shared_snapshot(row: &crate::terminal::Row, capture_cols: u16) -> Row {
+    build_snapshot_row(capture_cols, row.wrapped, |col| {
+        row.cells.get(col).map(|cell| {
+            (
+                cell.grapheme.clone(),
+                cell.is_wide_continuation(),
+                cell.hyperlink.clone(),
+                cell.style.clone(),
+            )
+        })
+    })
+}
+
+fn build_snapshot_row(
+    capture_cols: u16,
+    wrapped: bool,
+    mut next_cell: impl FnMut(usize) -> Option<(Cow<'static, str>, bool, Option<String>, Style)>,
+) -> Row {
+    let mut cells = Vec::with_capacity(usize::from(capture_cols));
+    let mut end = 0;
+    for col in 0..capture_cols {
+        let (text, wide_continuation, hyperlink, style) = next_cell(usize::from(col))
+            .unwrap_or_else(|| (Cow::Borrowed(""), false, None, Style::default()));
+        if !text.is_empty() || wide_continuation {
+            end = col.saturating_add(1);
+        }
+        cells.push(Cell {
+            text,
+            wide_continuation,
+            style,
+            hyperlink,
+        });
+    }
+    if wrapped {
+        end = capture_cols;
+    }
+    Row {
+        cells,
+        wrapped,
+        end,
+    }
+}
+
+struct GraphemeBoundary {
+    at_boundary: bool,
+    prev_is_keyword: bool,
+    cur_is_keyword: bool,
+    next_boundary: Option<usize>,
+}
+
+fn inspect_grapheme_boundary(text: &str, pos: usize) -> GraphemeBoundary {
+    let prev_line_is_keyword = |end: usize| -> bool {
+        if end == 0 || text.as_bytes()[end - 1] == b'\n' {
+            return false;
+        }
+        let line_start = text[..end].rfind('\n').map_or(0, |index| index + 1);
+        text[line_start..end]
+            .grapheme_indices(true)
+            .next_back()
+            .is_some_and(|(_, g)| g.chars().next().is_some_and(is_keyword_character))
+    };
+
+    if pos == text.len() {
+        return GraphemeBoundary {
+            at_boundary: true,
+            prev_is_keyword: prev_line_is_keyword(pos),
+            cur_is_keyword: false,
+            next_boundary: None,
+        };
+    }
+    if text.as_bytes()[pos] == b'\n' {
+        return GraphemeBoundary {
+            at_boundary: true,
+            prev_is_keyword: prev_line_is_keyword(pos),
+            cur_is_keyword: false,
+            next_boundary: Some(pos + 1),
+        };
+    }
+    let line_start = text[..pos].rfind('\n').map_or(0, |index| index + 1);
+    let line_end = text[pos..]
+        .find('\n')
+        .map_or(text.len(), |index| pos + index);
+    let rel = pos - line_start;
+    let mut prev_kw = false;
+    for (g_start, g_text) in text[line_start..line_end].grapheme_indices(true) {
+        if g_start == rel {
+            return GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: prev_kw,
+                cur_is_keyword: g_text.chars().next().is_some_and(is_keyword_character),
+                next_boundary: Some(line_start + g_start + g_text.len()),
+            };
+        }
+        if g_start > rel {
+            return GraphemeBoundary {
+                at_boundary: false,
+                prev_is_keyword: false,
+                cur_is_keyword: false,
+                next_boundary: Some(line_start + g_start),
+            };
+        }
+        prev_kw = g_text.chars().next().is_some_and(is_keyword_character);
+    }
+    GraphemeBoundary {
+        at_boundary: false,
+        prev_is_keyword: false,
+        cur_is_keyword: false,
+        next_boundary: Some(line_end),
+    }
+}
+
 fn write_color(bytes: &mut Vec<u8>, color: Color, foreground: bool) {
+    let code = if foreground { 38 } else { 48 };
     match color {
         Color::Default => {}
-        Color::Indexed(index) => bytes.extend_from_slice(
-            format!(";{};5;{index}", if foreground { 38 } else { 48 }).as_bytes(),
-        ),
-        Color::Rgb(red, green, blue) => bytes.extend_from_slice(
-            format!(
-                ";{};2;{red};{green};{blue}",
-                if foreground { 38 } else { 48 }
-            )
-            .as_bytes(),
-        ),
+        Color::Indexed(index) => {
+            let _ = write!(bytes, ";{code};5;{index}");
+        }
+        Color::Rgb(red, green, blue) => {
+            let _ = write!(bytes, ";{code};2;{red};{green};{blue}");
+        }
     }
 }
 
@@ -1858,5 +1979,118 @@ mod tests {
 
         assert_eq!(document.prompt(pos(0, 1), true, 1), Some(pos(2, 0)));
         assert_eq!(document.prompt(pos(2, 0), false, 1), Some(pos(0, 0)));
+    }
+
+    #[test]
+    fn capture_with_snapshot_matches_capture_and_reuses_borrowed_ascii_cells() {
+        let mut source = View::new(3, 16);
+        source.process_changes(
+            "row0 ascii\r\nwrap_exceeds_col_16_here\r\n界 e\u{301} \x1b[38;5;42;48;2;1;2;3mrgb\x1b[0m"
+                .as_bytes(),
+        );
+        source.set_review_history_position(pos(1, 3));
+        let snapshot = source.snapshot_with_history();
+        let (via_snapshot, cursor_a, top_a) =
+            ReviewDocument::capture_with_snapshot(&source, snapshot);
+        let (via_capture, cursor_b, top_b) = ReviewDocument::capture(&mut source);
+
+        assert_eq!(cursor_a, cursor_b);
+        assert_eq!(top_a, top_b);
+        assert_eq!(via_snapshot.row_count(), via_capture.row_count());
+        for row in 0..via_snapshot.row_count() {
+            assert_eq!(via_snapshot.line_text(row), via_capture.line_text(row));
+            assert_eq!(
+                via_snapshot.formatted_row(row, 0, 16),
+                via_capture.formatted_row(row, 0, 16)
+            );
+        }
+        assert!(matches!(
+            via_snapshot.rows[0].cells[0].text,
+            std::borrow::Cow::Borrowed("r")
+        ));
+        let rgb_row = via_snapshot.row_count() - 1;
+        let formatted = via_snapshot.formatted_row(rgb_row, 0, 16);
+        let formatted_str = std::str::from_utf8(&formatted).unwrap();
+        assert!(formatted_str.contains(";38;5;42;48;2;1;2;3m"));
+    }
+
+    #[test]
+    fn binary_search_navigation_handles_wrapped_wide_and_linked_multiline_documents() {
+        let document = ReviewDocument::from_text(
+            5,
+            12,
+            "alpha (界 beta)\r\n(\r\n  x)\r\nhttps://a.test/x\r\nmid https://b.test/y?q=1! tail"
+                .as_bytes(),
+        );
+        // "alpha (界 beta)" wraps at col 12:
+        // row 0 (wrapped): "alpha (界 be" (cols 0..12, '界' at 7 with continuation at 8, ' ' at 9)
+        // row 1: "ta)"
+        // row 2: "("
+        // row 3: "  x)"
+        // row 4 (wrapped): "https://a.te"
+        // row 5: "st/x"
+        // row 6 (wrapped): "mid https://"
+        // row 7 (wrapped): "b.test/y?q=1"
+        // row 8: "! tail"
+        assert!(document.is_wrapped_row(0));
+        assert_eq!(
+            document.matching_brace(pos(0, 6)),
+            Some(pos(1, 2)),
+            "brace match must cross soft wrap"
+        );
+        assert_eq!(
+            document.matching_brace(pos(3, 3)),
+            Some(pos(2, 0)),
+            "reverse brace match must cross hard line"
+        );
+        assert_eq!(
+            document.move_word(pos(0, 0), WordMove::ForwardStart, WordStyle::Word, 3),
+            Some(pos(0, 10)),
+            "word forward crosses wide grapheme and punctuation"
+        );
+        assert_eq!(
+            document.move_word(pos(1, 0), WordMove::BackwardStart, WordStyle::Word, 1),
+            Some(pos(0, 10)),
+            "word backward crosses soft wrap back to word start"
+        );
+        assert_eq!(
+            document.move_word(pos(0, 10), WordMove::ForwardEnd, WordStyle::Word, 1),
+            Some(pos(1, 1)),
+            "word end crosses soft wrap"
+        );
+        assert_eq!(
+            document.inner_word_range(pos(0, 10), WordStyle::Word, false, 1),
+            Some((pos(0, 10), pos(1, 1)))
+        );
+        assert_eq!(
+            document.inner_word_range(pos(0, 7), WordStyle::BigWord, true, 1),
+            Some((pos(0, 6), pos(0, 9)))
+        );
+        assert_eq!(document.adjacent(pos(0, 7), true), Some(pos(0, 9)));
+        assert_eq!(document.previous_position(pos(0, 9)), Some(pos(0, 7)));
+        assert_eq!(document.previous_position(pos(1, 0)), Some(pos(0, 11)));
+        assert_eq!(
+            document.link_at(pos(4, 0)).as_deref(),
+            Some("https://a.test/x")
+        );
+        assert_eq!(
+            document.link_at(pos(6, 5)).as_deref(),
+            Some("https://b.test/y?q=1")
+        );
+        assert_eq!(document.link_at(pos(8, 0)), None);
+        let search = document.word_search(pos(0, 10), true).unwrap();
+        assert_eq!(search.query, "beta");
+        assert_eq!(search.origin, pos(0, 10));
+        let found = document
+            .search_with_mode(
+                &search.query,
+                search.origin,
+                SearchDirection::Forward,
+                1,
+                search.mode,
+            )
+            .unwrap();
+        assert_eq!(found.position, pos(0, 10));
+        assert_eq!(found.total, 1);
     }
 }
