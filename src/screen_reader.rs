@@ -2793,8 +2793,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            sr.hook_on_live_read("unaltered", 1, false).unwrap(),
-            Some("unaltered".to_owned())
+            sr.hook_on_live_read("unaltered", 1, false)
+                .unwrap()
+                .as_deref(),
+            Some("unaltered")
         );
         assert!(matches!(
             sr.get_hook(&lua, "on_live_read").unwrap(),
@@ -2836,5 +2838,263 @@ mod tests {
         assert_eq!(sr.next_clipboard().unwrap(), ClipboardMove::Boundary);
         assert_eq!(sr.previous_clipboard().unwrap(), ClipboardMove::Selected);
         assert_eq!(sr.clipboard_text(), Some("newer"));
+    }
+
+    #[test]
+    fn auto_read_single_line_multi_word_edit_with_links_in_large_scrollback() {
+        let (mut sr, speaks) = make_sr();
+        let mut view = View::new_with_scrollback_for_test(4, 80, 2_500);
+        let mut history = String::new();
+        for idx in 0..2_100usize {
+            history.push_str(&format!("hist-{idx:04} col_a col_b col_c\r\n"));
+        }
+        view.process_changes(history.as_bytes());
+        view.process_changes(b"row0\r\nrow1\r\nrow2\x1b[4;1Hleft old_one mid old_two right");
+        view.finalize_changes(0);
+
+        // Writing through the bottom-row right margin marks `history_changed`
+        // so `auto_read` passes the entire retained document to `collect_auto_read_diff`.
+        let pad = " ".repeat(80 - "left alpha mid beta right".len());
+        let update = format!(
+            "\x1b[4;1Hleft \x1b]8;;https://example.test/1\x07alpha\x1b]8;;\x07 mid \x1b]8;;https://example.test/2\x07beta\x1b]8;;\x07 right{pad}\x1b[1;1H"
+        );
+        view.process_changes(update.as_bytes());
+
+        assert!(view.accessibility_document_changed());
+        assert!(sr.auto_read(&mut view).unwrap());
+        assert!(view.document_contents_cache_is_prepared_for_test());
+        assert_eq!(speaks.borrow().as_slice(), ["link alpha link beta"]);
+        assert!(
+            sr.auto_read_buffers.lcs_capacity() <= 128,
+            "unexpectedly large LCS capacity {} after single-line edit in 2100-line scrollback",
+            sr.auto_read_buffers.lcs_capacity()
+        );
+    }
+
+    #[test]
+    fn hook_on_live_read_borrows_when_uninstalled_or_unchanged() {
+        use std::borrow::Cow;
+
+        let (mut sr, _) = make_sr();
+        let input = "sample output";
+
+        let uninstalled = sr.hook_on_live_read(input, 0, false).unwrap().unwrap();
+        assert!(
+            matches!(uninstalled, Cow::Borrowed(s) if std::ptr::eq(s.as_ptr(), input.as_ptr()))
+        );
+
+        let lua = Rc::new(Lua::new());
+        sr.set_lua_context(Rc::clone(&lua));
+        let passthrough = lua
+            .create_function(|_, (text, _): (String, Value)| Ok(text))
+            .unwrap();
+        sr.set_hook(&lua, "on_live_read", Value::Function(passthrough))
+            .unwrap();
+        let unchanged = sr.hook_on_live_read(input, 1, false).unwrap().unwrap();
+        assert!(matches!(unchanged, Cow::Borrowed(s) if std::ptr::eq(s.as_ptr(), input.as_ptr())));
+
+        let rewrite = lua
+            .create_function(|_, (text, _): (String, Value)| Ok(format!("{text} edited")))
+            .unwrap();
+        sr.set_hook(&lua, "on_live_read", Value::Function(rewrite))
+            .unwrap();
+        let modified = sr.hook_on_live_read(input, 1, true).unwrap().unwrap();
+        assert!(matches!(modified, Cow::Owned(ref s) if s == "sample output edited"));
+
+        let silence = lua.create_function(|_, ()| Ok(false)).unwrap();
+        sr.set_hook(&lua, "on_live_read", Value::Function(silence))
+            .unwrap();
+        assert!(sr.hook_on_live_read(input, 0, false).unwrap().is_none());
+    }
+
+    #[test]
+    fn hook_on_screen_update_tracks_arc_style_and_wrapped_text_changes() {
+        let (mut sr, _) = make_sr();
+        let lua = Rc::new(Lua::new());
+        sr.set_lua_context(Rc::clone(&lua));
+        let hook = lua
+            .load(
+                r#"
+                return function(ev)
+                    recorded = recorded or {}
+                    table.insert(recorded, {
+                        changed = ev.changed,
+                        screen = ev.screen,
+                        prev_screen = ev.prev_screen,
+                        cursor_row = ev.cursor_row,
+                        cursor_col = ev.cursor_col,
+                    })
+                end
+            "#,
+            )
+            .eval::<mlua::Function>()
+            .unwrap();
+        sr.set_hook(&lua, "on_screen_update", Value::Function(hook))
+            .unwrap();
+
+        // Hard newline replacement of soft-wrapped text keeps `contents_full()`
+        // identical (`"abcdef\nnext\n\n"`), while `wrapped` and `contents()` change.
+        let mut view = View::new(3, 6);
+        view.process_changes(b"abcdefnext");
+        sr.hook_on_screen_update(&mut view, false).unwrap();
+        view.finalize_changes(0);
+
+        // Cursor move + SGR attribute only: text and wrap flags are unchanged.
+        view.process_changes(b"\x1b[1;1H\x1b[1ma\x1b[0m\x1b[2;1H");
+        sr.hook_on_screen_update(&mut view, false).unwrap();
+        view.finalize_changes(1);
+
+        // Clearing and positioning explicitly drops `wrapped` on row 0 without changing `contents_full()`.
+        view.process_changes(b"\x1b[2J\x1b[1;1Habcdef\x1b[2;1Hnext");
+        sr.hook_on_screen_update(&mut view, false).unwrap();
+        view.finalize_changes(2);
+
+        // Identical frame with shared rows Arc.
+        sr.hook_on_screen_update(&mut view, false).unwrap();
+
+        let recorded: mlua::Table = lua.globals().get("recorded").unwrap();
+        assert_eq!(recorded.len().unwrap(), 4);
+
+        let first: mlua::Table = recorded.get(1).unwrap();
+        assert!(first.get::<bool>("changed").unwrap());
+        assert_eq!(first.get::<String>("screen").unwrap(), "abcdef\nnext\n\n");
+        assert_eq!(first.get::<String>("prev_screen").unwrap(), "\n\n\n");
+
+        let second: mlua::Table = recorded.get(2).unwrap();
+        assert!(!second.get::<bool>("changed").unwrap());
+        assert_eq!(second.get::<String>("screen").unwrap(), "abcdef\nnext\n\n");
+        assert_eq!(
+            second.get::<String>("prev_screen").unwrap(),
+            "abcdef\nnext\n\n"
+        );
+
+        let third: mlua::Table = recorded.get(3).unwrap();
+        assert!(third.get::<bool>("changed").unwrap());
+        assert_eq!(third.get::<String>("screen").unwrap(), "abcdef\nnext\n\n");
+
+        let fourth: mlua::Table = recorded.get(4).unwrap();
+        assert!(!fourth.get::<bool>("changed").unwrap());
+    }
+
+    #[test]
+    fn hook_on_screen_update_detects_trailing_explicit_whitespace_changes() {
+        let (mut sr, _) = make_sr();
+        let lua = Rc::new(Lua::new());
+        sr.set_lua_context(Rc::clone(&lua));
+        let hook = lua
+            .load(
+                r#"
+                return function(ev)
+                    recorded = recorded or {}
+                    table.insert(recorded, {
+                        changed = ev.changed,
+                        screen = ev.screen,
+                        prev_screen = ev.prev_screen,
+                    })
+                end
+            "#,
+            )
+            .eval::<mlua::Function>()
+            .unwrap();
+        sr.set_hook(&lua, "on_screen_update", Value::Function(hook))
+            .unwrap();
+
+        let mut view = View::new(3, 8);
+
+        // 1) Unwrapped trailing explicit space removed (`"hello "` -> `"hello"`).
+        view.process_changes(b"hello ");
+        view.finalize_changes(0);
+        view.process_changes(b"\x08\x1b[K");
+        assert_eq!(view.prev_screen().contents(), "hello ");
+        assert_eq!(view.screen().contents(), "hello");
+        assert_eq!(view.prev_screen().contents_full(), view.contents_full());
+        sr.hook_on_screen_update(&mut view, false).unwrap();
+        view.finalize_changes(1);
+
+        // 2) Single explicit space cell erased (`" "` -> `""`).
+        view.process_changes(b"\x1b[2J\x1b[1;1H ");
+        view.finalize_changes(2);
+        view.process_changes(b"\x08\x1b[K");
+        assert_eq!(view.prev_screen().contents(), " ");
+        assert_eq!(view.screen().contents(), "");
+        assert_eq!(view.prev_screen().contents_full(), view.contents_full());
+        sr.hook_on_screen_update(&mut view, false).unwrap();
+
+        // 3) Wrapped row trailing explicit whitespace modified while keeping `wrapped = true`.
+        let mut wrapped_view = View::new(3, 7);
+        wrapped_view.process_changes("abcde \u{6f22}".as_bytes());
+        wrapped_view.finalize_changes(3);
+        wrapped_view.process_changes("\x1b[1;6H\u{00a0}\x1b[2;1H".as_bytes());
+        assert!(wrapped_view.screen().row_wrapped(0));
+        assert_eq!(wrapped_view.prev_screen().contents(), "abcde \u{6f22}");
+        assert_eq!(wrapped_view.screen().contents(), "abcde\u{00a0}\u{6f22}");
+        assert_eq!(
+            wrapped_view.prev_screen().contents_full(),
+            wrapped_view.contents_full()
+        );
+        sr.hook_on_screen_update(&mut wrapped_view, false).unwrap();
+
+        let recorded: mlua::Table = lua.globals().get("recorded").unwrap();
+        assert_eq!(recorded.len().unwrap(), 3);
+        for index in 1..=3 {
+            let entry: mlua::Table = recorded.get(index).unwrap();
+            assert!(
+                entry.get::<bool>("changed").unwrap(),
+                "expected changed=true for trailing whitespace step {index}"
+            );
+            assert_eq!(
+                entry.get::<String>("screen").unwrap(),
+                entry.get::<String>("prev_screen").unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_confirmed_pending_delete_preserves_unconfirmed_suffix_in_single_pass() {
+        let (mut sr, speaks) = make_sr();
+        let mut view = View::new(2, 16);
+        view.process_changes(b"> abc");
+        view.finalize_changes(0);
+
+        for _ in 0..3 {
+            sr.record_last_key(b"\x7f");
+            sr.defer_backspace(&view);
+        }
+
+        // Unconfirmed frame leaves all 3 intents intact without mutation.
+        view.process_changes(b"\x1b[?2026h\x1b[0m\x1b[?25h\x1b[?2026l");
+        assert!(!sr.resolve_confirmed_pending_delete(&view).unwrap());
+        assert_eq!(sr.pending_deletes.len(), 3);
+        assert!(speaks.borrow().is_empty());
+
+        // Confirm first 2 deletions; preserve the 3rd for the next frame.
+        view.process_changes(b"\x08\x1b[P\x08\x1b[P");
+        assert!(sr.resolve_confirmed_pending_delete(&view).unwrap());
+        assert_eq!(speaks.borrow().as_slice(), ["c", "b"]);
+        assert_eq!(sr.pending_deletes.len(), 1);
+
+        view.process_changes(b"\x08\x1b[P");
+        assert!(sr.resolve_confirmed_pending_delete(&view).unwrap());
+        assert_eq!(speaks.borrow().as_slice(), ["c", "b", "a"]);
+        assert!(sr.pending_deletes.is_empty());
+    }
+
+    #[test]
+    fn track_highlighting_skips_shared_rows_and_speaks_only_new_highlights() {
+        let (mut sr, speaks) = make_sr();
+        let mut view = View::new(2, 20);
+        view.process_changes(b"\x1b[30;103malpha\x1b[0m");
+        sr.track_highlighting(&mut view).unwrap();
+        assert_eq!(speaks.borrow().as_slice(), ["alpha"]);
+        view.finalize_changes(0);
+
+        // Unchanged screen shares rows Arc and speaks nothing.
+        sr.track_highlighting(&mut view).unwrap();
+        assert_eq!(speaks.borrow().as_slice(), ["alpha"]);
+
+        // Second highlight arrives while first remains highlighted.
+        view.process_changes(b" \x1b[30;103mbeta\x1b[0m");
+        sr.track_highlighting(&mut view).unwrap();
+        assert_eq!(speaks.borrow().as_slice(), ["alpha", "beta"]);
     }
 }

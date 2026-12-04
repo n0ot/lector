@@ -1,6 +1,7 @@
 use super::{Error, Result, ScreenReader};
 use crate::{keymap::InputMode, table::TableState, view::View};
 use mlua::{Function, Lua, RegistryKey, Value};
+use std::{borrow::Cow, sync::Arc};
 
 impl ScreenReader {
     pub(crate) fn lua_binding_context(&self, lua: &Lua) -> Result<&std::rc::Rc<Lua>> {
@@ -108,7 +109,7 @@ impl ScreenReader {
             return Ok(());
         };
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
-        crate::lua::enter(&lua, self, || func.call::<()>(reason.to_string())).map_err(Error::lua)
+        crate::lua::enter(&lua, self, || func.call::<()>(reason)).map_err(Error::lua)
     }
 
     pub fn hook_on_error(&mut self, message: &str, context: &str) -> Result<()> {
@@ -119,23 +120,24 @@ impl ScreenReader {
             return Ok(());
         };
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
-        let result = crate::lua::enter(&lua, self, || {
-            func.call::<()>((message.to_string(), context.to_string()))
-        });
+        let result = crate::lua::enter(&lua, self, || func.call::<()>((message, context)));
         self.finish_lua_hook_call("on_error", result, |_| Ok(()))
     }
 
-    pub fn hook_on_screen_update(&mut self, view: &View, overlay_active: bool) -> Result<()> {
+    pub fn hook_on_screen_update(&mut self, view: &mut View, overlay_active: bool) -> Result<()> {
         let Some(key) = &self.lua_hooks.on_screen_update else {
             return Ok(());
         };
         let Some(lua) = self.lua_ctx.clone() else {
             return Ok(());
         };
+        let func: Function = lua.registry_value(key).map_err(Error::lua)?;
         let (rows, cols) = view.size();
         let (cursor_row, cursor_col) = view.screen().cursor_position();
         let (prev_cursor_row, prev_cursor_col) = view.prev_screen().cursor_position();
-        let changed = view.screen().contents() != view.prev_screen().contents();
+        view.prepare_full_contents_cache();
+        let changed = self.screen_contents_changed(view);
+        let (prev_screen, screen, _, _) = view.full_contents_from_cache();
         let tbl = lua.create_table().map_err(Error::lua)?;
         tbl.set("rows", rows).map_err(Error::lua)?;
         tbl.set("cols", cols).map_err(Error::lua)?;
@@ -147,13 +149,58 @@ impl ScreenReader {
             .map_err(Error::lua)?;
         tbl.set("changed", changed).map_err(Error::lua)?;
         tbl.set("overlay", overlay_active).map_err(Error::lua)?;
-        tbl.set("screen", view.contents_full())
-            .map_err(Error::lua)?;
-        tbl.set("prev_screen", view.prev_screen().contents_full())
-            .map_err(Error::lua)?;
-        let func: Function = lua.registry_value(key).map_err(Error::lua)?;
+        tbl.set("screen", screen).map_err(Error::lua)?;
+        tbl.set("prev_screen", prev_screen).map_err(Error::lua)?;
         let result = crate::lua::enter(&lua, self, || func.call::<()>(tbl));
         self.finish_lua_hook_call("on_screen_update", result, |_| Ok(()))
+    }
+
+    fn screen_contents_changed(&mut self, view: &View) -> bool {
+        let current = view.screen();
+        let previous = view.prev_screen();
+        if Arc::ptr_eq(&current.rows, &previous.rows) {
+            return false;
+        }
+        let same_row_count = current.rows.len() == previous.rows.len();
+        let mut all_cells_shared = same_row_count;
+        let mut same_wrapping = same_row_count;
+        let mut any_wrapped = false;
+        if same_row_count {
+            for (curr, prev) in current.rows.iter().zip(previous.rows.iter()) {
+                any_wrapped |= curr.wrapped || prev.wrapped;
+                if curr.wrapped != prev.wrapped {
+                    same_wrapping = false;
+                    all_cells_shared = false;
+                } else if !Arc::ptr_eq(&curr.cells, &prev.cells) {
+                    all_cells_shared = false;
+                }
+            }
+        }
+        if all_cells_shared {
+            return false;
+        }
+        let (prev_full, curr_full, prev_hashes, curr_hashes) = view.full_contents_from_cache();
+        if same_wrapping && prev_hashes == curr_hashes && prev_full == curr_full {
+            let mut untrimmed_equal = true;
+            for (curr, prev) in current.rows.iter().zip(previous.rows.iter()) {
+                if !Arc::ptr_eq(&curr.cells, &prev.cells)
+                    && !self.auto_read_buffers.rows_untrimmed_text_equal(curr, prev)
+                {
+                    untrimmed_equal = false;
+                    break;
+                }
+            }
+            if untrimmed_equal {
+                return false;
+            }
+            if !any_wrapped {
+                return true;
+            }
+        } else if same_row_count && !any_wrapped {
+            return true;
+        }
+        self.auto_read_buffers
+            .snapshot_contents_differ(current, previous)
     }
 
     pub fn hook_on_review_cursor_move(
@@ -191,9 +238,8 @@ impl ScreenReader {
             return Ok(());
         };
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
-        let result = crate::lua::enter(&lua, self, || {
-            func.call::<()>((old.as_str().to_string(), new.as_str().to_string()))
-        });
+        let result =
+            crate::lua::enter(&lua, self, || func.call::<()>((old.as_str(), new.as_str())));
         self.finish_lua_hook_call("on_mode_change", result, |_| Ok(()))
     }
 
@@ -268,40 +314,44 @@ impl ScreenReader {
             Some(value) => Value::String(lua.create_string(value).map_err(Error::lua)?),
             None => Value::Nil,
         };
-        let result = crate::lua::enter(&lua, self, || {
-            func.call((key_value, mode.as_str().to_string()))
-        });
+        let result = crate::lua::enter(&lua, self, || func.call((key_value, mode.as_str())));
         let result: Value =
             self.finish_lua_hook_call("on_key_unhandled", result, |_| Ok(Value::Boolean(false)))?;
         Ok(matches!(result, Value::Boolean(true)))
     }
 
-    pub fn hook_on_live_read(
+    pub fn hook_on_live_read<'a>(
         &mut self,
-        text: &str,
+        text: &'a str,
         cursor_moves: usize,
         scrolled: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Cow<'a, str>>> {
         let Some(key) = &self.lua_hooks.on_live_read else {
-            return Ok(Some(text.to_string()));
+            return Ok(Some(Cow::Borrowed(text)));
         };
         let Some(lua) = self.lua_ctx.clone() else {
-            return Ok(Some(text.to_string()));
+            return Ok(Some(Cow::Borrowed(text)));
         };
         let meta = lua.create_table().map_err(Error::lua)?;
         meta.set("cursor_moves", cursor_moves).map_err(Error::lua)?;
         meta.set("scrolled", scrolled).map_err(Error::lua)?;
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
-        let result = crate::lua::enter(&lua, self, || func.call((text.to_string(), meta)));
+        let result = crate::lua::enter(&lua, self, || func.call((text, meta)));
         let result: Value = self.finish_lua_hook_call("on_live_read", result, |lua| {
             lua.create_string(text).map(Value::String)
         })?;
         match result {
             Value::Nil | Value::Boolean(false) => Ok(None),
             Value::String(value) => match value.to_str() {
-                Ok(value) => Ok(Some(value.to_string())),
+                Ok(value) => {
+                    if &*value == text {
+                        Ok(Some(Cow::Borrowed(text)))
+                    } else {
+                        Ok(Some(Cow::Owned(value.to_owned())))
+                    }
+                }
                 Err(error) => self.finish_lua_hook_call("on_live_read", Err(error), |_| {
-                    Ok(Some(text.to_string()))
+                    Ok(Some(Cow::Borrowed(text)))
                 }),
             },
             _ => self.finish_lua_hook_call(
@@ -309,7 +359,7 @@ impl ScreenReader {
                 Err(mlua::Error::runtime(
                     Error::InvalidLiveReadResult.to_string(),
                 )),
-                |_| Ok(Some(text.to_string())),
+                |_| Ok(Some(Cow::Borrowed(text))),
             ),
         }
     }
@@ -324,7 +374,7 @@ impl ScreenReader {
         let meta = lua.create_table().map_err(Error::lua)?;
         meta.set("interrupt", interrupt).map_err(Error::lua)?;
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
-        let result = crate::lua::enter(&lua, self, || func.call::<()>((text.to_string(), meta)));
+        let result = crate::lua::enter(&lua, self, || func.call::<()>((text, meta)));
         self.finish_lua_hook_call("on_speech_start", result, |_| Ok(()))
     }
 
@@ -344,7 +394,7 @@ impl ScreenReader {
         meta.set("interrupt", interrupt).map_err(Error::lua)?;
         meta.set("ok", ok).map_err(Error::lua)?;
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
-        let result = crate::lua::enter(&lua, self, || func.call::<()>((text.to_string(), meta)));
+        let result = crate::lua::enter(&lua, self, || func.call::<()>((text, meta)));
         self.finish_lua_hook_call("on_speech_end", result, |_| Ok(()))
     }
 
