@@ -412,7 +412,10 @@ impl NodePlayback {
 impl Drop for NodePlayback {
     fn drop(&mut self) {
         // Only a fully drained standalone cue leaves an empty player to reuse.
-        if self.kind == PlaybackKind::Readback || !self.done.load(Ordering::Acquire) {
+        if self.kind == PlaybackKind::Readback
+            || !self.done.load(Ordering::Acquire)
+            || !unsafe { self.node.isPlaying() }
+        {
             unsafe { self.node.stop() };
         }
         self.idle_since.set(Some(Instant::now()));
