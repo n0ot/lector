@@ -1,18 +1,5 @@
 use super::*;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ApplicationPresentationModel {
-    Live,
-    Committed,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct RenderSynchronization {
-    opened: bool,
-    activity: bool,
-    compositor_transition: Option<views::CompositorTransitionToken>,
-}
-
 impl App {
     pub(super) fn open_review(
         &mut self,
@@ -77,7 +64,7 @@ impl App {
     ) -> Result<()> {
         sr.clear_pending_forwarded_text();
         self.log_bytes("dispatching bytes to active view", input);
-        self.last_stdin_update = Some(self.clock.now_ms());
+        self.input.record_stdin_update(self.clock.now_ms());
         let action = self
             .view_stack
             .active_mut()
@@ -109,7 +96,7 @@ impl App {
                 };
             }
             views::ViewAction::PtyInput => {
-                self.last_stdin_update = Some(self.clock.now_ms());
+                self.input.record_stdin_update(self.clock.now_ms());
             }
             views::ViewAction::Bell => {
                 self.emit_physical_bells(term_out, 1)?;
@@ -221,7 +208,7 @@ impl App {
                 bytes,
             } => {
                 self.tmux.queue_input(connection_id, pane_id, &bytes)?;
-                self.last_stdin_update = Some(self.clock.now_ms());
+                self.input.record_stdin_update(self.clock.now_ms());
             }
             views::ViewAction::Redraw => {
                 self.render_active_view(term_out)?;
@@ -251,7 +238,7 @@ impl App {
         term_out: &mut dyn Write,
         bell_count: usize,
     ) -> Result<()> {
-        if let Some(batch) = &mut self.pending_presentation_batch {
+        if let Some(batch) = &mut self.presentation.pending_presentation_batch {
             batch.require_authoritative_scene(bell_count);
             return Ok(());
         }
@@ -273,7 +260,9 @@ impl App {
         bell_count: usize,
         terminal_update: Option<&UpdateSummary>,
     ) -> Result<()> {
-        let scene = self.composed_scene_with_bells(bell_count)?;
+        let scene = self
+            .presentation
+            .composed_scene_with_bells(&mut self.view_stack, bell_count)?;
         let compositor_transition = self.view_stack.compositor_transition();
         let damage = if compositor_transition.is_some() {
             SceneDamage::Full
@@ -309,7 +298,9 @@ impl App {
         else {
             return Ok(());
         };
-        let scene = self.composed_scene_with_bells(bell_count)?;
+        let scene = self
+            .presentation
+            .composed_scene_with_bells(&mut self.view_stack, bell_count)?;
         let Some(surface) = scene.panes.iter().find(|surface| surface.id == surface_id) else {
             return Ok(());
         };
@@ -369,7 +360,9 @@ impl App {
         let synchronized_output_activity = surface_updates
             .clone()
             .any(|(_, update)| update.synchronized_output);
-        let scene = self.composed_scene_with_bells(bell_count)?;
+        let scene = self
+            .presentation
+            .composed_scene_with_bells(&mut self.view_stack, bell_count)?;
         let compositor_transition = self.view_stack.compositor_transition();
         let damage = if compositor_transition.is_some() {
             SceneDamage::Full
@@ -399,11 +392,13 @@ impl App {
     }
 
     pub(super) fn render_tmux_topology_update(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        if let Some(batch) = &mut self.pending_presentation_batch {
+        if let Some(batch) = &mut self.presentation.pending_presentation_batch {
             batch.require_authoritative_scene(0);
             return Ok(());
         }
-        let scene = self.composed_scene_with_bells(0)?;
+        let scene = self
+            .presentation
+            .composed_scene_with_bells(&mut self.view_stack, 0)?;
         let compositor_transition = self.view_stack.compositor_transition();
         let damage = if compositor_transition.is_some() {
             SceneDamage::Full
@@ -431,366 +426,69 @@ impl App {
         term_out: &mut dyn Write,
         bell_count: usize,
         synchronization: RenderSynchronization,
-        mut scene: Scene,
-        mut damage: SceneDamage,
+        scene: Scene,
+        damage: SceneDamage,
     ) -> Result<()> {
-        let scheduled = self.output_scheduler.is_some();
-        scene.effects.bell_count = if scheduled { 0 } else { bell_count };
-        if let Some(scheduler) = &self.output_scheduler {
-            if scheduler.has_started_render_work() {
-                // A full reconstruction follows the started render without
-                // depending on its not-yet-confirmed predicted shadow.
-                self.scene_renderer.invalidate();
-                damage = SceneDamage::Full;
-            } else if scheduler.has_render_work()
-                && !matches!(
-                    damage,
-                    SceneDamage::Full | SceneDamage::Resize { .. } | SceneDamage::Surfaces(_)
-                )
-            {
-                // Replacing unstarted output diffs against the last confirmed
-                // scene. The latest model damage excludes changes queued by
-                // earlier updates, so compare the whole viewport to retain all
-                // unpresented changes, including on a cursor-only update.
-                damage = SceneDamage::regions([crate::presentation::GridRect::new(
-                    GridPoint::new(0, 0),
-                    scene.geometry.rows,
-                    scene.geometry.cols,
-                )]);
-            }
-        }
-        let presented_application_synchronized =
-            self.view_stack.presented_holds_synchronized_output();
-        let compositor_overlay_visible = self.view_stack.has_overlay();
-        let compositor_bypass_requested =
-            compositor_overlay_visible || synchronization.compositor_transition.is_some();
-        let compensate_compositor_effects = scheduled
-            && (synchronization.compositor_transition.is_some()
-                || (compositor_overlay_visible && presented_application_synchronized));
-        let title_effect = (scheduled
-            && (compensate_compositor_effects
-                || scene.effects.title.as_deref() != self.presented_scene.title()))
-        .then(|| {
-            crate::terminal::TerminalEvent::TitleChanged(
-                scene.effects.title.clone().unwrap_or_default(),
-            )
-        });
-        let working_directory_effect = (scheduled
-            && (compensate_compositor_effects
-                || scene.effects.working_directory.as_deref()
-                    != self.presented_scene.working_directory()))
-        .then(|| {
-            crate::terminal::TerminalEvent::WorkingDirectoryChanged(
-                scene.effects.working_directory.clone().unwrap_or_default(),
-            )
-        });
-        let batch = self
-            .scene_renderer
-            .render(&scene, &damage, &self.presented_scene)?;
-        if let Some(scheduler) = &mut self.output_scheduler {
-            let application_synchronization_timed_out =
-                scheduler.application_synchronization_is_ignored();
-            let accessibility = self.view_stack.capture_presentation_bundle(
-                !compositor_overlay_visible
-                    && (synchronization.compositor_transition.is_none()
-                        || !presented_application_synchronized
-                        || application_synchronization_timed_out),
-            );
-            if let Some(effect) = title_effect {
-                let title_view = match accessibility.active_location.as_ref() {
-                    Some(PresentedLocation::Terminal { view_id, .. }) => Some(*view_id),
-                    _ => None,
-                };
-                scheduler.enqueue_terminal_effect_for_view(
-                    ROOT_SOURCE,
-                    effect,
-                    title_view,
-                    self.clock.now_ms(),
-                );
-            }
-            if let Some(effect) = working_directory_effect {
-                scheduler.enqueue_terminal_effect(ROOT_SOURCE, effect, self.clock.now_ms());
-            }
-            // Aggregate every currently presented terminal surface. One tmux
-            // pane's ordinary update must not release another visible pane's
-            // open transaction. An opaque Lector overlay may bypass the hold,
-            // but it does not erase the underlying epoch or its timeout.
-            scheduler.observe_application_synchronization(
-                presented_application_synchronized,
-                synchronization.opened,
-                synchronization.activity,
-                self.clock.now_ms(),
-            );
-            scheduler.set_application_synchronization_bypassed(compositor_bypass_requested);
-            let render_outcome = scheduler.enqueue_render_with_accessibility(
-                batch,
-                accessibility,
-                self.clock.now_ms(),
-            );
-            let accepted_bypass_generation = (render_outcome
-                != crate::output_scheduler::EnqueueOutcome::DroppedForCapacity
-                && compositor_bypass_requested
-                && presented_application_synchronized)
-                .then(|| scheduler.application_synchronization_bypass_generation())
-                .flatten();
-            let capacity_will_drain = scheduler.pending_bytes() != 0 || scheduler.has_render_work();
-            if render_outcome != crate::output_scheduler::EnqueueOutcome::DroppedForCapacity {
-                scheduler.enqueue_bell(bell_count, self.clock.now_ms());
-            }
+        let outcome = self.presentation.render_prepared_scene(
+            &mut self.view_stack,
+            term_out,
+            RenderSceneRequest {
+                bell_count,
+                synchronization,
+                scene,
+                damage,
+            },
+            self.clock.now_ms(),
+            self.log_enabled,
+        )?;
+        if outcome.prune_retired_accessibility_views {
             self.prune_retired_accessibility_views();
-            if render_outcome == crate::output_scheduler::EnqueueOutcome::DroppedForCapacity {
-                self.scene_renderer.invalidate();
-                if capacity_will_drain
-                    && synchronization.compositor_transition
-                        == self.view_stack.compositor_transition()
-                    && synchronization.compositor_transition
-                        != self.compositor_transition_retry_attempt
-                {
-                    self.compositor_transition_retry = synchronization.compositor_transition;
-                }
-                self.log_event("discarded physical render which exceeded the scheduler budget");
-            } else {
-                if compositor_bypass_requested {
-                    self.compositor_transition_bypass_owner =
-                        accepted_bypass_generation.zip(synchronization.compositor_transition);
-                }
-                if let Some(transition) = synchronization.compositor_transition {
-                    if self.compositor_transition_retry == Some(transition) {
-                        self.compositor_transition_retry = None;
-                    }
-                    if !presented_application_synchronized {
-                        // With no application transaction to hold a
-                        // replacement, every subsequent live scene is also
-                        // committed. The accepted render therefore completes
-                        // the compositor handoff logically even though its
-                        // physical flush is asynchronous.
-                        self.view_stack.complete_compositor_transition(transition);
-                    }
-                }
-            }
-            return Ok(());
         }
-        for transaction in &batch.transactions {
-            if let Err(error) = term_out.write_all(&transaction.bytes) {
-                self.scene_renderer.invalidate();
-                return Err(error).context("write terminal scene");
-            }
-        }
-        if let Err(error) = term_out.flush() {
-            self.scene_renderer.invalidate();
-            return Err(error).context("flush terminal scene");
-        }
-        self.presented_bell_count = self
-            .presented_bell_count
-            .saturating_add(u64::try_from(bell_count).unwrap_or(u64::MAX));
-        self.scene_renderer.confirm(&batch.predicted);
-        self.presented_scene = batch.predicted;
-        self.presented_accessibility_location = self.view_stack.active_accessibility_location(true);
-        self.confirm_presented_tmux_pane(self.view_stack.active_tmux_pane());
-        if let Some(transition) = synchronization.compositor_transition {
-            self.view_stack.complete_compositor_transition(transition);
+        if outcome.confirm_presented_tmux_pane {
+            self.confirm_presented_tmux_pane(self.view_stack.active_tmux_pane());
         }
         Ok(())
     }
 
     /// Builds the current logical scene without mutating renderer state.
     pub fn composed_scene(&mut self) -> Result<Scene> {
-        self.composed_scene_with_bells(0)
-    }
-
-    fn composed_scene_with_bells(&mut self, bell_count: usize) -> Result<Scene> {
-        let parser_synchronization_open = self.view_stack.presented_holds_synchronized_output();
-        let application_synchronization_held = parser_synchronization_open
-            && self
-                .output_scheduler
-                .as_ref()
-                .is_none_or(|scheduler| !scheduler.application_synchronization_is_ignored());
-        let application_model = if self.view_stack.has_overlay()
-            || (self.view_stack.compositor_transition_pending() && application_synchronization_held)
-        {
-            ApplicationPresentationModel::Committed
-        } else {
-            ApplicationPresentationModel::Live
-        };
-        self.composed_scene_with_bells_and_model(bell_count, application_model)
-    }
-
-    fn composed_scene_with_bells_and_model(
-        &mut self,
-        bell_count: usize,
-        application_model: ApplicationPresentationModel,
-    ) -> Result<Scene> {
-        let scheduled = self.output_scheduler.is_some();
-        let has_overlay = self.view_stack.has_overlay();
-        let root_geometry = self.view_stack.root_mut().model().live_screen().geometry;
-        if let Some(connection) = self.view_stack.presented_tmux_connection_mut()
-            && connection.is_ready()
-            && !connection.is_showing_portal()
-        {
-            let mut scene = match application_model {
-                ApplicationPresentationModel::Live => connection.composed_scene(root_geometry)?,
-                ApplicationPresentationModel::Committed => {
-                    connection.composed_committed_scene(root_geometry)?
-                }
-            };
-            if scheduled {
-                for pane in &mut scene.panes {
-                    pane.snapshot.modes.synchronized_output = false;
-                }
-            }
-            scene.effects.bell_count = bell_count;
-            if !has_overlay {
-                if let CursorOwner::Pane(active) = scene.cursor_owner
-                    && let Some(pane) = scene.panes.iter_mut().find(|pane| pane.id == active)
-                {
-                    pane.snapshot.modes.bracketed_paste = true;
-                }
-                return Ok(scene);
-            }
-
-            let presentation_screen = self.presented_scene.screen();
-            let overlay_snapshots = self.view_stack.overlay_snapshots();
-            for (index, mut overlay) in overlay_snapshots.into_iter().enumerate() {
-                overlay.screen = presentation_screen;
-                if scheduled {
-                    overlay.modes.synchronized_output = false;
-                }
-                let id = SurfaceId(u64::try_from(index).unwrap_or(u64::MAX).saturating_add(2));
-                scene.overlays.push(SceneOverlay::new(
-                    SceneSurface::new(id, GridPoint::new(0, 0), overlay),
-                    i32::try_from(index).unwrap_or(i32::MAX),
-                ));
-                scene.cursor_owner = CursorOwner::Overlay(id);
-            }
-            if let Some(active) = scene.overlays.last_mut() {
-                active.surface.snapshot.modes.focus_reporting = true;
-                active.surface.snapshot.modes.bracketed_paste = true;
-            }
-            self.view_stack.append_overlay_media(&mut scene)?;
-            return Ok(scene);
-        }
-        let mut snapshots = match application_model {
-            ApplicationPresentationModel::Live => self.view_stack.live_snapshots(),
-            ApplicationPresentationModel::Committed => {
-                self.view_stack.committed_presentation_snapshots()
-            }
-        }
-        .into_iter();
-        let mut root = snapshots
-            .next()
-            .expect("view stack always contains a root surface");
-        let geometry = root.geometry;
-        let root_screen = root.screen;
-        let presentation_screen = if self.view_stack.has_overlay() {
-            self.presented_scene.screen()
-        } else {
-            root_screen
-        };
-        let title = root.title.clone();
-        let working_directory = root.working_directory.clone();
-        if scheduled {
-            root.modes.synchronized_output = false;
-        }
-        let root_id = SurfaceId(1);
-        let mut scene = Scene::new(geometry);
-        scene
-            .panes
-            .push(SceneSurface::new(root_id, GridPoint::new(0, 0), root));
-
-        let mut active_id = root_id;
-        for (index, mut overlay) in snapshots.enumerate() {
-            // An overlay stays on the physical screen that was active when it
-            // became visible. A hidden application's primary/alternate-screen
-            // transition is presented only after the overlay is dismissed.
-            overlay.screen = presentation_screen;
-            if scheduled {
-                overlay.modes.synchronized_output = false;
-            }
-            let id = SurfaceId(u64::try_from(index).unwrap_or(u64::MAX).saturating_add(2));
-            scene.overlays.push(SceneOverlay::new(
-                SceneSurface::new(id, GridPoint::new(0, 0), overlay),
-                i32::try_from(index).unwrap_or(i32::MAX),
-            ));
-            active_id = id;
-        }
-
-        // Lector owns outer focus reporting and paste framing. The child's
-        // source engine still determines how Lector sends input to it.
-        if let Some(active) = if scene.overlays.is_empty() {
-            scene.panes.first_mut()
-        } else {
-            scene
-                .overlays
-                .last_mut()
-                .map(|overlay| &mut overlay.surface)
-        } {
-            active.snapshot.modes.focus_reporting = true;
-            active.snapshot.modes.bracketed_paste = true;
-        }
-        scene.cursor_owner = if scene.overlays.is_empty() {
-            CursorOwner::Pane(active_id)
-        } else {
-            CursorOwner::Overlay(active_id)
-        };
-        scene.effects.title = title;
-        scene.effects.working_directory = working_directory;
-        scene.effects.bell_count = bell_count;
-        match application_model {
-            ApplicationPresentationModel::Live => self.view_stack.append_live_media(&mut scene)?,
-            ApplicationPresentationModel::Committed => self
-                .view_stack
-                .append_committed_presentation_media(&mut scene)?,
-        }
-        Ok(scene)
+        self.presentation
+            .composed_scene_with_bells(&mut self.view_stack, 0)
     }
 
     pub(super) fn announce_view_change(&mut self, sr: &mut ScreenReader) -> Result<()> {
         // A complete view handoff supersedes any title/location update that
         // was waiting for an older physical frame.
-        self.pending_tmux_location_announcement = None;
+        self.presentation.pending_tmux_location_announcement = None;
         if !self.accessibility_announcement_ready() {
-            self.pending_view_announcement = true;
+            self.presentation.pending_view_announcement = true;
             return Ok(());
         }
-        self.pending_view_announcement = false;
+        self.presentation.pending_view_announcement = false;
         self.announce_active_view(sr, true)
     }
 
     pub(super) fn announce_view_contents(&mut self, sr: &mut ScreenReader) -> Result<()> {
         if !self.accessibility_announcement_ready() {
-            self.pending_tmux_location_announcement = None;
-            self.pending_view_announcement = true;
+            self.presentation.pending_tmux_location_announcement = None;
+            self.presentation.pending_view_announcement = true;
             return Ok(());
         }
         self.announce_active_view(sr, false)
     }
 
     pub(super) fn logical_accessibility_view_is_presented(&mut self) -> bool {
-        if self.output_scheduler.is_none() {
-            return true;
-        }
-        let Some(presented) = self.presented_accessibility_view else {
-            return false;
-        };
-        if presented != self.view_stack.logical_active_view_id() {
-            return false;
-        }
-        self.view_stack
-            .model_by_id_mut(presented)
-            .is_some_and(|view| !view.accessibility_awaiting_presentation())
+        self.presentation
+            .logical_accessibility_view_is_presented(&mut self.view_stack)
     }
 
     pub(super) fn accessibility_announcement_ready(&mut self) -> bool {
-        self.pending_presentation_batch.is_none()
-            && self.logical_accessibility_view_is_presented()
-            && self
-                .output_scheduler
-                .as_ref()
-                .is_none_or(|scheduler| !scheduler.has_render_work())
+        self.presentation
+            .accessibility_announcement_ready(&mut self.view_stack)
     }
 
     fn announce_active_view(&mut self, sr: &mut ScreenReader, announce_title: bool) -> Result<()> {
-        self.pending_active_view_read = None;
+        self.presentation.pending_active_view_read = None;
         let active_announcement = announce_title
             .then(|| self.view_stack.active_mut().activation_announcement())
             .flatten()
@@ -800,8 +498,12 @@ impl App {
             None
         } else if active_announcement.is_some() {
             active_announcement
-        } else if self.output_scheduler.is_some() {
-            Some(self.presented_accessibility_location.activation_label())
+        } else if self.presentation.is_scheduled() {
+            Some(
+                self.presentation
+                    .presented_accessibility_location
+                    .activation_label(),
+            )
         } else {
             Some(self.view_stack.active_mut().title().to_string())
         };
@@ -832,13 +534,17 @@ impl App {
         })
     }
 
-    pub(super) fn deactivate_accessible_document_for_focus_loss(&mut self) {
-        let view = if self.output_scheduler.is_some() {
+    pub(super) fn active_accessibility_model_mut(&mut self) -> &mut View {
+        if self.presentation.is_scheduled() {
             self.presented_accessibility_model_mut()
         } else {
             self.view_stack.active_mut().model()
-        };
-        view.deactivate_accessible_document_context();
+        }
+    }
+
+    pub(super) fn deactivate_accessible_document_for_focus_loss(&mut self) {
+        self.active_accessibility_model_mut()
+            .deactivate_accessible_document_context();
     }
 
     pub(super) fn reactivate_accessible_document_after_focus_gain(
@@ -846,11 +552,7 @@ impl App {
         sr: &mut ScreenReader,
     ) -> Result<()> {
         let now_ms = self.clock.now_ms();
-        let view = if self.output_scheduler.is_some() {
-            self.presented_accessibility_model_mut()
-        } else {
-            self.view_stack.active_mut().model()
-        };
+        let view = self.active_accessibility_model_mut();
         // Semantic speech is event-like and remains non-replayable. Consume
         // any messages presented while focus was elsewhere, then reconstruct
         // only the terminal document changes from the saved checkpoint.
@@ -873,20 +575,17 @@ impl App {
     pub(super) fn read_active_view_changes(&mut self, sr: &mut ScreenReader) -> Result<()> {
         let logical_view = self.view_stack.logical_active_view_id();
         if !self.logical_accessibility_view_is_presented() {
-            self.pending_active_view_read = Some(logical_view);
+            self.presentation.pending_active_view_read = Some(logical_view);
             return Ok(());
         }
-        self.pending_active_view_read = None;
+        self.presentation.pending_active_view_read = None;
         let now_ms = self.clock.now_ms();
         let overlay_active = self.view_stack.has_overlay();
         let recent_input = self
-            .last_stdin_update
+            .input
+            .last_stdin_update()
             .is_some_and(|lsu| now_ms.saturating_sub(lsu) <= MAX_DIFF_DELAY as u128);
-        let view = if self.output_scheduler.is_some() {
-            self.presented_accessibility_model_mut()
-        } else {
-            self.view_stack.active_mut().model()
-        };
+        let view = self.active_accessibility_model_mut();
         let allow_speech = !overlay_active || view.has_internal_accessibility();
         let application_policy = consume_application_accessibility(sr, view, allow_speech)?;
         let presented_screen_identity_changed = view.prev_screen().screen != view.screen().screen;
@@ -947,6 +646,6 @@ impl App {
     }
 
     pub fn debug_last_render_strategy(&self) -> crate::presentation::RenderStrategy {
-        self.scene_renderer.last_strategy()
+        self.presentation.last_render_strategy()
     }
 }

@@ -33,8 +33,12 @@ use terminput::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifi
 
 mod deferred_tmux_output;
 mod input;
+mod input_pipeline;
+use input_pipeline::*;
 mod lua_automation;
 mod paste;
+mod presentation_coordinator;
+use presentation_coordinator::*;
 mod protocol;
 mod pty;
 mod tmux_coordinator;
@@ -47,11 +51,6 @@ mod view_stack;
 
 use deferred_tmux_output::{DeferredTmuxOutput, EnqueueResult};
 use lua_automation::LuaTask;
-
-use protocol::{
-    FOCUS_IN_EVENT, FOCUS_OUT_EVENT, ModifyOtherKeysStatus, SequenceStatus, focus_event_status,
-    is_invalid_ss3_prefix, modify_other_keys_status, osc_status, timed_out_event,
-};
 
 const ROOT_SOURCE: SurfaceId = SurfaceId(1);
 const MAX_NESTED_TMUX_GATEWAYS: usize = 4_096;
@@ -495,100 +494,6 @@ pub struct TmuxPaneFlowState {
     pub limitations: BTreeSet<TmuxResyncLimitation>,
 }
 
-struct PendingPanePresentation {
-    connection_id: u64,
-    pane_id: crate::tmux_model::PaneId,
-    update: UpdateSummary,
-}
-
-/// Presentation-only state for one bounded PTY drain. The direct-root and
-/// first-pane paths retain their already-owned update summary without a map or
-/// auxiliary heap allocation. Multiple pane sources use one insertion-ordered
-/// vector which the renderer maps to surfaces in a linear pass.
-#[derive(Default)]
-struct PendingPresentationBatch {
-    root_update: Option<UpdateSummary>,
-    first_pane_update: Option<PendingPanePresentation>,
-    additional_pane_updates: Vec<PendingPanePresentation>,
-    bell_count: usize,
-    authoritative_scene_required: bool,
-}
-
-impl PendingPresentationBatch {
-    fn has_scene_work(&self) -> bool {
-        self.authoritative_scene_required
-            || self.root_update.is_some()
-            || self.first_pane_update.is_some()
-            || !self.additional_pane_updates.is_empty()
-            || self.bell_count != 0
-    }
-
-    fn push_root(&mut self, update: UpdateSummary, bell_count: usize) {
-        self.bell_count = self.bell_count.saturating_add(bell_count);
-        if self.authoritative_scene_required {
-            return;
-        }
-        if let Some(pending) = &mut self.root_update {
-            pending.merge(update);
-        } else {
-            self.root_update = Some(update);
-        }
-    }
-
-    fn push_pane(
-        &mut self,
-        connection_id: u64,
-        pane_id: crate::tmux_model::PaneId,
-        update: UpdateSummary,
-        bell_count: usize,
-    ) {
-        self.bell_count = self.bell_count.saturating_add(bell_count);
-        if self.authoritative_scene_required {
-            return;
-        }
-        if let Some(pending) = &mut self.first_pane_update {
-            if pending.connection_id == connection_id && pending.pane_id == pane_id {
-                pending.update.merge(update);
-                return;
-            }
-        } else {
-            self.first_pane_update = Some(PendingPanePresentation {
-                connection_id,
-                pane_id,
-                update,
-            });
-            return;
-        }
-        if let Some(pending) = self
-            .additional_pane_updates
-            .iter_mut()
-            .find(|pending| pending.connection_id == connection_id && pending.pane_id == pane_id)
-        {
-            pending.update.merge(update);
-        } else {
-            self.additional_pane_updates.push(PendingPanePresentation {
-                connection_id,
-                pane_id,
-                update,
-            });
-        }
-    }
-
-    fn require_authoritative_scene(&mut self, bell_count: usize) {
-        self.bell_count = self.bell_count.saturating_add(bell_count);
-        self.authoritative_scene_required = true;
-        self.root_update = None;
-        self.first_pane_update = None;
-        self.additional_pane_updates.clear();
-    }
-
-    fn pane_updates(self) -> impl Iterator<Item = PendingPanePresentation> {
-        self.first_pane_update
-            .into_iter()
-            .chain(self.additional_pane_updates)
-    }
-}
-
 pub struct StdClock {
     start: time::Instant,
 }
@@ -616,87 +521,20 @@ impl Clock for StdClock {
 pub struct App {
     url_opener: crate::review::links::UrlOpener,
     view_stack: views::ViewStack,
-    pending_input: VecDeque<u8>,
-    pending_input_last_at: Option<u128>,
-    pending_input_timeout_ms: u128,
-    physical_paste: Option<paste::PhysicalPaste>,
-    pending_paste: Option<paste::PendingPaste>,
+    input: InputPipeline,
     last_application_clipboard_announcement_ms: Option<u128>,
     application_replies: ApplicationReplyBroker<SurfaceId>,
     terminal_effect_policy: TerminalEffectPolicy,
     popup_responses: VecDeque<views::PopupResponse>,
-    consumed_key_presses: HashSet<(KeyCode, KeyModifiers, KeyEventState)>,
-    view_transition_key_presses: HashSet<(KeyCode, KeyModifiers, KeyEventState)>,
-    forwarded_key_presses: HashMap<(KeyCode, KeyModifiers, KeyEventState), ForwardedKeyPress>,
-    deferred_kitty_releases: VecDeque<DeferredKittyRelease>,
-    kitty_ctrl_c_input_handoff: Option<KittyInputHandoff>,
     log_enabled: bool,
     lua_repl_session: Option<views::LuaReplSession>,
     bindings_session: Option<views::BindingsSession>,
     lua_task: Option<LuaTask>,
     next_lua_token: u64,
-    last_stdin_update: Option<u128>,
     stabilization_profiles: HashMap<AccessibilityContext, StabilizationProfile>,
-    scene_renderer: IncrementalVtRenderer,
-    presented_scene: PresentedScene,
-    presented_accessibility_view: Option<ViewId>,
-    presented_accessibility_location: PresentedLocation,
-    /// Monotonic count of bell bytes which crossed a successful physical
-    /// terminal flush. Input receipts use this event sequence without making
-    /// a bell part of persistent screen state.
-    presented_bell_count: u64,
-    pending_view_announcement: bool,
-    pending_tmux_location_announcement: Option<u64>,
-    pending_active_view_read: Option<ViewId>,
-    physical_profile: PhysicalTerminalProfile,
-    startup_probe_broker: Option<StartupProbeBroker>,
-    output_scheduler: Option<OutputScheduler>,
-    /// A DEC 2026 watchdog has abandoned the application's atomicity promise,
-    /// but accessibility has not yet rebased ordinary stabilization on the
-    /// exact fail-open render receipt.
-    pending_synchronization_timeout_stabilization: bool,
-    /// Exact scheduler bypass generation which owns a still-pending logical
-    /// compositor transition. A receipt for an older generation must not
-    /// clear a newer overlay/session handoff.
-    compositor_transition_bypass_owner: Option<(u64, views::CompositorTransitionToken)>,
-    /// A transition render rejected only because older physical bytes still
-    /// consume the scheduler budget. Retried once after those bytes drain.
-    compositor_transition_retry: Option<views::CompositorTransitionToken>,
-    /// Marks the one retry while it is being enqueued so another capacity
-    /// rejection cannot re-arm itself into a busy loop.
-    compositor_transition_retry_attempt: Option<views::CompositorTransitionToken>,
-    physical_lifecycle: PhysicalTerminalLifecycle,
+    presentation: PresentationCoordinator,
     tmux: TmuxCoordinator,
-    pending_presentation_batch: Option<PendingPresentationBatch>,
     clock: Box<dyn Clock>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ForwardedInputTarget {
-    RootPty,
-    TmuxPane {
-        connection_id: u64,
-        pane_id: crate::tmux_model::PaneId,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct ForwardedKeyPress {
-    target: ForwardedInputTarget,
-    kitty_keyboard_flags: u8,
-}
-
-struct DeferredKittyRelease {
-    target: ForwardedInputTarget,
-    kitty_keyboard_flags: u8,
-    bytes: Vec<u8>,
-    release_at_ms: u128,
-}
-
-#[derive(Clone, Copy)]
-struct KittyInputHandoff {
-    target: ForwardedInputTarget,
-    deadline_ms: u128,
 }
 
 impl App {
@@ -706,56 +544,23 @@ impl App {
 
     pub fn new_with_clock(mut view_stack: views::ViewStack, clock: Box<dyn Clock>) -> Result<Self> {
         let geometry = view_stack.root_mut().model().live_screen().geometry;
-        let physical_profile = PhysicalTerminalProfile::conservative(geometry);
         let presented_accessibility_location = view_stack.active_accessibility_location(true);
         let mut app = Self {
             url_opener: crate::review::links::UrlOpener::default(),
             view_stack,
-            pending_input: VecDeque::new(),
-            pending_input_last_at: None,
-            pending_input_timeout_ms: DEFAULT_LEGACY_ESCAPE_TIMEOUT_MS,
-            physical_paste: None,
-            pending_paste: None,
+            input: InputPipeline::new(),
             last_application_clipboard_announcement_ms: None,
             application_replies: ApplicationReplyBroker::default(),
             terminal_effect_policy: TerminalEffectPolicy::secure_default(),
             popup_responses: VecDeque::new(),
-            consumed_key_presses: HashSet::new(),
-            view_transition_key_presses: HashSet::new(),
-            forwarded_key_presses: HashMap::new(),
-            deferred_kitty_releases: VecDeque::new(),
-            kitty_ctrl_c_input_handoff: None,
             log_enabled: false,
             lua_repl_session: None,
             bindings_session: None,
             lua_task: None,
             next_lua_token: 1,
-            last_stdin_update: None,
             stabilization_profiles: HashMap::new(),
-            scene_renderer: IncrementalVtRenderer::new(RenderCapabilities {
-                synchronized_output: false,
-                hyperlinks: physical_profile.hyperlinks,
-                kitty_graphics: physical_profile.kitty_graphics,
-                kitty_keyboard_flags_floor: 0,
-                inline_terminal_effects: true,
-            }),
-            presented_scene: PresentedScene::blank(geometry),
-            presented_accessibility_view: None,
-            presented_accessibility_location,
-            presented_bell_count: 0,
-            pending_view_announcement: false,
-            pending_tmux_location_announcement: None,
-            pending_active_view_read: None,
-            physical_profile,
-            startup_probe_broker: None,
-            output_scheduler: None,
-            pending_synchronization_timeout_stabilization: false,
-            compositor_transition_bypass_owner: None,
-            compositor_transition_retry: None,
-            compositor_transition_retry_attempt: None,
-            physical_lifecycle: PhysicalTerminalLifecycle::new(None),
+            presentation: PresentationCoordinator::new(geometry, presented_accessibility_location),
             tmux: TmuxCoordinator::new(),
-            pending_presentation_batch: None,
             clock,
         };
         let now_ms = app.clock.now_ms();
@@ -806,14 +611,12 @@ impl App {
 
     #[must_use]
     pub fn debug_scheduled_output_pending_bytes(&self) -> usize {
-        self.output_scheduler
-            .as_ref()
-            .map_or(0, OutputScheduler::pending_bytes)
+        self.presentation.scheduled_output_pending_bytes()
     }
 
     #[must_use]
     pub const fn debug_compositor_transition_retry_pending(&self) -> bool {
-        self.compositor_transition_retry.is_some()
+        self.presentation.compositor_transition_retry_pending()
     }
 
     #[must_use]
@@ -823,7 +626,7 @@ impl App {
 
     #[must_use]
     pub fn debug_pending_terminal_input_bytes(&self) -> usize {
-        self.pending_input.len()
+        self.input.pending_input_len()
     }
 
     #[must_use]
@@ -888,104 +691,31 @@ impl App {
     }
 
     pub fn set_physical_profile(&mut self, profile: PhysicalTerminalProfile) {
-        let colors = profile.virtual_terminal_colors();
-        if colors != self.physical_profile.virtual_terminal_colors()
-            && let Some(colors) = colors
-        {
-            self.view_stack.set_virtual_terminal_colors(colors);
-        }
-        let keyboard_protocol = PhysicalKeyboardProtocol::for_kitty_support(profile.kitty_keyboard);
-        let capabilities = RenderCapabilities {
-            synchronized_output: self.output_scheduler.is_none() && profile.synchronized_output,
-            hyperlinks: profile.hyperlinks,
-            kitty_graphics: profile.kitty_graphics,
-            kitty_keyboard_flags_floor: keyboard_protocol.kitty_flags_floor(),
-            inline_terminal_effects: self.output_scheduler.is_none(),
-        };
-        if let Some(scheduler) = &mut self.output_scheduler {
-            scheduler.set_synchronized_output_supported(profile.synchronized_output);
-        }
-        self.scene_renderer.set_capabilities(capabilities);
-        self.physical_lifecycle
-            .set_keyboard_protocol(keyboard_protocol);
-        self.physical_profile = profile;
+        self.presentation
+            .set_physical_profile(profile, &mut self.view_stack);
     }
 
     pub fn enable_output_scheduler(&mut self, config: OutputSchedulerConfig) {
-        let keyboard_protocol =
-            PhysicalKeyboardProtocol::for_kitty_support(self.physical_profile.kitty_keyboard);
-        self.scene_renderer.set_capabilities(RenderCapabilities {
-            synchronized_output: false,
-            hyperlinks: self.physical_profile.hyperlinks,
-            kitty_graphics: self.physical_profile.kitty_graphics,
-            kitty_keyboard_flags_floor: keyboard_protocol.kitty_flags_floor(),
-            inline_terminal_effects: false,
-        });
-        self.output_scheduler = Some(OutputScheduler::new(
-            config,
-            self.physical_profile.synchronized_output,
-        ));
-        self.pending_synchronization_timeout_stabilization = false;
-        self.compositor_transition_bypass_owner = None;
-        self.compositor_transition_retry = None;
-        self.compositor_transition_retry_attempt = None;
-        self.view_stack.enable_presentation_tracking();
-        self.presented_accessibility_view = Some(self.view_stack.logical_active_view_id());
+        self.presentation
+            .enable_output_scheduler(config, &mut self.view_stack);
     }
 
     fn presented_accessibility_model_mut(&mut self) -> &mut View {
-        if let Some(view_id) = self.presented_accessibility_view
-            && self.view_stack.contains_view_id(view_id)
-        {
-            return self
-                .view_stack
-                .model_by_id_mut(view_id)
-                .expect("a checked presented accessibility view must remain addressable");
-        }
-        self.view_stack.active_mut().model()
+        self.presentation
+            .presented_accessibility_model_mut(&mut self.view_stack)
     }
 
     fn active_presented_update_status(&mut self) -> PresentedUpdateStatus {
-        if self.output_scheduler.is_none() || self.view_stack.has_overlay() {
-            return PresentedUpdateStatus::default();
-        }
-        let logical_view = self.view_stack.logical_active_view_id();
-        if self.presented_accessibility_view != Some(logical_view) {
-            return PresentedUpdateStatus::default();
-        }
-        let Some(view) = self.view_stack.model_by_id_mut(logical_view) else {
-            return PresentedUpdateStatus::default();
-        };
-        if !view.accessibility_has_unfinalized_presentation() {
-            return PresentedUpdateStatus::default();
-        }
-        let update = view.accessibility_update_summary();
-        let parser_continuation = update.parser_continuation;
-        let adaptive_quiet_trainable = adaptive_quiet_is_trainable(update);
-        PresentedUpdateStatus {
-            context: Some(AccessibilityContext {
-                view_id: logical_view,
-                screen: view.screen().screen,
-            }),
-            finalization_pending: true,
-            application_transaction_open: view.screen().modes.synchronized_output,
-            synchronized_output_closed: view
-                .accessibility_presentation_synchronized_output_closed(),
-            completes_linear_output_record: view.accessibility_completes_linear_output_record(),
-            parser_continuation,
-            adaptive_quiet_trainable,
-        }
+        self.presentation
+            .active_presented_update_status(&mut self.view_stack)
     }
 
     /// A live DEC 2026 mode blocks accessibility only while the compositor is
     /// still honoring that transaction. Once the shared watchdog abandons the
     /// epoch, review and speech must not be frozen by the stale parser mode.
     fn application_transaction_blocks_stabilization(&self, transaction_open: bool) -> bool {
-        transaction_open
-            && self
-                .output_scheduler
-                .as_ref()
-                .is_none_or(|scheduler| !scheduler.application_synchronization_is_ignored())
+        self.presentation
+            .application_synchronization_blocks_stabilization(transaction_open)
     }
 
     fn note_accessibility_update(
@@ -998,8 +728,9 @@ impl App {
         if screen_context_changed {
             self.cancel_stabilization_bursts();
         }
+        let last_stdin_update = self.input.last_stdin_update();
         let profile = self.stabilization_profiles.entry(context).or_default();
-        profile.observe_output(now_ms, self.last_stdin_update, adaptive_quiet_trainable);
+        profile.observe_output(now_ms, last_stdin_update, adaptive_quiet_trainable);
     }
 
     fn stabilization_burst(&self, context: AccessibilityContext) -> Option<StabilizationBurst> {
@@ -1038,15 +769,7 @@ impl App {
     }
 
     fn prune_retired_accessibility_views(&mut self) {
-        let mut retained = self
-            .output_scheduler
-            .as_ref()
-            .map_or_else(Vec::new, OutputScheduler::retained_accessibility_view_ids);
-        if let Some(presented) = self.presented_accessibility_view {
-            retained.push(presented);
-        }
-        retained.sort_unstable();
-        retained.dedup();
+        let retained = self.presentation.retained_accessibility_view_ids();
         self.view_stack.retain_accessibility_views(&retained);
         let view_stack = &mut self.view_stack;
         self.stabilization_profiles
@@ -1060,30 +783,27 @@ impl App {
     }
 
     pub fn configure_physical_terminal(&mut self, focus_was_enabled: Option<bool>) {
-        self.physical_lifecycle = PhysicalTerminalLifecycle::new(focus_was_enabled);
-        self.physical_lifecycle
-            .set_keyboard_protocol(PhysicalKeyboardProtocol::for_kitty_support(
-                self.physical_profile.kitty_keyboard,
-            ));
+        self.presentation
+            .configure_physical_terminal(focus_was_enabled);
     }
 
     pub fn activate_physical_terminal(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        let transaction = self.physical_lifecycle.activate();
+        let transaction = self.presentation.physical_lifecycle.activate();
         self.apply_lifecycle_transaction(term_out, transaction, true)
     }
 
     pub fn suspend_physical_terminal(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        let transaction = self.physical_lifecycle.suspend();
+        let transaction = self.presentation.physical_lifecycle.suspend();
         self.apply_lifecycle_transaction(term_out, transaction, false)
     }
 
     pub fn resume_physical_terminal(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        let transaction = self.physical_lifecycle.resume();
+        let transaction = self.presentation.physical_lifecycle.resume();
         self.apply_lifecycle_transaction(term_out, transaction, true)
     }
 
     pub fn shutdown_physical_terminal(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        let transaction = self.physical_lifecycle.shutdown();
+        let transaction = self.presentation.physical_lifecycle.shutdown();
         self.apply_lifecycle_transaction(term_out, transaction, false)
     }
 
@@ -1091,7 +811,7 @@ impl App {
         &mut self,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        let transaction = self.physical_lifecycle.begin_shutdown_fence();
+        let transaction = self.presentation.physical_lifecycle.begin_shutdown_fence();
         self.apply_lifecycle_transaction(term_out, transaction, false)
     }
 
@@ -1099,14 +819,13 @@ impl App {
         &mut self,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        let transaction = self.physical_lifecycle.finish_shutdown_fence();
+        let transaction = self.presentation.physical_lifecycle.finish_shutdown_fence();
         self.apply_lifecycle_transaction(term_out, transaction, false)
     }
 
     pub fn outstanding_startup_primary_device_attributes_replies(&self) -> usize {
-        self.startup_probe_broker.as_ref().map_or(0, |broker| {
-            broker.outstanding_primary_device_attributes_replies()
-        })
+        self.presentation
+            .outstanding_startup_primary_device_attributes_replies()
     }
 
     fn apply_lifecycle_transaction(
@@ -1116,11 +835,11 @@ impl App {
         reconstruct: bool,
     ) -> Result<()> {
         if matches!(transaction.damage, SceneDamage::Full) {
-            self.scene_renderer.invalidate();
+            self.presentation.scene_renderer.invalidate();
         }
         if !reconstruct
             && !transaction.bytes.is_empty()
-            && let Some(scheduler) = &mut self.output_scheduler
+            && let Some(scheduler) = &mut self.presentation.output_scheduler
         {
             scheduler.prepare_for_lifecycle_cleanup();
         }
@@ -1141,121 +860,22 @@ impl App {
         term_out: &mut dyn Write,
         force: bool,
     ) -> Result<DrainReport> {
-        let Some(scheduler) = &mut self.output_scheduler else {
-            return Ok(DrainReport::default());
-        };
-        let report = match scheduler.drain_ready(self.clock.now_ms(), force, term_out) {
-            Ok(report) => report,
-            Err(error) => {
-                self.scene_renderer.invalidate();
-                return Err(error).context("drain scheduled terminal output");
-            }
-        };
-        if report.synchronization_timed_out {
-            self.pending_synchronization_timeout_stabilization = true;
-        }
-        let preserve_flushed_effects = !self.scene_renderer.capabilities().inline_terminal_effects;
-        for completed in &report.completed_renders {
-            let mut predicted = completed.predicted.clone();
-            if preserve_flushed_effects {
-                predicted.preserve_terminal_effects_from(&self.presented_scene);
-            }
-            self.scene_renderer.confirm(&predicted);
-            self.presented_scene = predicted;
-            self.view_stack
-                .apply_presented_bundle(&completed.accessibility);
-            self.confirm_presented_tmux_pane(completed.accessibility.active_tmux_pane);
-            if let Some(active_view) = completed.accessibility.active_view {
-                self.presented_accessibility_view = Some(active_view);
-            }
-            if let Some(location) = &completed.accessibility.active_location {
-                self.presented_accessibility_location.clone_from(location);
-            }
-            self.log_latency_stage("presentation-flushed", || {
-                let revision = completed
-                    .accessibility
-                    .frames
-                    .iter()
-                    .find(|frame| Some(frame.view_id) == completed.accessibility.active_view)
-                    .map_or(0, |frame| frame.revision.0);
-                format!(
-                    "active_view={:?} revision={revision}",
-                    completed.accessibility.active_view
-                )
+        let now_ms = self.clock.now_ms();
+        let outcome = self.presentation.drain_scheduled_output(
+            &mut self.view_stack,
+            &mut self.tmux,
+            now_ms,
+            force,
+            self.log_enabled,
+            term_out,
+        )?;
+        if let Some(context) = outcome.rebase_stabilization_context {
+            self.rebase_stabilization_burst_deadline(context, now_ms);
+            self.log_latency_stage("synchronization-timeout-presented", || {
+                format!("view_id={}", context.view_id.0)
             });
         }
-        self.presented_bell_count = self
-            .presented_bell_count
-            .saturating_add(u64::try_from(report.completed_bells).unwrap_or(u64::MAX));
-        for (index, completed) in report.completed_effects.iter().enumerate() {
-            // Scheduled renders disable inline OSC 2/7 emissions, so every
-            // completed effect reflects physical write order and must update
-            // both presentation shadows together.
-            self.presented_scene.apply_terminal_effect(&completed.event);
-            self.scene_renderer.apply_terminal_effect(&completed.event);
-            if index >= report.effects_before_last_render
-                && let PresentedLocation::Terminal { view_id, title, .. } =
-                    &mut self.presented_accessibility_location
-                && completed.originating_view == Some(*view_id)
-                && let crate::terminal::TerminalEvent::TitleChanged(updated) = &completed.event
-            {
-                title.clone_from(updated);
-            }
-            if matches!(completed.event, crate::terminal::TerminalEvent::Bell) {
-                self.presented_bell_count = self.presented_bell_count.saturating_add(1);
-            }
-        }
-        let application_synchronization_ignored = self
-            .output_scheduler
-            .as_ref()
-            .is_some_and(OutputScheduler::application_synchronization_is_ignored);
-        if !application_synchronization_ignored {
-            self.pending_synchronization_timeout_stabilization = false;
-        } else if self.pending_synchronization_timeout_stabilization
-            && !report.completed_renders.is_empty()
-            && !self.view_stack.has_overlay()
-        {
-            // The watchdog releases pixels and accessibility together. Begin
-            // the ordinary quiet/hard fallback at that receipt rather than at
-            // the much older hidden PTY output, which would otherwise speak a
-            // partial frame immediately upon fail-open.
-            let update = self.active_presented_update_status();
-            if let Some(context) = update.context.filter(|_| update.finalization_pending) {
-                self.rebase_stabilization_burst_deadline(context, self.clock.now_ms());
-                self.pending_synchronization_timeout_stabilization = false;
-                self.log_latency_stage("synchronization-timeout-presented", || {
-                    format!("view_id={}", context.view_id.0)
-                });
-            }
-        }
-        if let Some(completed_generation) = report.application_synchronization_bypass_completed
-            && self
-                .compositor_transition_bypass_owner
-                .is_some_and(|(generation, _)| generation == completed_generation)
-        {
-            let (_, transition) = self
-                .compositor_transition_bypass_owner
-                .take()
-                .expect("a matched compositor bypass owner exists");
-            self.view_stack.complete_compositor_transition(transition);
-        }
-        if self.compositor_transition_retry.is_some()
-            && self.compositor_transition_retry != self.view_stack.compositor_transition()
-        {
-            self.compositor_transition_retry = None;
-        }
-        let compositor_transition_retry_ready = self.compositor_transition_retry.is_some()
-            && self
-                .output_scheduler
-                .as_ref()
-                .is_none_or(|scheduler| !scheduler.has_render_work());
-        let timed_out_application_needs_render = report.synchronization_timed_out
-            && !self.view_stack.has_overlay()
-            && self
-                .output_scheduler
-                .as_ref()
-                .is_none_or(|scheduler| !scheduler.has_render_work());
-        if compositor_transition_retry_ready || timed_out_application_needs_render {
+        if outcome.needs_authoritative_rerender {
             // A compositor bypass may have replaced the held working render
             // with an overlay or committed underlay. Once the application's
             // synchronization epoch times out, publish a fresh live scene so
@@ -1264,35 +884,34 @@ impl App {
             // path once the older retained bytes have drained. Consume the
             // retry before enqueueing so an individually oversized scene
             // cannot spin forever.
-            self.compositor_transition_retry_attempt = self.compositor_transition_retry.take();
-            self.scene_renderer.invalidate();
+            self.presentation
+                .prepare_authoritative_transition_rerender();
             let render_result = self.render_active_view(term_out);
-            self.compositor_transition_retry_attempt = None;
+            self.presentation.finish_authoritative_transition_rerender();
             render_result?;
         }
         self.prune_retired_accessibility_views();
-        Ok(report)
+        Ok(outcome.report)
     }
 
     /// Reports an application atomic draw which deliberately has no physical
     /// compositor boundary yet.
     pub fn application_synchronization_holds_output(&self) -> bool {
-        self.output_scheduler
-            .as_ref()
-            .is_some_and(OutputScheduler::application_synchronization_holds_output)
+        self.presentation.application_synchronization_holds_output()
     }
 
     fn next_wake_deadline_ms(&mut self, now_ms: u128) -> Option<u128> {
-        let presented_transition_ready = (self.pending_view_announcement
-            || self.pending_tmux_location_announcement.is_some())
+        let presented_transition_ready = (self.presentation.pending_view_announcement
+            || self
+                .presentation
+                .pending_tmux_location_announcement
+                .is_some())
             && self.accessibility_announcement_ready();
-        let pending_read_ready = self.pending_active_view_read.is_some()
-            && self.pending_active_view_read == self.presented_accessibility_view
+        let pending_read_ready = self.presentation.pending_active_view_read.is_some()
+            && self.presentation.pending_active_view_read
+                == self.presentation.presented_accessibility_view
             && self.logical_accessibility_view_is_presented();
-        let color_wait_pending = self
-            .startup_probe_broker
-            .as_ref()
-            .is_some_and(|broker| broker.color_wait_pending(now_ms));
+        let color_wait_pending = self.presentation.color_wait_pending(now_ms);
         if presented_transition_ready
             || pending_read_ready
             || self.tmux.has_immediate_work(color_wait_pending)
@@ -1301,14 +920,9 @@ impl App {
             return Some(0);
         }
 
-        let output_deadline = self
-            .output_scheduler
-            .as_ref()
-            .and_then(OutputScheduler::next_deadline_ms);
+        let presentation_deadline = self.presentation.next_deadline_ms(now_ms);
         let tmux_deadline = self.tmux.next_deadline_ms();
-        let pending_input_deadline = self
-            .pending_input_last_at
-            .map(|last_at| last_at.saturating_add(self.pending_input_timeout_ms));
+        let input_deadline = self.input.next_deadline_ms(now_ms);
         let lua_automation_deadline = self.lua_automation_deadline_ms();
         let presented_update = self.active_presented_update_status();
         let accessibility_blocked = self.application_transaction_blocks_stabilization(
@@ -1325,30 +939,13 @@ impl App {
         } else {
             None
         };
-        output_deadline
+        presentation_deadline
             .into_iter()
             .chain(tmux_deadline)
-            .chain(pending_input_deadline)
+            .chain(input_deadline)
             .chain(lua_automation_deadline)
             .chain(self.url_opener.next_poll_ms())
             .chain(accessibility_deadline)
-            .chain(
-                self.startup_probe_broker
-                    .as_ref()
-                    .and_then(StartupProbeBroker::next_deadline_ms),
-            )
-            .chain(
-                self.startup_probe_broker
-                    .as_ref()
-                    .and_then(StartupProbeBroker::color_wait_deadline_ms)
-                    .filter(|deadline| *deadline > now_ms),
-            )
-            .chain(
-                self.deferred_kitty_releases
-                    .iter()
-                    .map(|release| release.release_at_ms)
-                    .min(),
-            )
             .min()
     }
 
@@ -1362,17 +959,15 @@ impl App {
     }
 
     pub fn notify_scheduled_output_writable(&mut self) {
-        if let Some(scheduler) = &mut self.output_scheduler {
-            scheduler.notify_writable();
-        }
+        self.presentation.notify_scheduled_output_writable();
     }
 
     pub fn physical_profile(&self) -> &PhysicalTerminalProfile {
-        &self.physical_profile
+        &self.presentation.physical_profile
     }
 
     pub fn presented_scene(&self) -> &PresentedScene {
-        &self.presented_scene
+        &self.presentation.presented_scene
     }
 
     pub fn take_popup_response(&mut self) -> Option<views::PopupResponse> {
@@ -1380,20 +975,8 @@ impl App {
     }
 
     pub fn start_capability_probes(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        let mut broker = StartupProbeBroker::new(
-            self.physical_profile.clone(),
-            ProbePolicy::safe(),
-            self.clock.now_ms(),
-        );
-        let queries = broker.startup_queries();
-        self.emit_physical_bytes(
-            term_out,
-            ScheduledOutputClass::Control,
-            &queries,
-            "write physical terminal capability probes",
-        )?;
-        self.startup_probe_broker = Some(broker);
-        Ok(())
+        self.presentation
+            .start_capability_probes(term_out, self.clock.now_ms())
     }
 
     pub(super) fn emit_physical_bytes(
@@ -1403,12 +986,8 @@ impl App {
         bytes: &[u8],
         context: &'static str,
     ) -> Result<()> {
-        if let Some(scheduler) = &mut self.output_scheduler {
-            scheduler.enqueue_bytes(class, bytes.to_vec(), self.clock.now_ms());
-            return Ok(());
-        }
-        term_out.write_all(bytes).with_context(|| context)?;
-        term_out.flush().with_context(|| context)
+        self.presentation
+            .emit_physical_bytes(term_out, class, bytes, self.clock.now_ms(), context)
     }
 
     pub fn flush_pending_clipboard_writes(
@@ -1432,32 +1011,15 @@ impl App {
         term_out: &mut dyn Write,
         count: usize,
     ) -> Result<()> {
-        if let Some(scheduler) = &mut self.output_scheduler {
-            scheduler.enqueue_bell(count, self.clock.now_ms());
-            return Ok(());
-        }
-        let bells = vec![b'\x07'; count];
-        term_out.write_all(&bells).context("write bell")?;
-        term_out.flush().context("flush bell")?;
-        self.presented_bell_count = self
-            .presented_bell_count
-            .saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
-        Ok(())
+        self.presentation
+            .emit_physical_bells(term_out, count, self.clock.now_ms())
     }
 
     fn refresh_probed_profile(&mut self, term_out: &mut dyn Write) -> Result<()> {
-        let Some(profile) = self
-            .startup_probe_broker
-            .as_ref()
-            .map(|broker| broker.profile().clone())
-        else {
-            return Ok(());
-        };
-        let keyboard_protocol_changed =
-            profile.kitty_keyboard != self.physical_profile.kitty_keyboard;
-        self.set_physical_profile(profile);
-        if keyboard_protocol_changed {
-            let transaction = self.physical_lifecycle.reconfigure_keyboard_protocol();
+        if let Some(transaction) = self
+            .presentation
+            .refresh_probed_profile(&mut self.view_stack)
+        {
             self.apply_lifecycle_transaction(term_out, transaction, true)?;
         }
         Ok(())
@@ -1652,11 +1214,7 @@ impl App {
     ) -> Result<()> {
         self.view_stack.on_resize_with_geometry(geometry);
         let context = {
-            let view = if self.output_scheduler.is_some() {
-                self.presented_accessibility_model_mut()
-            } else {
-                self.view_stack.active_mut().model()
-            };
+            let view = self.active_accessibility_model_mut();
             AccessibilityContext {
                 view_id: view.view_id(),
                 screen: view.live_screen().screen,
@@ -2368,8 +1926,7 @@ mod wake_deadline_tests {
         assert_wake_agreement(&mut app, &reads, None);
 
         // Future pending-input deadline -> sleeps until boundary, then triggers at == and >.
-        app.pending_input_last_at = Some(100);
-        app.pending_input_timeout_ms = 30;
+        app.input.set_pending_input_deadline_for_test(Some(100), 30);
         assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(30)));
         now_ms.set(129);
         assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(1)));
@@ -2377,7 +1934,7 @@ mod wake_deadline_tests {
         assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
         now_ms.set(135);
         assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
-        app.pending_input_last_at = None;
+        app.input.set_pending_input_deadline_for_test(None, 30);
         assert_wake_agreement(&mut app, &reads, None);
 
         // Immediate tmux background output overrides future deadlines and stays at ZERO.
@@ -2408,19 +1965,20 @@ mod wake_deadline_tests {
         app.tmux.pending_direct_gateway_input.clear();
 
         // Pending view announcement and deferred Kitty release agree across boundary.
-        app.pending_view_announcement = true;
+        app.presentation.pending_view_announcement = true;
         assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
-        app.pending_view_announcement = false;
-        app.deferred_kitty_releases.push_back(DeferredKittyRelease {
-            target: ForwardedInputTarget::RootPty,
-            kitty_keyboard_flags: 1,
-            bytes: b"\x1b[97;1:3u".to_vec(),
-            release_at_ms: 250,
-        });
+        app.presentation.pending_view_announcement = false;
+        app.input
+            .push_deferred_kitty_release_for_test(DeferredKittyRelease {
+                target: ForwardedInputTarget::RootPty,
+                kitty_keyboard_flags: 1,
+                bytes: b"\x1b[97;1:3u".to_vec(),
+                release_at_ms: 250,
+            });
         assert_wake_agreement(&mut app, &reads, Some(Duration::from_millis(50)));
         now_ms.set(250);
         assert_wake_agreement(&mut app, &reads, Some(Duration::ZERO));
-        app.deferred_kitty_releases.clear();
+        app.input.clear_deferred_kitty_releases_for_test();
 
         // Graceful teardown and tmux termination deadlines agree.
         app.tmux.pending_graceful_teardown = Some(PendingGracefulTeardown {
@@ -2457,7 +2015,7 @@ mod wake_deadline_tests {
         }
         let view_id = app.view_stack.root_mut().model().view_id();
         let screen = app.view_stack.root_mut().model().screen().screen;
-        app.presented_accessibility_view = Some(view_id);
+        app.presentation.presented_accessibility_view = Some(view_id);
         app.note_accessibility_update(
             super::AccessibilityContext { view_id, screen },
             1_000,
@@ -2500,7 +2058,7 @@ mod wake_deadline_tests {
 
         // Startup probe color wait queues only ColorReport until its deadline elapses.
         let mut broker = StartupProbeBroker::new(
-            app.physical_profile.clone(),
+            app.presentation.physical_profile.clone(),
             ProbePolicy::safe(),
             now_ms.get(),
         );
@@ -2508,7 +2066,7 @@ mod wake_deadline_tests {
         let color_deadline = broker
             .color_wait_deadline_ms()
             .expect("color wait deadline armed");
-        app.startup_probe_broker = Some(broker);
+        app.presentation.startup_probe_broker = Some(broker);
         app.tmux.pending_commands.push_back(PendingTmuxCommand {
             connection_id: 1,
             bytes: b"send-keys\n".to_vec(),
@@ -2535,12 +2093,12 @@ mod wake_deadline_tests {
         let broker_now = now_ms.get() + 500;
         now_ms.set(broker_now);
         let mut fresh_broker = StartupProbeBroker::new(
-            app.physical_profile.clone(),
+            app.presentation.physical_profile.clone(),
             ProbePolicy::safe(),
             broker_now,
         );
         let _ = fresh_broker.startup_queries();
-        app.startup_probe_broker = Some(fresh_broker);
+        app.presentation.startup_probe_broker = Some(fresh_broker);
         app.tmux.pending_commands.clear();
         app.tmux.pending_commands.push_back(PendingTmuxCommand {
             connection_id: 1,

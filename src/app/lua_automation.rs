@@ -284,7 +284,8 @@ impl App {
                     "cancelled",
                     wait.context,
                     &wait.content,
-                    self.presented_bell_count
+                    self.presentation
+                        .presented_bell_count
                         .saturating_sub(wait.initial_bell_count),
                 )
                 .map(Value::Table),
@@ -477,8 +478,12 @@ impl App {
                         self.dispatch_to_view(sr, &bytes, pty_out, term_out)?;
                     }
                     let context = self.current_lua_view_key()?;
-                    response =
-                        self.lua_input_receipt(task, context, content, self.presented_bell_count)?;
+                    response = self.lua_input_receipt(
+                        task,
+                        context,
+                        content,
+                        self.presentation.presented_bell_count,
+                    )?;
                 }
                 "wait_for_stable_screen" => {
                     let token: u64 = request.get("receipt")?;
@@ -562,8 +567,8 @@ impl App {
     fn poll_lua_stable_wait(&mut self, wait: &mut StableWait) -> Result<Option<LuaWake>> {
         let now = self.clock.now_ms();
         if !self.logical_accessibility_view_is_presented() {
-            let same_view_is_catching_up = self.output_scheduler.is_some()
-                && self.presented_accessibility_view == Some(wait.context.view_id)
+            let same_view_is_catching_up = self.presentation.is_scheduled()
+                && self.presentation.presented_accessibility_view == Some(wait.context.view_id)
                 && self.view_stack.logical_active_view_id() == wait.context.view_id;
             return Ok(if same_view_is_catching_up && now < wait.timeout_ms {
                 None
@@ -586,8 +591,8 @@ impl App {
             wait.last_change_ms = now;
             wait.saw_post_input_presentation = true;
         }
-        if self.presented_bell_count != wait.last_bell_count {
-            wait.last_bell_count = self.presented_bell_count;
+        if self.presentation.presented_bell_count != wait.last_bell_count {
+            wait.last_bell_count = self.presentation.presented_bell_count;
             wait.last_change_ms = now;
             wait.saw_post_input_presentation = true;
         }
@@ -601,14 +606,14 @@ impl App {
             return Ok(Some(stable_wake(
                 wait,
                 "presented",
-                self.presented_bell_count,
+                self.presentation.presented_bell_count,
             )));
         }
         if now >= wait.timeout_ms {
             return Ok(Some(stable_wake(
                 wait,
                 "no_response",
-                self.presented_bell_count,
+                self.presentation.presented_bell_count,
             )));
         }
         Ok(None)
@@ -690,7 +695,7 @@ impl App {
             && let LuaWait::Pasting(wait) = &mut task.wait
             && wait.popup == popup
         {
-            wait.outcome = Some(error.map_or(Ok(self.presented_bell_count), Err));
+            wait.outcome = Some(error.map_or(Ok(self.presentation.presented_bell_count), Err));
         }
     }
 

@@ -134,12 +134,7 @@ impl App {
     }
 
     pub(super) fn confirm_presented_tmux_pane(&mut self, pane: Option<TmuxPaneIdentity>) {
-        let previous = std::mem::replace(&mut self.tmux.last_presented_pane, pane);
-        if let Some(pane) = pane.filter(|pane| Some(*pane) != previous)
-            && let Some(view) = self.view_stack.tmux_connection_mut(pane.connection_id)
-        {
-            view.acknowledge_pending(pane);
-        }
+        self.tmux.confirm_presented_pane(&mut self.view_stack, pane);
     }
 
     pub(super) fn start_pending_tmux_pane_visit(
