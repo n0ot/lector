@@ -11,11 +11,17 @@ use crate::terminal::{
 };
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt, fs,
     path::PathBuf,
     sync::Arc,
 };
+
+#[cfg(test)]
+thread_local! {
+    static COMPOSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct SurfaceId(pub u64);
@@ -853,6 +859,9 @@ impl PresentedScene {
     }
 
     pub fn compose(scene: &Scene) -> Result<Self, PresentationError> {
+        #[cfg(test)]
+        COMPOSE_CALLS.with(|calls| calls.set(calls.get() + 1));
+
         let mut panes = scene.panes.iter();
         let first = panes.next();
         let first_covers_scene = first.is_some_and(|surface| {
@@ -915,8 +924,14 @@ impl PresentedScene {
         presented
             .working_directory
             .clone_from(&scene.effects.working_directory);
-        presented.image_uploads = compose_image_uploads(scene);
-        presented.images = compose_images(scene);
+        if !scene.image_uploads.is_empty() || !scene.images.is_empty() {
+            let image_ids = outer_image_ids(scene);
+            presented.image_uploads = compose_image_uploads_with_ids(scene, &image_ids);
+            presented.images = compose_image_records_with_ids(scene, &image_ids)
+                .into_iter()
+                .map(|record| record.image)
+                .collect();
+        }
         presented.bell_count = scene.effects.bell_count;
         Ok(presented)
     }
@@ -1260,15 +1275,10 @@ struct ComposedImage {
     image: PresentedImage,
 }
 
-fn compose_images(scene: &Scene) -> Vec<PresentedImage> {
-    compose_image_records(scene)
-        .into_iter()
-        .map(|record| record.image)
-        .collect()
-}
-
-fn compose_image_uploads(scene: &Scene) -> Vec<PresentedImageUpload> {
-    let image_ids = outer_image_ids(scene);
+fn compose_image_uploads_with_ids(
+    scene: &Scene,
+    image_ids: &BTreeMap<(SurfaceId, u32, u64), u32>,
+) -> Vec<PresentedImageUpload> {
     let mut uploads = BTreeMap::new();
     for upload in &scene.image_uploads {
         let key = (upload.owner, upload.image_id, upload.data_digest);
@@ -1319,7 +1329,13 @@ fn outer_image_ids(scene: &Scene) -> BTreeMap<(SurfaceId, u32, u64), u32> {
         .collect()
 }
 
-fn compose_image_records(scene: &Scene) -> Vec<ComposedImage> {
+fn compose_image_records_with_ids(
+    scene: &Scene,
+    image_ids: &BTreeMap<(SurfaceId, u32, u64), u32>,
+) -> Vec<ComposedImage> {
+    if scene.images.is_empty() {
+        return Vec::new();
+    }
     let scene_bounds = GridRect::new(
         GridPoint::new(0, 0),
         scene.geometry.rows,
@@ -1345,7 +1361,6 @@ fn compose_image_records(scene: &Scene) -> Vec<ComposedImage> {
     overlay_layers.sort_by_key(|(z, order, _, _)| (*z, *order));
 
     let mut used_placement_ids = BTreeSet::new();
-    let image_ids = outer_image_ids(scene);
     let mut result = Vec::new();
     for placement in &scene.images {
         let Some(image) = clip_image_placement(&placement.image, scene_bounds) else {
@@ -1423,19 +1438,19 @@ fn compose_image_records(scene: &Scene) -> Vec<ComposedImage> {
 }
 
 fn placement_fragment_digest(image: &PresentedImage) -> u64 {
-    let mut bytes = Vec::with_capacity(48);
-    bytes.extend_from_slice(&image.grid_rect.origin.row.to_le_bytes());
-    bytes.extend_from_slice(&image.grid_rect.origin.col.to_le_bytes());
-    bytes.extend_from_slice(&image.grid_rect.rows.to_le_bytes());
-    bytes.extend_from_slice(&image.grid_rect.cols.to_le_bytes());
-    bytes.extend_from_slice(&image.source_x.to_le_bytes());
-    bytes.extend_from_slice(&image.source_y.to_le_bytes());
-    bytes.extend_from_slice(&image.source_width.to_le_bytes());
-    bytes.extend_from_slice(&image.source_height.to_le_bytes());
-    bytes.extend_from_slice(&image.x_offset.to_le_bytes());
-    bytes.extend_from_slice(&image.y_offset.to_le_bytes());
-    bytes.extend_from_slice(&image.z_index.to_le_bytes());
-    bytes.push(u8::from(image.virtual_placement));
+    let mut bytes = [0u8; 41];
+    bytes[0..4].copy_from_slice(&image.grid_rect.origin.row.to_le_bytes());
+    bytes[4..8].copy_from_slice(&image.grid_rect.origin.col.to_le_bytes());
+    bytes[8..10].copy_from_slice(&image.grid_rect.rows.to_le_bytes());
+    bytes[10..12].copy_from_slice(&image.grid_rect.cols.to_le_bytes());
+    bytes[12..16].copy_from_slice(&image.source_x.to_le_bytes());
+    bytes[16..20].copy_from_slice(&image.source_y.to_le_bytes());
+    bytes[20..24].copy_from_slice(&image.source_width.to_le_bytes());
+    bytes[24..28].copy_from_slice(&image.source_height.to_le_bytes());
+    bytes[28..32].copy_from_slice(&image.x_offset.to_le_bytes());
+    bytes[32..36].copy_from_slice(&image.y_offset.to_le_bytes());
+    bytes[36..40].copy_from_slice(&image.z_index.to_le_bytes());
+    bytes[40] = u8::from(image.virtual_placement);
     stable_digest(&bytes)
 }
 
@@ -1910,7 +1925,11 @@ impl FullSceneVtRenderer {
         intended: &PresentedScene,
         retained_uploads: Option<&[PresentedImageUpload]>,
     ) -> Result<Vec<u8>, PresentationError> {
-        let mut bytes = Vec::new();
+        let estimated_bytes = 256usize.saturating_add(
+            usize::from(intended.geometry.rows)
+                .saturating_mul(usize::from(intended.geometry.cols).saturating_add(32)),
+        );
+        let mut bytes = Vec::with_capacity(estimated_bytes);
         if self.capabilities.synchronized_output {
             bytes.extend_from_slice(b"\x1b[?2026h");
         }
@@ -1923,7 +1942,7 @@ impl FullSceneVtRenderer {
         // are reset while DECLRMM is enabled and then disabled again, avoiding
         // CSI s's save-cursor meaning outside that mode.
         bytes.extend_from_slice(b"\x1b[?6l\x1b[?7h\x1b[4l\x1b[r\x1b[?69h");
-        bytes.extend_from_slice(format!("\x1b[1;{}s", intended.geometry.cols).as_bytes());
+        write_csi_pair(&mut bytes, 1, usize::from(intended.geometry.cols), b's');
         bytes.extend_from_slice(b"\x1b[?69l\x1b[0m\x1b]8;;\x1b\\");
         if self.capabilities.kitty_graphics {
             if let Some(retained_uploads) = retained_uploads {
@@ -1935,9 +1954,9 @@ impl FullSceneVtRenderer {
                     .iter()
                     .filter(|upload| !intended.image_uploads.contains(upload))
                 {
-                    bytes.extend_from_slice(
-                        format!("\x1b_Ga=d,d=I,i={}\x1b\\", stale.image_id).as_bytes(),
-                    );
+                    bytes.extend_from_slice(b"\x1b_Ga=d,d=I,i=");
+                    push_u64(&mut bytes, u64::from(stale.image_id));
+                    bytes.extend_from_slice(b"\x1b\\");
                 }
             } else {
                 // An uncertain physical shadow must discard unknown data as
@@ -1979,6 +1998,26 @@ impl FullSceneVtRenderer {
         Ok(bytes)
     }
 
+    fn render_composed_with_retained_uploads(
+        &mut self,
+        scene: &Scene,
+        presented: &PresentedScene,
+        intended: PresentedScene,
+        retain_known_uploads: bool,
+    ) -> Result<RenderBatch, PresentationError> {
+        let retain_known_uploads = retain_known_uploads
+            && presented.geometry == intended.geometry
+            && presented.screen == intended.screen;
+        let retained_uploads = retain_known_uploads.then_some(presented.image_uploads.as_slice());
+        let bytes = self.encode(scene, &intended, retained_uploads)?;
+        let transaction = if presented.geometry != scene.geometry {
+            OutputTransaction::with_resize(scene.geometry, bytes)
+        } else {
+            OutputTransaction::new(bytes)
+        };
+        Ok(RenderBatch::new(vec![transaction], intended))
+    }
+
     fn render_with_retained_uploads(
         &mut self,
         scene: &Scene,
@@ -1987,17 +2026,12 @@ impl FullSceneVtRenderer {
     ) -> Result<RenderBatch, PresentationError> {
         let mut predicted = PresentedScene::compose(scene)?;
         apply_render_capabilities(&mut predicted, self.capabilities);
-        let retain_known_uploads = retain_known_uploads
-            && presented.geometry == predicted.geometry
-            && presented.screen == predicted.screen;
-        let retained_uploads = retain_known_uploads.then_some(presented.image_uploads.as_slice());
-        let bytes = self.encode(scene, &predicted, retained_uploads)?;
-        let transaction = if presented.geometry != scene.geometry {
-            OutputTransaction::with_resize(scene.geometry, bytes)
-        } else {
-            OutputTransaction::new(bytes)
-        };
-        Ok(RenderBatch::new(vec![transaction], predicted))
+        self.render_composed_with_retained_uploads(
+            scene,
+            presented,
+            predicted,
+            retain_known_uploads,
+        )
     }
 }
 
@@ -2122,12 +2156,16 @@ impl IncrementalVtRenderer {
         &mut self,
         scene: &Scene,
         presented: &PresentedScene,
+        intended: PresentedScene,
         retain_known_uploads: bool,
     ) -> Result<RenderBatch, PresentationError> {
         self.last_strategy = RenderStrategy::FullFallback;
-        let result = self
-            .full
-            .render_with_retained_uploads(scene, presented, retain_known_uploads);
+        let result = self.full.render_composed_with_retained_uploads(
+            scene,
+            presented,
+            intended,
+            retain_known_uploads,
+        );
         match result {
             Ok(batch) => {
                 self.last_stats = RenderStats {
@@ -2174,7 +2212,23 @@ impl IncrementalVtRenderer {
         damage: &SceneDamage,
         presented: &PresentedScene,
         intended: PresentedScene,
-    ) -> Option<RenderBatch> {
+    ) -> IncrementalAttempt {
+        let Some((transactions, stats, strategy)) =
+            self.try_incremental_transactions(damage, presented, &intended)
+        else {
+            return IncrementalAttempt::Fallback(intended);
+        };
+        self.last_stats = stats;
+        self.last_strategy = strategy;
+        IncrementalAttempt::Batch(RenderBatch::new(transactions, intended))
+    }
+
+    fn try_incremental_transactions(
+        &self,
+        damage: &SceneDamage,
+        presented: &PresentedScene,
+        intended: &PresentedScene,
+    ) -> Option<(Vec<OutputTransaction>, RenderStats, RenderStrategy)> {
         let mut row_candidates = vec![None::<(usize, usize)>; intended.rows.len()];
         let regions = match damage {
             SceneDamage::Regions(regions) | SceneDamage::Operations { regions, .. } => {
@@ -2247,7 +2301,8 @@ impl IncrementalVtRenderer {
         body.extend(std::iter::repeat_n(b'\x07', intended.bell_count));
 
         let bytes = if self.capabilities.synchronized_output && !body.is_empty() {
-            let mut wrapped = b"\x1b[?2026h".to_vec();
+            let mut wrapped = Vec::with_capacity(body.len().saturating_add(16));
+            wrapped.extend_from_slice(b"\x1b[?2026h");
             wrapped.extend_from_slice(&body);
             write_private_mode(&mut wrapped, 2026, intended.modes.synchronized_output);
             wrapped
@@ -2255,8 +2310,7 @@ impl IncrementalVtRenderer {
             body
         };
         stats.bytes_emitted = bytes.len();
-        self.last_stats = stats;
-        self.last_strategy = if bytes.is_empty() {
+        let strategy = if bytes.is_empty() {
             RenderStrategy::Noop
         } else {
             RenderStrategy::Incremental
@@ -2265,7 +2319,7 @@ impl IncrementalVtRenderer {
             .then(|| OutputTransaction::new(bytes))
             .into_iter()
             .collect();
-        Some(RenderBatch::new(transactions, intended))
+        Some((transactions, stats, strategy))
     }
 
     fn semantic_batch(
@@ -2288,7 +2342,11 @@ impl IncrementalVtRenderer {
         }
 
         let mut working = presented.clone();
-        let mut body = b"\x1b[?6l\x1b[?69l\x1b[0m\x1b]8;;\x1b\\".to_vec();
+        let mut body = Vec::with_capacity(256);
+        if self.capabilities.synchronized_output {
+            body.extend_from_slice(b"\x1b[?2026h");
+        }
+        body.extend_from_slice(b"\x1b[?6l\x1b[?69l\x1b[0m\x1b]8;;\x1b\\");
         let mut repairs = Vec::new();
         for operation in operations {
             let result = apply_scene_operation(
@@ -2326,22 +2384,22 @@ impl IncrementalVtRenderer {
         write_cursor(&mut body, intended.cursor);
         body.extend(std::iter::repeat_n(b'\x07', intended.bell_count));
 
-        let bytes = if self.capabilities.synchronized_output {
-            let mut wrapped = b"\x1b[?2026h".to_vec();
-            wrapped.extend_from_slice(&body);
-            write_private_mode(&mut wrapped, 2026, intended.modes.synchronized_output);
-            wrapped
-        } else {
-            body
-        };
-        stats.bytes_emitted = bytes.len();
+        if self.capabilities.synchronized_output {
+            write_private_mode(&mut body, 2026, intended.modes.synchronized_output);
+        }
+        stats.bytes_emitted = body.len();
         self.last_stats = stats;
         self.last_strategy = RenderStrategy::SemanticFastPath;
         SemanticAttempt::Batch(RenderBatch::new(
-            vec![OutputTransaction::new(bytes)],
+            vec![OutputTransaction::new(body)],
             intended,
         ))
     }
+}
+
+enum IncrementalAttempt {
+    Batch(RenderBatch),
+    Fallback(PresentedScene),
 }
 
 enum SemanticAttempt {
@@ -2377,7 +2435,7 @@ impl RendererBackend for IncrementalVtRenderer {
             return Ok(RenderBatch::new(Vec::new(), intended));
         }
         if !self.can_increment(damage, presented, &intended, confirmed_matches_presented) {
-            return self.full_fallback(scene, presented, confirmed_matches_presented);
+            return self.full_fallback(scene, presented, intended, confirmed_matches_presented);
         }
         if let SceneDamage::Operations {
             owner, operations, ..
@@ -2397,31 +2455,45 @@ impl RendererBackend for IncrementalVtRenderer {
                 });
             if only_writes || erase_and_write {
                 return match self.incremental_batch(damage, presented, intended) {
-                    Some(batch) => {
+                    IncrementalAttempt::Batch(batch) => {
                         if self.last_strategy == RenderStrategy::Incremental {
                             self.last_strategy = RenderStrategy::SemanticFastPath;
                         }
                         Ok(batch)
                     }
-                    None => self.full_fallback(scene, presented, confirmed_matches_presented),
+                    IncrementalAttempt::Fallback(intended) => {
+                        self.full_fallback(scene, presented, intended, confirmed_matches_presented)
+                    }
                 };
             }
             match self.semantic_batch(scene, *owner, operations, presented, intended) {
                 SemanticAttempt::Batch(batch) => return Ok(batch),
                 SemanticAttempt::NotApplicable(intended) => {
                     return match self.incremental_batch(damage, presented, intended) {
-                        Some(batch) => Ok(batch),
-                        None => self.full_fallback(scene, presented, confirmed_matches_presented),
+                        IncrementalAttempt::Batch(batch) => Ok(batch),
+                        IncrementalAttempt::Fallback(intended) => self.full_fallback(
+                            scene,
+                            presented,
+                            intended,
+                            confirmed_matches_presented,
+                        ),
                     };
                 }
-                SemanticAttempt::Inconsistent(_intended) => {
-                    return self.full_fallback(scene, presented, confirmed_matches_presented);
+                SemanticAttempt::Inconsistent(intended) => {
+                    return self.full_fallback(
+                        scene,
+                        presented,
+                        intended,
+                        confirmed_matches_presented,
+                    );
                 }
             }
         }
         match self.incremental_batch(damage, presented, intended) {
-            Some(batch) => Ok(batch),
-            None => self.full_fallback(scene, presented, confirmed_matches_presented),
+            IncrementalAttempt::Batch(batch) => Ok(batch),
+            IncrementalAttempt::Fallback(intended) => {
+                self.full_fallback(scene, presented, intended, confirmed_matches_presented)
+            }
         }
     }
 }
@@ -2454,9 +2526,9 @@ fn apply_scene_operation(
             write_vertical_region(bytes, top, bottom);
             if matches!(operation, SceneOperation::DeleteLines { .. }) {
                 write_absolute_cursor(bytes, top, 0);
-                bytes.extend_from_slice(format!("\x1b[{}M", count).as_bytes());
+                write_csi_u(bytes, count, b'M');
             } else {
-                bytes.extend_from_slice(format!("\x1b[{}S", count).as_bytes());
+                write_csi_u(bytes, count, b'S');
             }
             reset_vertical_region(bytes);
             if matches!(operation, SceneOperation::ScrollUp { .. }) {
@@ -2498,9 +2570,9 @@ fn apply_scene_operation(
             write_vertical_region(bytes, top, bottom);
             if matches!(operation, SceneOperation::InsertLines { .. }) {
                 write_absolute_cursor(bytes, top, 0);
-                bytes.extend_from_slice(format!("\x1b[{}L", count).as_bytes());
+                write_csi_u(bytes, count, b'L');
             } else {
-                bytes.extend_from_slice(format!("\x1b[{}T", count).as_bytes());
+                write_csi_u(bytes, count, b'T');
             }
             reset_vertical_region(bytes);
             if matches!(operation, SceneOperation::ScrollDown { .. }) {
@@ -2540,7 +2612,7 @@ fn apply_scene_operation(
             let cells = Arc::make_mut(&mut row.cells);
             write_absolute_cursor(bytes, top, left);
             if matches!(operation, SceneOperation::InsertChars { .. }) {
-                bytes.extend_from_slice(format!("\x1b[{}@", count).as_bytes());
+                write_csi_u(bytes, count, b'@');
                 cells[left..right].rotate_right(count);
                 cells[left..left + count].fill(Cell::default());
                 repairs.push(GridRect::new(
@@ -2552,7 +2624,7 @@ fn apply_scene_operation(
                     count.try_into().unwrap_or(u16::MAX),
                 ));
             } else {
-                bytes.extend_from_slice(format!("\x1b[{}P", count).as_bytes());
+                write_csi_u(bytes, count, b'P');
                 cells[left..right].rotate_left(count);
                 cells[right - count..right].fill(Cell::default());
                 repairs.push(GridRect::new(
@@ -2574,7 +2646,7 @@ fn apply_scene_operation(
                 return false;
             }
             write_absolute_cursor(bytes, top, left);
-            bytes.extend_from_slice(format!("\x1b[{}X", right - left).as_bytes());
+            write_csi_u(bytes, right - left, b'X');
             Arc::make_mut(&mut rows[top].cells)[left..right].fill(Cell::default());
             repairs.push(*region);
             true
@@ -2595,12 +2667,14 @@ fn apply_scene_operation(
             };
             write_absolute_cursor(bytes, top, left);
             bytes.extend_from_slice(text.as_bytes());
-            for (cell, character) in Arc::make_mut(&mut rows[top].cells)[left..right]
+            for (cell, byte) in Arc::make_mut(&mut rows[top].cells)[left..right]
                 .iter_mut()
-                .zip(text.chars())
+                .zip(text.bytes())
             {
+                let grapheme = borrowed_printable_ascii(byte)
+                    .map_or_else(|| Cow::Owned(String::from(char::from(byte))), Cow::Borrowed);
                 *cell = Cell {
-                    grapheme: character.to_string().into(),
+                    grapheme,
                     ..Cell::default()
                 };
             }
@@ -2671,8 +2745,59 @@ fn cell_is_wide(cell: &Cell) -> bool {
     cell.continuation || cell.width > 1
 }
 
+fn borrowed_printable_ascii(byte: u8) -> Option<&'static str> {
+    const PRINTABLE_ASCII: &str = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+    let index = usize::from(byte.checked_sub(b' ')?);
+    PRINTABLE_ASCII.get(index..index + 1)
+}
+
+fn push_u64(bytes: &mut Vec<u8>, mut value: u64) {
+    let mut buf = [0u8; 20];
+    let mut index = buf.len();
+    loop {
+        index -= 1;
+        buf[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    bytes.extend_from_slice(&buf[index..]);
+}
+
+fn push_usize(bytes: &mut Vec<u8>, value: usize) {
+    push_u64(bytes, u64::try_from(value).unwrap_or(u64::MAX));
+}
+
+fn push_i32(bytes: &mut Vec<u8>, value: i32) {
+    if value < 0 {
+        bytes.push(b'-');
+    }
+    push_u64(bytes, u64::from(value.unsigned_abs()));
+}
+
+fn write_csi_u(bytes: &mut Vec<u8>, count: usize, suffix: u8) {
+    bytes.extend_from_slice(b"\x1b[");
+    push_usize(bytes, count);
+    bytes.push(suffix);
+}
+
+fn write_csi_pair(bytes: &mut Vec<u8>, first: usize, second: usize, suffix: u8) {
+    bytes.extend_from_slice(b"\x1b[");
+    push_usize(bytes, first);
+    bytes.push(b';');
+    push_usize(bytes, second);
+    bytes.push(suffix);
+}
+
+fn write_kitty_keyboard_flags(bytes: &mut Vec<u8>, flags: u8) {
+    bytes.extend_from_slice(b"\x1b[=");
+    push_usize(bytes, usize::from(flags));
+    bytes.push(b'u');
+}
+
 fn write_vertical_region(bytes: &mut Vec<u8>, top: usize, bottom: usize) {
-    bytes.extend_from_slice(format!("\x1b[{};{}r", top + 1, bottom).as_bytes());
+    write_csi_pair(bytes, top + 1, bottom, b'r');
 }
 
 fn reset_vertical_region(bytes: &mut Vec<u8>) {
@@ -2680,7 +2805,7 @@ fn reset_vertical_region(bytes: &mut Vec<u8>) {
 }
 
 fn write_absolute_cursor(bytes: &mut Vec<u8>, row: usize, col: usize) {
-    bytes.extend_from_slice(format!("\x1b[{};{}H", row + 1, col + 1).as_bytes());
+    write_csi_pair(bytes, row + 1, col + 1, b'H');
 }
 
 fn repair_semantic_regions(
@@ -2809,7 +2934,7 @@ fn cells_physically_match(left: &Cell, right: &Cell) -> bool {
 }
 
 fn write_incremental_run(bytes: &mut Vec<u8>, row: usize, start: usize, end: usize, cells: &Row) {
-    bytes.extend_from_slice(format!("\x1b[{};{}H", row + 1, start + 1).as_bytes());
+    write_absolute_cursor(bytes, row, start);
     bytes.extend_from_slice(b"\x1b[0m\x1b]8;;\x1b\\");
     let mut active_style = Style::default();
     let mut active_link: Option<&str> = None;
@@ -2878,7 +3003,7 @@ fn write_mode_changes(bytes: &mut Vec<u8>, previous: &TerminalModes, intended: &
         }
     }
     if previous.kitty_keyboard_flags != intended.kitty_keyboard_flags {
-        bytes.extend_from_slice(format!("\x1b[={}u", intended.kitty_keyboard_flags).as_bytes());
+        write_kitty_keyboard_flags(bytes, intended.kitty_keyboard_flags);
     }
     if previous.synchronized_output != intended.synchronized_output {
         write_private_mode(bytes, 2026, intended.synchronized_output);
@@ -2893,7 +3018,14 @@ fn write_kitty_images(
     intended: &PresentedScene,
     retained_uploads: &[PresentedImageUpload],
 ) -> Result<(), PresentationError> {
-    let records = compose_image_records(scene);
+    if scene.image_uploads.is_empty() && scene.images.is_empty() {
+        if !intended.images.is_empty() {
+            return Err(PresentationError::InconsistentComposedMedia);
+        }
+        return Ok(());
+    }
+    let image_ids = outer_image_ids(scene);
+    let records = compose_image_records_with_ids(scene, &image_ids);
     if records.len() != intended.images.len()
         || records
             .iter()
@@ -2902,7 +3034,6 @@ fn write_kitty_images(
     {
         return Err(PresentationError::InconsistentComposedMedia);
     }
-    let image_ids = outer_image_ids(scene);
     let mut uploaded = BTreeSet::new();
     for upload in &scene.image_uploads {
         let image_id = image_ids[&(upload.owner, upload.image_id, upload.data_digest)];
@@ -2940,29 +3071,36 @@ fn write_kitty_images(
 fn write_kitty_upload(bytes: &mut Vec<u8>, image_id: u32, upload: &SceneImageUpload) {
     let encoded = crate::base64::encode(&upload.data);
     let format = match upload.format {
-        PixelFormat::Rgb | PixelFormat::Gray => 24,
-        PixelFormat::Rgba | PixelFormat::GrayAlpha => 32,
+        PixelFormat::Rgb | PixelFormat::Gray => b"24",
+        PixelFormat::Rgba | PixelFormat::GrayAlpha => b"32",
     };
-    let chunks: Vec<&[u8]> = if encoded.is_empty() {
-        vec![b""]
+    let raw = encoded.as_bytes();
+    let total_chunks = if raw.is_empty() {
+        1
     } else {
-        encoded
-            .as_bytes()
-            .chunks(KITTY_BASE64_CHUNK_BYTES)
-            .collect()
+        raw.len().div_ceil(KITTY_BASE64_CHUNK_BYTES)
     };
-    for (index, chunk) in chunks.iter().enumerate() {
-        let more = usize::from(index + 1 < chunks.len());
+    for index in 0..total_chunks {
+        let start = index * KITTY_BASE64_CHUNK_BYTES;
+        let end = (start + KITTY_BASE64_CHUNK_BYTES).min(raw.len());
+        let chunk = &raw[start..end];
+        let more = if index + 1 < total_chunks { b'1' } else { b'0' };
         if index == 0 {
-            bytes.extend_from_slice(
-                format!(
-                    "\x1b_Ga=t,t=d,f={format},s={},v={},i={image_id},q=2,m={more};",
-                    upload.pixel_width, upload.pixel_height
-                )
-                .as_bytes(),
-            );
+            bytes.extend_from_slice(b"\x1b_Ga=t,t=d,f=");
+            bytes.extend_from_slice(format);
+            bytes.extend_from_slice(b",s=");
+            push_u64(bytes, u64::from(upload.pixel_width));
+            bytes.extend_from_slice(b",v=");
+            push_u64(bytes, u64::from(upload.pixel_height));
+            bytes.extend_from_slice(b",i=");
+            push_u64(bytes, u64::from(image_id));
+            bytes.extend_from_slice(b",q=2,m=");
+            bytes.push(more);
+            bytes.push(b';');
         } else {
-            bytes.extend_from_slice(format!("\x1b_Gm={more};").as_bytes());
+            bytes.extend_from_slice(b"\x1b_Gm=");
+            bytes.push(more);
+            bytes.push(b';');
         }
         bytes.extend_from_slice(chunk);
         bytes.extend_from_slice(b"\x1b\\");
@@ -2970,32 +3108,41 @@ fn write_kitty_upload(bytes: &mut Vec<u8>, image_id: u32, upload: &SceneImageUpl
 }
 
 fn write_kitty_placement(bytes: &mut Vec<u8>, image: &PresentedImage) {
-    bytes.extend_from_slice(
-        format!(
-            "\x1b[{};{}H\x1b_Ga=p,i={},p={},x={},y={},w={},h={},X={},Y={},c={},r={},C=1,U={},z={};\x1b\\",
-            image.grid_rect.origin.row.saturating_add(1),
-            image.grid_rect.origin.col.saturating_add(1),
-            image.image_id,
-            image.placement_id,
-            image.source_x,
-            image.source_y,
-            image.source_width,
-            image.source_height,
-            image.x_offset,
-            image.y_offset,
-            image.grid_rect.cols,
-            image.grid_rect.rows,
-            usize::from(image.virtual_placement),
-            image.z_index,
-        )
-        .as_bytes(),
-    );
+    bytes.extend_from_slice(b"\x1b[");
+    push_i32(bytes, image.grid_rect.origin.row.saturating_add(1));
+    bytes.push(b';');
+    push_i32(bytes, image.grid_rect.origin.col.saturating_add(1));
+    bytes.extend_from_slice(b"H\x1b_Ga=p,i=");
+    push_u64(bytes, u64::from(image.image_id));
+    bytes.extend_from_slice(b",p=");
+    push_u64(bytes, u64::from(image.placement_id));
+    bytes.extend_from_slice(b",x=");
+    push_u64(bytes, u64::from(image.source_x));
+    bytes.extend_from_slice(b",y=");
+    push_u64(bytes, u64::from(image.source_y));
+    bytes.extend_from_slice(b",w=");
+    push_u64(bytes, u64::from(image.source_width));
+    bytes.extend_from_slice(b",h=");
+    push_u64(bytes, u64::from(image.source_height));
+    bytes.extend_from_slice(b",X=");
+    push_u64(bytes, u64::from(image.x_offset));
+    bytes.extend_from_slice(b",Y=");
+    push_u64(bytes, u64::from(image.y_offset));
+    bytes.extend_from_slice(b",c=");
+    push_u64(bytes, u64::from(image.grid_rect.cols));
+    bytes.extend_from_slice(b",r=");
+    push_u64(bytes, u64::from(image.grid_rect.rows));
+    bytes.extend_from_slice(b",C=1,U=");
+    bytes.push(if image.virtual_placement { b'1' } else { b'0' });
+    bytes.extend_from_slice(b",z=");
+    push_i32(bytes, image.z_index);
+    bytes.extend_from_slice(b";\x1b\\");
 }
 
 fn write_terminal_string(bytes: &mut Vec<u8>, code: u8, value: Option<&str>) {
     let value = value.unwrap_or_default();
     bytes.extend_from_slice(b"\x1b]");
-    bytes.extend_from_slice(code.to_string().as_bytes());
+    push_usize(bytes, usize::from(code));
     bytes.push(b';');
     bytes.extend(value.bytes().filter(|byte| *byte >= b' ' && *byte != 0x7f));
     bytes.extend_from_slice(b"\x1b\\");
@@ -3027,9 +3174,8 @@ fn write_full_rows(bytes: &mut Vec<u8>, intended: &PresentedScene) {
     // Printing into the new bottom row preserves its wrap metadata.
     if intended.rows.len() >= 2 && intended.rows.last().is_some_and(|row| row.wrapped) {
         let last = intended.rows.len() - 1;
-        bytes.extend_from_slice(
-            format!("\x1b[{};{}H\x1b[0mXX\r\n", last, intended.geometry.cols).as_bytes(),
-        );
+        write_csi_pair(bytes, last, usize::from(intended.geometry.cols), b'H');
+        bytes.extend_from_slice(b"\x1b[0mXX\r\n");
         for (row_index, row) in intended.rows.iter().enumerate() {
             write_row_at(bytes, row_index, row);
             if row.wrapped && row_index < last {
@@ -3040,7 +3186,7 @@ fn write_full_rows(bytes: &mut Vec<u8>, intended: &PresentedScene) {
 }
 
 fn write_row_at(bytes: &mut Vec<u8>, row_index: usize, row: &Row) {
-    bytes.extend_from_slice(format!("\x1b[{};1H", row_index + 1).as_bytes());
+    write_absolute_cursor(bytes, row_index, 0);
     if !row.wrapped {
         // Repainting cells does not itself clear a pre-existing soft-wrap
         // marker on several terminals. EL resets that row metadata before the
@@ -3116,29 +3262,41 @@ fn write_color(bytes: &mut Vec<u8>, color: Color, selector: u8) {
     match color {
         Color::Default => {}
         Color::Indexed(index) => {
-            bytes.extend_from_slice(format!(";{selector};5;{index}").as_bytes());
+            bytes.push(b';');
+            push_usize(bytes, usize::from(selector));
+            bytes.extend_from_slice(b";5;");
+            push_usize(bytes, usize::from(index));
         }
         Color::Rgb(red, green, blue) => {
-            bytes.extend_from_slice(format!(";{selector};2;{red};{green};{blue}").as_bytes());
+            bytes.push(b';');
+            push_usize(bytes, usize::from(selector));
+            bytes.extend_from_slice(b";2;");
+            push_usize(bytes, usize::from(red));
+            bytes.push(b';');
+            push_usize(bytes, usize::from(green));
+            bytes.push(b';');
+            push_usize(bytes, usize::from(blue));
         }
     }
 }
 
 fn write_cursor(bytes: &mut Vec<u8>, cursor: Cursor) {
-    bytes.extend_from_slice(
-        format!(
-            "\x1b[{};{}H\x1b[{} q\x1b[?25{}",
-            cursor.row.saturating_add(1),
-            cursor.col.saturating_add(1),
-            match cursor.shape {
-                CursorShape::Block | CursorShape::BlockHollow => 2,
-                CursorShape::Underline => 4,
-                CursorShape::Bar => 6,
-            },
-            if cursor.visible { 'h' } else { 'l' },
-        )
-        .as_bytes(),
+    write_csi_pair(
+        bytes,
+        usize::from(cursor.row.saturating_add(1)),
+        usize::from(cursor.col.saturating_add(1)),
+        b'H',
     );
+    bytes.extend_from_slice(match cursor.shape {
+        CursorShape::Block | CursorShape::BlockHollow => b"\x1b[2 q",
+        CursorShape::Underline => b"\x1b[4 q",
+        CursorShape::Bar => b"\x1b[6 q",
+    });
+    bytes.extend_from_slice(if cursor.visible {
+        b"\x1b[?25h"
+    } else {
+        b"\x1b[?25l"
+    });
 }
 
 fn write_modes(bytes: &mut Vec<u8>, modes: &TerminalModes, synchronized_wrapper: bool) {
@@ -3168,7 +3326,7 @@ fn write_modes(bytes: &mut Vec<u8>, modes: &TerminalModes, synchronized_wrapper:
         crate::terminal::MouseEncoding::Utf8 => write_private_mode(bytes, 1005, true),
         crate::terminal::MouseEncoding::Sgr => write_private_mode(bytes, 1006, true),
     }
-    bytes.extend_from_slice(format!("\x1b[={}u", modes.kitty_keyboard_flags).as_bytes());
+    write_kitty_keyboard_flags(bytes, modes.kitty_keyboard_flags);
     if modes.synchronized_output {
         write_private_mode(bytes, 2026, true);
     } else if synchronized_wrapper {
@@ -3183,7 +3341,9 @@ fn write_modes(bytes: &mut Vec<u8>, modes: &TerminalModes, synchronized_wrapper:
 }
 
 fn write_private_mode(bytes: &mut Vec<u8>, mode: u16, enabled: bool) {
-    bytes.extend_from_slice(format!("\x1b[?{mode}{}", if enabled { 'h' } else { 'l' }).as_bytes());
+    bytes.extend_from_slice(b"\x1b[?");
+    push_usize(bytes, usize::from(mode));
+    bytes.push(if enabled { b'h' } else { b'l' });
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -3619,11 +3779,24 @@ impl PhysicalTerminalLifecycle {
 #[cfg(test)]
 mod tests {
     use super::{
-        CursorOwner, GhosttyEngine, GridPoint, IncrementalVtRenderer, OutputTransaction,
-        PixelFormat, PresentedScene, RenderBatch, RenderCapabilities, RenderOracle, RenderStrategy,
-        RendererBackend, Scene, SceneDamage, SceneImageUpload, SceneSurface, SurfaceId,
-        TerminalEvent, TerminalGeometry, write_kitty_upload,
+        COMPOSE_CALLS, Color, Cursor, CursorOwner, CursorShape, FullSceneVtRenderer, GhosttyEngine,
+        GridPoint, GridRect, IncrementalVtRenderer, OutputTransaction, PixelFormat, PresentedImage,
+        PresentedScene, RenderBatch, RenderCapabilities, RenderOracle, RenderStrategy,
+        RendererBackend, Scene, SceneDamage, SceneImageUpload, SceneOperation, SceneSurface,
+        SurfaceId, TerminalEvent, TerminalGeometry, apply_scene_operation,
+        placement_fragment_digest, stable_digest, write_absolute_cursor, write_color, write_cursor,
+        write_kitty_keyboard_flags, write_kitty_placement, write_kitty_upload, write_private_mode,
+        write_terminal_string, write_vertical_region,
     };
+    use std::borrow::Cow;
+
+    fn reset_compose_calls() -> usize {
+        COMPOSE_CALLS.with(|calls| calls.replace(0))
+    }
+
+    fn take_compose_calls() -> usize {
+        COMPOSE_CALLS.with(|calls| calls.replace(0))
+    }
 
     fn single_pane_scene(engine: &GhosttyEngine) -> Scene {
         let snapshot = engine.normalized_snapshot();
@@ -3741,5 +3914,291 @@ mod tests {
                 format!("\x1b_Ga=t,t=d,f=32,s=1,v=1,i=2,q=2,m=0;{encoded}\x1b\\").as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn incremental_full_fallback_paths_compose_once_and_match_oracle() {
+        let geometry = TerminalGeometry::from_cells(4, 8);
+        let mut source = GhosttyEngine::new(geometry.rows, geometry.cols).expect("source engine");
+        source
+            .resize_with_geometry(geometry)
+            .expect("set source geometry");
+        // Write a line longer than 8 cols so row 0 becomes soft-wrapped.
+        source.advance(b"abcdefghij").expect("prime wrapped line");
+        let wrapped_scene = single_pane_scene(&source);
+
+        let capabilities = RenderCapabilities::default();
+        let mut renderer = IncrementalVtRenderer::new(capabilities);
+        let mut full_renderer = FullSceneVtRenderer::new(capabilities);
+        let blank = PresentedScene::blank(geometry);
+
+        // 1) Initial unconfirmed FullFallback composes once and matches FullSceneVtRenderer.
+        let _ = reset_compose_calls();
+        let initial = renderer
+            .render(&wrapped_scene, &SceneDamage::Full, &blank)
+            .expect("render initial full fallback");
+        assert_eq!(take_compose_calls(), 1);
+        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        let expected_full = full_renderer
+            .render(&wrapped_scene, &SceneDamage::Full, &blank)
+            .expect("render full reference");
+        assert_eq!(initial.transactions, expected_full.transactions);
+        assert_eq!(initial.predicted, expected_full.predicted);
+        let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+        oracle
+            .verify("fallback-initial", &initial.predicted, &initial)
+            .expect("verify initial fallback");
+        renderer.confirm(&initial.predicted);
+        let mut presented = initial.predicted;
+
+        // 2) Regions damage hitting a wrapped row falls back with one compose.
+        source.advance(b"\x1b[1;1HZ").expect("edit wrapped row");
+        let edited_scene = single_pane_scene(&source);
+        let row0_damage = SceneDamage::regions([GridRect::new(GridPoint::new(0, 0), 1, 1)]);
+        let _ = reset_compose_calls();
+        let region_fallback = renderer
+            .render(&edited_scene, &row0_damage, &presented)
+            .expect("render region fallback on wrapped row");
+        assert_eq!(take_compose_calls(), 1);
+        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        oracle
+            .verify(
+                "fallback-wrapped-region",
+                &region_fallback.predicted,
+                &region_fallback,
+            )
+            .expect("verify wrapped region fallback");
+        renderer.confirm(&region_fallback.predicted);
+        presented = region_fallback.predicted;
+
+        // 3) Operations WriteRun hitting a wrapped row falls back with one compose.
+        source
+            .advance(b"\x1b[1;2HY")
+            .expect("write over wrapped row");
+        let write_scene = single_pane_scene(&source);
+        let write_damage = SceneDamage::Operations {
+            owner: SurfaceId(1),
+            regions: vec![GridRect::new(GridPoint::new(0, 1), 1, 1)],
+            operations: vec![SceneOperation::WriteRun {
+                origin: GridPoint::new(0, 1),
+                text: "Y".to_string(),
+            }],
+        };
+        let _ = reset_compose_calls();
+        let write_fallback = renderer
+            .render(&write_scene, &write_damage, &presented)
+            .expect("render writerun fallback on wrapped row");
+        assert_eq!(take_compose_calls(), 1);
+        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        oracle
+            .verify(
+                "fallback-wrapped-writerun",
+                &write_fallback.predicted,
+                &write_fallback,
+            )
+            .expect("verify writerun fallback");
+        renderer.confirm(&write_fallback.predicted);
+        presented = write_fallback.predicted;
+
+        // 4) Operations NotApplicable (partial-width scroll) -> incremental fallback on wrapped row.
+        let not_applicable_damage = SceneDamage::Operations {
+            owner: SurfaceId(1),
+            regions: vec![GridRect::new(GridPoint::new(0, 0), 1, 4)],
+            operations: vec![SceneOperation::ScrollUp {
+                region: GridRect::new(GridPoint::new(0, 0), 2, 4),
+                count: 1,
+            }],
+        };
+        let _ = reset_compose_calls();
+        let na_fallback = renderer
+            .render(&write_scene, &not_applicable_damage, &presented)
+            .expect("render not-applicable fallback");
+        assert_eq!(take_compose_calls(), 1);
+        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        oracle
+            .verify(
+                "fallback-not-applicable",
+                &na_fallback.predicted,
+                &na_fallback,
+            )
+            .expect("verify not-applicable fallback");
+        renderer.confirm(&na_fallback.predicted);
+        presented = na_fallback.predicted;
+
+        // 5) Operations Inconsistent (scroll op does not match intended) -> one compose fallback.
+        let inconsistent_damage = SceneDamage::Operations {
+            owner: SurfaceId(1),
+            regions: vec![GridRect::new(GridPoint::new(0, 0), 4, 8)],
+            operations: vec![SceneOperation::ScrollUp {
+                region: GridRect::new(GridPoint::new(0, 0), 4, 8),
+                count: 1,
+            }],
+        };
+        let _ = reset_compose_calls();
+        let inc_fallback = renderer
+            .render(&write_scene, &inconsistent_damage, &presented)
+            .expect("render inconsistent fallback");
+        assert_eq!(take_compose_calls(), 1);
+        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        oracle
+            .verify(
+                "fallback-inconsistent",
+                &inc_fallback.predicted,
+                &inc_fallback,
+            )
+            .expect("verify inconsistent fallback");
+        renderer.confirm(&inc_fallback.predicted);
+    }
+
+    #[test]
+    fn vt_escape_encoders_match_exact_sequences_without_format_allocations() {
+        let mut bytes = Vec::new();
+        write_color(&mut bytes, Color::Default, 38);
+        write_color(&mut bytes, Color::Indexed(0), 38);
+        write_color(&mut bytes, Color::Indexed(255), 48);
+        write_color(&mut bytes, Color::Rgb(1, 23, 255), 58);
+        assert_eq!(bytes, b";38;5;0;48;5;255;58;2;1;23;255");
+
+        bytes.clear();
+        for (shape, visible, row, col, expected) in [
+            (
+                CursorShape::Block,
+                true,
+                0,
+                0,
+                &b"\x1b[1;1H\x1b[2 q\x1b[?25h"[..],
+            ),
+            (
+                CursorShape::BlockHollow,
+                false,
+                3,
+                9,
+                b"\x1b[4;10H\x1b[2 q\x1b[?25l",
+            ),
+            (
+                CursorShape::Underline,
+                true,
+                1,
+                2,
+                b"\x1b[2;3H\x1b[4 q\x1b[?25h",
+            ),
+            (
+                CursorShape::Bar,
+                false,
+                u16::MAX,
+                u16::MAX,
+                b"\x1b[65535;65535H\x1b[6 q\x1b[?25l",
+            ),
+        ] {
+            bytes.clear();
+            write_cursor(
+                &mut bytes,
+                Cursor {
+                    row,
+                    col,
+                    visible,
+                    shape,
+                },
+            );
+            assert_eq!(bytes, expected);
+        }
+
+        bytes.clear();
+        write_private_mode(&mut bytes, 2026, true);
+        write_private_mode(&mut bytes, 1004, false);
+        write_vertical_region(&mut bytes, 2, 12);
+        write_absolute_cursor(&mut bytes, 0, 9);
+        write_kitty_keyboard_flags(&mut bytes, 15);
+        write_terminal_string(&mut bytes, 2, Some("abc\x07def"));
+        assert_eq!(
+            bytes,
+            b"\x1b[?2026h\x1b[?1004l\x1b[3;12r\x1b[1;10H\x1b[=15u\x1b]2;abcdef\x1b\\"
+        );
+
+        let image = PresentedImage {
+            image_id: 11,
+            placement_id: 22,
+            grid_rect: GridRect::new(GridPoint::new(2, 4), 3, 5),
+            source_x: 1,
+            source_y: 2,
+            source_width: 30,
+            source_height: 40,
+            x_offset: 6,
+            y_offset: 7,
+            z_index: -3,
+            virtual_placement: true,
+            ..PresentedImage::default()
+        };
+        bytes.clear();
+        write_kitty_placement(&mut bytes, &image);
+        assert_eq!(
+            bytes,
+            b"\x1b[3;5H\x1b_Ga=p,i=11,p=22,x=1,y=2,w=30,h=40,X=6,Y=7,c=5,r=3,C=1,U=1,z=-3;\x1b\\"
+        );
+
+        let mut raw_digest_input = [0u8; 41];
+        raw_digest_input[0..4].copy_from_slice(&image.grid_rect.origin.row.to_le_bytes());
+        raw_digest_input[4..8].copy_from_slice(&image.grid_rect.origin.col.to_le_bytes());
+        raw_digest_input[8..10].copy_from_slice(&image.grid_rect.rows.to_le_bytes());
+        raw_digest_input[10..12].copy_from_slice(&image.grid_rect.cols.to_le_bytes());
+        raw_digest_input[12..16].copy_from_slice(&image.source_x.to_le_bytes());
+        raw_digest_input[16..20].copy_from_slice(&image.source_y.to_le_bytes());
+        raw_digest_input[20..24].copy_from_slice(&image.source_width.to_le_bytes());
+        raw_digest_input[24..28].copy_from_slice(&image.source_height.to_le_bytes());
+        raw_digest_input[28..32].copy_from_slice(&image.x_offset.to_le_bytes());
+        raw_digest_input[32..36].copy_from_slice(&image.y_offset.to_le_bytes());
+        raw_digest_input[36..40].copy_from_slice(&image.z_index.to_le_bytes());
+        raw_digest_input[40] = u8::from(image.virtual_placement);
+        assert_eq!(
+            placement_fragment_digest(&image),
+            stable_digest(&raw_digest_input)
+        );
+
+        // Multi-chunk Kitty upload emits m=1 for first chunk and m=0 for final chunk.
+        let large_upload = SceneImageUpload {
+            owner: SurfaceId(1),
+            image_id: 9,
+            image_number: 0,
+            pixel_width: 64,
+            pixel_height: 32,
+            format: PixelFormat::Rgb,
+            data: vec![0xab; 4096].into(),
+            data_digest: 0,
+        };
+        bytes.clear();
+        write_kitty_upload(&mut bytes, 9, &large_upload);
+        let text = std::str::from_utf8(&bytes).expect("kitty upload is ASCII");
+        assert!(text.starts_with("\x1b_Ga=t,t=d,f=24,s=64,v=32,i=9,q=2,m=1;"));
+        assert!(text.contains("\x1b\\\x1b_Gm=0;"));
+        assert!(text.ends_with("\x1b\\"));
+
+        // WriteRun stores borrowed ASCII graphemes without allocating per cell.
+        let geometry = TerminalGeometry::from_cells(2, 6);
+        let mut working = PresentedScene::blank(geometry);
+        let mut op_bytes = Vec::new();
+        let mut repairs = Vec::new();
+        assert!(apply_scene_operation(
+            &mut working,
+            &mut op_bytes,
+            &mut repairs,
+            &SceneOperation::WriteRun {
+                origin: GridPoint::new(0, 1),
+                text: "abc".to_string(),
+            },
+            geometry,
+        ));
+        assert_eq!(op_bytes, b"\x1b[1;2Habc");
+        assert!(matches!(
+            working.rows[0].cells[1].grapheme,
+            Cow::Borrowed("a")
+        ));
+        assert!(matches!(
+            working.rows[0].cells[2].grapheme,
+            Cow::Borrowed("b")
+        ));
+        assert!(matches!(
+            working.rows[0].cells[3].grapheme,
+            Cow::Borrowed("c")
+        ));
     }
 }
