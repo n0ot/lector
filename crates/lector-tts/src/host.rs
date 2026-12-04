@@ -513,7 +513,7 @@ pub fn run_with_options(options: &Options) -> Result<()> {
             let mut borrowed = state.borrow_mut();
             let state = &mut *borrowed;
             #[cfg(target_vendor = "apple")]
-            if state.readback_cache.advance()
+            if state.readback_cache.advance(&state.prepared_cues)
                 && let Some(log) = &state.cue_event_log
             {
                 write_speech_event(log, "directional-cue-cache-ready");

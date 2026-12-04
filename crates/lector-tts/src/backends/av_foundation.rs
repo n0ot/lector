@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::Cursor,
     ptr::{self, NonNull},
     slice,
@@ -37,9 +37,31 @@ struct Ivars {
     /// Addresses of utterances being written to audio; their delegate events belong to
     /// `synthesize`, not to speech.
     syntheses: Arc<Mutex<HashSet<usize>>>,
+    /// Precomputed UTF-16-to-UTF-8 offset tables for active spoken utterances.
+    utterances: Mutex<HashMap<UtteranceId, Utf16Offsets>>,
     // Delegate methods fire on AVFoundation's own threads; entering this span there connects
     // them back to the backend that created the synthesizer.
     span: Span,
+}
+
+impl Ivars {
+    fn resolve_range(
+        &self,
+        id: UtteranceId,
+        location: usize,
+        length: usize,
+    ) -> Option<(usize, usize)> {
+        self.utterances
+            .lock()
+            .get(&id)
+            .and_then(|offsets| offsets.range(location, length))
+    }
+
+    fn finish_stop(&self, stopped: bool) {
+        if stopped {
+            self.utterances.lock().clear();
+        }
+    }
 }
 
 define_class!(
@@ -83,6 +105,7 @@ define_class!(
             if ivars.syntheses.lock().remove(&address) {
                 return;
             }
+            ivars.utterances.lock().remove(&utterance_id);
             ivars.callbacks.lock().utterance_end(utterance_id);
         }
 
@@ -100,6 +123,7 @@ define_class!(
             if ivars.syntheses.lock().remove(&address) {
                 return;
             }
+            ivars.utterances.lock().remove(&utterance_id);
             ivars.callbacks.lock().utterance_stop(utterance_id);
         }
 
@@ -150,57 +174,182 @@ define_class!(
             if ivars.syntheses.lock().contains(&address) {
                 return;
             }
-            let text = unsafe { utterance.speechString() }.to_string();
-            let Some((start, end)) =
-                utf16_range_to_utf8(&text, character_range.location, character_range.length)
-            else {
+            let utterance_id = UtteranceId::AvFoundation(address);
+            let Some((start, end)) = ivars.resolve_range(
+                utterance_id,
+                character_range.location,
+                character_range.length,
+            ) else {
                 return;
             };
-            ivars.callbacks.lock().utterance_range(
-                UtteranceId::AvFoundation(address),
-                start,
-                end.saturating_sub(start),
-            );
+            ivars
+                .callbacks
+                .lock()
+                .utterance_range(utterance_id, start, end.saturating_sub(start));
         }
     }
 );
 
-fn utf16_range_to_utf8(text: &str, location: usize, length: usize) -> Option<(usize, usize)> {
-    fn boundary(text: &str, units: usize) -> Option<usize> {
-        let mut consumed = 0usize;
-        for (byte, character) in text.char_indices() {
-            if consumed == units {
-                return Some(byte);
-            }
-            consumed = consumed.checked_add(character.len_utf16())?;
-            if consumed > units {
-                return None;
+/// Precomputed UTF-16 code-unit index to UTF-8 byte-offset table for one text.
+/// Trailing surrogate code units map to `None` so positions inside a surrogate
+/// pair are rejected in O(1).
+#[derive(Debug)]
+pub(crate) struct Utf16Offsets(Vec<Option<usize>>);
+
+impl Utf16Offsets {
+    pub(crate) fn new(text: &str) -> Self {
+        let mut offsets = Vec::with_capacity(text.len() + 1);
+        for (offset, character) in text.char_indices() {
+            offsets.push(Some(offset));
+            if character.len_utf16() == 2 {
+                offsets.push(None);
             }
         }
-        (consumed == units).then_some(text.len())
+        offsets.push(Some(text.len()));
+        Self(offsets)
     }
 
-    let end = location.checked_add(length)?;
-    Some((boundary(text, location)?, boundary(text, end)?))
+    pub(crate) fn range(&self, location: usize, length: usize) -> Option<(usize, usize)> {
+        let end = location.checked_add(length)?;
+        let start = (*self.0.get(location)?)?;
+        let end = (*self.0.get(end)?)?;
+        Some((start, end))
+    }
 }
 
 #[cfg(test)]
 mod range_tests {
-    use super::utf16_range_to_utf8;
+    use std::collections::{HashMap, HashSet};
+
+    use parking_lot::Mutex;
+    use tracing::Span;
+
+    use super::{Ivars, Utf16Offsets};
+    use crate::{Callbacks, UtteranceId};
+
+    fn reference_utf16_range_to_utf8(
+        text: &str,
+        location: usize,
+        length: usize,
+    ) -> Option<(usize, usize)> {
+        fn boundary(text: &str, units: usize) -> Option<usize> {
+            let mut consumed = 0usize;
+            for (byte, character) in text.char_indices() {
+                if consumed == units {
+                    return Some(byte);
+                }
+                consumed = consumed.checked_add(character.len_utf16())?;
+                if consumed > units {
+                    return None;
+                }
+            }
+            (consumed == units).then_some(text.len())
+        }
+
+        let end = location.checked_add(length)?;
+        Some((boundary(text, location)?, boundary(text, end)?))
+    }
 
     #[test]
-    fn converts_native_utf16_ranges_to_utf8_boundaries() {
-        // Apple reports the emoji as two UTF-16 code units, while the public
-        // speech protocol reports its four UTF-8 bytes.
-        assert_eq!(utf16_range_to_utf8("a🙂 z", 1, 2), Some((1, 5)));
-        assert_eq!(utf16_range_to_utf8("a🙂 z", 4, 1), Some((6, 7)));
+    fn converts_ascii_bmp_and_astral_utf16_ranges_to_utf8_boundaries() {
+        let ascii = Utf16Offsets::new("one two");
+        assert_eq!(ascii.range(0, 3), Some((0, 3)));
+        assert_eq!(ascii.range(4, 3), Some((4, 7)));
+        assert_eq!(ascii.range(7, 0), Some((7, 7)));
+
+        // Multi-byte BMP characters take one UTF-16 unit each while spanning
+        // two or three UTF-8 bytes.
+        let bmp = Utf16Offsets::new("aé€ z");
+        assert_eq!(bmp.range(0, 1), Some((0, 1)));
+        assert_eq!(bmp.range(1, 2), Some((1, 6)));
+        assert_eq!(bmp.range(2, 1), Some((3, 6)));
+        assert_eq!(bmp.range(4, 1), Some((7, 8)));
+
+        // Apple reports each astral emoji as two UTF-16 code units, while the
+        // public speech protocol reports its four UTF-8 bytes.
+        let mixed = "a🙂é🚀€ z";
+        let offsets = Utf16Offsets::new(mixed);
+        let utf16_len: usize = mixed.chars().map(char::len_utf16).sum();
+        for start in 0..=utf16_len + 1 {
+            for length in 0..=utf16_len + 1 {
+                assert_eq!(
+                    offsets.range(start, length),
+                    reference_utf16_range_to_utf8(mixed, start, length),
+                    "mismatch for ({start}, {length})"
+                );
+            }
+        }
     }
 
     #[test]
     fn rejects_ranges_inside_surrogate_pairs_or_past_the_text() {
-        assert_eq!(utf16_range_to_utf8("🙂", 1, 1), None);
-        assert_eq!(utf16_range_to_utf8("abc", 4, 0), None);
-        assert_eq!(utf16_range_to_utf8("abc", usize::MAX, 1), None);
+        let surrogate = Utf16Offsets::new("🙂");
+        assert_eq!(surrogate.range(0, 2), Some((0, 4)));
+        assert_eq!(surrogate.range(0, 1), None);
+        assert_eq!(surrogate.range(1, 1), None);
+        assert_eq!(surrogate.range(1, 0), None);
+
+        let ascii = Utf16Offsets::new("abc");
+        assert_eq!(ascii.range(4, 0), None);
+        assert_eq!(ascii.range(usize::MAX, 1), None);
+
+        let empty = Utf16Offsets::new("");
+        assert_eq!(empty.range(0, 0), Some((0, 0)));
+        assert_eq!(empty.range(0, 1), None);
+    }
+
+    #[test]
+    fn resolves_and_cleans_up_keyed_utterance_offset_tables() {
+        let ivars = Ivars {
+            callbacks: std::sync::Arc::new(Mutex::new(Callbacks::default())),
+            syntheses: std::sync::Arc::new(Mutex::new(HashSet::new())),
+            utterances: Mutex::new(HashMap::new()),
+            span: Span::none(),
+        };
+        let first = UtteranceId::AvFoundation(1);
+        let second = UtteranceId::AvFoundation(2);
+        ivars
+            .utterances
+            .lock()
+            .insert(first, Utf16Offsets::new("a🙂 z"));
+        ivars
+            .utterances
+            .lock()
+            .insert(second, Utf16Offsets::new("é€"));
+
+        assert_eq!(ivars.resolve_range(first, 1, 2), Some((1, 5)));
+        assert_eq!(ivars.resolve_range(first, 2, 1), None);
+        assert_eq!(ivars.resolve_range(second, 0, 2), Some((0, 5)));
+
+        // Completion or cancellation removes the finished utterance while
+        // keeping other active utterances intact.
+        ivars.utterances.lock().remove(&first);
+        assert_eq!(ivars.resolve_range(first, 1, 2), None);
+        assert_eq!(ivars.resolve_range(second, 1, 1), Some((2, 5)));
+
+        // Stopping clears all active utterance tables only when stop succeeded.
+        ivars.finish_stop(false);
+        assert_eq!(ivars.resolve_range(second, 0, 1), Some((0, 2)));
+        assert_eq!(ivars.resolve_range(second, 1, 1), Some((2, 5)));
+
+        ivars.finish_stop(true);
+        assert_eq!(ivars.resolve_range(second, 0, 1), None);
+    }
+
+    #[test]
+    fn build_utterance_preserves_leading_bom_for_utf16_offsets() {
+        for (text, expected_utf16_len, word_utf16_len, expected_bytes) in
+            [("\u{FEFF}abc", 4, 3, (3, 6)), ("\u{FEFF}🙂", 3, 2, (3, 7))]
+        {
+            let utterance = super::build_utterance(text, 0.5, 1.0, 1.0, None).unwrap();
+            let speech_string = unsafe { utterance.speechString() };
+            assert_eq!(speech_string.length(), expected_utf16_len);
+            assert_eq!(speech_string.to_string(), text);
+
+            let offsets = Utf16Offsets::new(text);
+            assert_eq!(offsets.range(0, 1), Some((0, 3)));
+            assert_eq!(offsets.range(1, word_utf16_len), Some(expected_bytes));
+        }
     }
 }
 
@@ -249,6 +398,7 @@ fn run_synthesizer(callbacks: Arc<Mutex<Callbacks>>, span: Span, commands: Recei
     let delegate = Delegate::alloc().set_ivars(Ivars {
         callbacks,
         syntheses: Arc::new(Mutex::new(HashSet::new())),
+        utterances: Mutex::new(HashMap::new()),
         span,
     });
     let delegate: Retained<Delegate> = unsafe { msg_send![super(delegate), init] };
@@ -269,12 +419,15 @@ fn run_synthesizer(callbacks: Arc<Mutex<Callbacks>>, span: Span, commands: Recei
             } => {
                 let _ = reply.send(speak_utterance(
                     &synth,
+                    &delegate,
                     &text,
                     interrupt,
-                    rate,
-                    volume,
-                    pitch,
-                    voice_id.as_deref(),
+                    UtteranceSettings {
+                        rate,
+                        volume,
+                        pitch,
+                        voice_id: voice_id.as_deref(),
+                    },
                 ));
             }
             Command::Synthesize {
@@ -296,7 +449,7 @@ fn run_synthesizer(callbacks: Arc<Mutex<Callbacks>>, span: Span, commands: Recei
                 ));
             }
             Command::Stop { reply } => {
-                unsafe { synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate) };
+                stop_immediate(&synth, delegate.ivars());
                 let _ = reply.send(());
             }
             Command::Pause { reply } => {
@@ -317,6 +470,23 @@ fn run_synthesizer(callbacks: Arc<Mutex<Callbacks>>, span: Span, commands: Recei
     }
 }
 
+fn ns_string_preserving_bom(text: &str) -> Retained<NSString> {
+    if !text.starts_with('\u{FEFF}') {
+        return NSString::from_str(text);
+    }
+    // `NSString::from_str` uses `NSUTF8StringEncoding`, which strips a leading
+    // UTF-8 BOM and shifts every subsequent UTF-16 word range. Constructing from
+    // UTF-16 code units preserves the leading U+FEFF.
+    let utf16: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        NSString::initWithCharacters_length(
+            NSString::alloc(),
+            NonNull::from(utf16.as_slice()).cast::<u16>(),
+            utf16.len(),
+        )
+    }
+}
+
 pub(crate) fn build_utterance(
     text: &str,
     rate: f32,
@@ -325,7 +495,7 @@ pub(crate) fn build_utterance(
     voice_id: Option<&str>,
 ) -> Result<Retained<AVSpeechUtterance>, Error> {
     unsafe {
-        let text = NSString::from_str(text);
+        let text = ns_string_preserving_bom(text);
         let utterance = AVSpeechUtterance::initWithString(AVSpeechUtterance::alloc(), &text);
         utterance.setRate(rate);
         utterance.setVolume(volume);
@@ -340,23 +510,43 @@ pub(crate) fn build_utterance(
     }
 }
 
-fn speak_utterance(
-    synth: &AVSpeechSynthesizer,
-    text: &str,
-    interrupt: bool,
+#[derive(Clone, Copy)]
+struct UtteranceSettings<'a> {
     rate: f32,
     volume: f32,
     pitch: f32,
-    voice_id: Option<&str>,
+    voice_id: Option<&'a str>,
+}
+
+fn stop_immediate(synth: &AVSpeechSynthesizer, ivars: &Ivars) {
+    let stopped = unsafe { synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate) };
+    ivars.finish_stop(stopped);
+}
+
+fn speak_utterance(
+    synth: &AVSpeechSynthesizer,
+    delegate: &Delegate,
+    text: &str,
+    interrupt: bool,
+    settings: UtteranceSettings<'_>,
 ) -> Result<usize, Error> {
-    unsafe {
-        if interrupt && synth.isSpeaking() {
-            synth.stopSpeakingAtBoundary(AVSpeechBoundary::Immediate);
-        }
+    let ivars = delegate.ivars();
+    if interrupt && unsafe { synth.isSpeaking() } {
+        stop_immediate(synth, ivars);
     }
-    let utterance = build_utterance(text, rate, volume, pitch, voice_id)?;
+    let utterance = build_utterance(
+        text,
+        settings.rate,
+        settings.volume,
+        settings.pitch,
+        settings.voice_id,
+    )?;
+    let address = ptr::from_ref(&*utterance) as usize;
+    let id = UtteranceId::AvFoundation(address);
+    let offsets = Utf16Offsets::new(text);
+    ivars.utterances.lock().insert(id, offsets);
     unsafe { synth.speakUtterance(&utterance) };
-    Ok(ptr::from_ref(&*utterance) as usize)
+    Ok(address)
 }
 
 /// One buffer's worth of synthesized audio, in the engine's native sample type.
