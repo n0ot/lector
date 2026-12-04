@@ -396,6 +396,10 @@ pub(super) fn has_outer_pipe_delimiters(line: &str, delim: char) -> bool {
     pipe_cell_byte_ranges(line, delim).is_some_and(|(leading, trailing, _)| leading && trailing)
 }
 
+pub(super) fn pipe_row_cell_spans(view: &View, row: u16, delim: char) -> Option<Vec<Range<u16>>> {
+    view.load_row(usize::from(row)).pipe_cell_spans(delim)
+}
+
 pub(crate) fn detect(view: &View, row: u16) -> Option<TableModel> {
     let detected = detect_for_source(view, usize::from(row))?;
     let top = u16::try_from(detected.top).ok()?;

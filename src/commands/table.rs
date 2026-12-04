@@ -177,9 +177,14 @@ pub(super) fn row_move(
     };
 
     let old_position = view.review_cursor_position();
-    move_to_cell(view, &state, new_row);
+    let state_snapshot = {
+        let state = sr.table_session_mut().navigation_mut().unwrap();
+        state.model_mut().refresh_pipe_row(view, new_row);
+        move_to_cell(view, state, new_row);
+        state.clone()
+    };
     review::report_move(sr, view, old_position)?;
-    speak_cell(sr, view, &state, false)?;
+    speak_cell(sr, view, &state_snapshot, false)?;
     Ok(CommandResult::Handled)
 }
 
@@ -512,9 +517,11 @@ fn ensure_state(sr: &mut ScreenReader, view: &mut View) -> bool {
     }
 
     if let Some(state) = sr.table_session_mut().navigation_mut() {
+        state.model_mut().refresh_pipe_row(view, row);
         if state.model().is_skippable_row(view, row)
             && let Some(target_row) = state.model().nearest_data_row(view, row)
         {
+            state.model_mut().refresh_pipe_row(view, target_row);
             move_to_cell(view, state, target_row);
         }
         let (cursor_row, cursor_col) = view.review_cursor_position();
@@ -761,5 +768,23 @@ mod tests {
         output.borrow_mut().clear();
         super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
         assert_eq!(output.borrow().as_slice(), ["C", "c"]);
+    }
+
+    #[test]
+    fn pipe_row_redraw_refreshes_cached_cell_spans_for_character_read() {
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(4, 20);
+        view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a||c|");
+        view.set_review_cursor_position((2, 1));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
+        output.borrow_mut().clear();
+
+        // Redraw row 2 in-place so column 1 now contains `b` at col 3.
+        view.process_changes(b"\x1B[3;1H|a|b|c|");
+        character_read(&mut sr, &mut view).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["b"]);
     }
 }

@@ -8,7 +8,7 @@ pub(crate) use detection::{
 };
 use detection::{
     has_outer_pipe_delimiters, is_separator_row, pipe_delimited_cell_slice,
-    pipe_delimited_cell_text, row_has_fixed_width_columns,
+    pipe_delimited_cell_text, pipe_row_cell_spans, row_has_fixed_width_columns,
 };
 
 pub(crate) trait TerminalSurface {
@@ -208,6 +208,10 @@ impl TableState {
         &self.model
     }
 
+    pub(crate) fn model_mut(&mut self) -> &mut TableModel {
+        &mut self.model
+    }
+
     pub(crate) fn current_col(&self) -> usize {
         self.current_col
     }
@@ -267,6 +271,17 @@ impl TableModel {
         self.columns
             .get(col_idx)
             .map(|col| col.start..col.end.saturating_add(1))
+    }
+
+    pub(crate) fn refresh_pipe_row<V: TerminalSurface + ?Sized>(&mut self, view: &V, row: u16) {
+        let Some(delim) = self.delimiter else {
+            return;
+        };
+        if let Some(spans) = pipe_row_cell_spans(view.screen(), row, delim) {
+            self.row_spans.insert(row, spans);
+        } else {
+            self.row_spans.remove(&row);
+        }
     }
 
     pub(crate) fn column_for_row_col(&self, row: u16, col: u16) -> usize {
