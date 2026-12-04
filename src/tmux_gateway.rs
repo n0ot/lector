@@ -196,7 +196,7 @@ impl TmuxGatewayRouter {
                         });
                         direct.extend_from_slice(&recovered.current_record);
                     } else {
-                        active.current_record.clear();
+                        active.clear_current_record();
                         active.recovery_record_truncated = false;
                     }
                 }
@@ -372,7 +372,7 @@ impl TmuxGatewayRouter {
                     return;
                 }
                 active.terminator_escape_seen = true;
-                if rest.starts_with(b"\x1b\\") {
+                if rest.starts_with(b"\x1b\\") && !active.parser.is_poisoned() {
                     *index += 2;
                     self.feed_control_slice(&rest[..2], false, false, events, direct);
                 } else {
@@ -386,7 +386,7 @@ impl TmuxGatewayRouter {
             return;
         }
 
-        if active.parser.is_awaiting_string_terminator() {
+        if active.parser.is_poisoned() || active.parser.is_awaiting_string_terminator() {
             *index += 1;
             self.feed_control_slice(&rest[..1], false, true, events, direct);
             return;
@@ -407,9 +407,9 @@ impl TmuxGatewayRouter {
         }
 
         let remaining = active.parser.remaining_line_bytes();
-        let (chunk, ends_line) = match rest.iter().position(|&byte| byte == b'\n') {
-            Some(pos) if pos <= remaining => (&rest[..pos + 1], true),
-            Some(_) => (&rest[..remaining + 1], false),
+        let scan = &rest[..rest.len().min(remaining.saturating_add(1))];
+        let (chunk, ends_line) = match scan.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (&rest[..pos + 1], true),
             None if rest.len() > remaining => (&rest[..remaining + 1], false),
             None => (rest, false),
         };
@@ -565,5 +565,53 @@ mod tests {
             let one_byte = route_all(stream.iter().map(std::slice::from_ref));
             assert_eq!(whole, one_byte);
         }
+    }
+
+    #[test]
+    fn poisoned_parser_recovers_st_and_trailing_direct_bytes_identically_to_byte_by_byte() {
+        fn route_after_finish_direct<'a>(
+            chunks: impl IntoIterator<Item = &'a [u8]>,
+        ) -> (Vec<GatewayEvent>, GatewayLifecycleState) {
+            let mut router = TmuxGatewayRouter::new();
+            let mut events = router.push(b"\x1bP1000p").unwrap();
+            assert!(router.finish_direct().is_err());
+            for chunk in chunks {
+                for event in router.push(chunk).unwrap() {
+                    match (events.last_mut(), event) {
+                        (
+                            Some(GatewayEvent::DirectOutput(prev)),
+                            GatewayEvent::DirectOutput(next),
+                        ) => prev.extend_from_slice(&next),
+                        (_, event) => events.push(event),
+                    }
+                }
+            }
+            (events, router.lifecycle_state())
+        }
+
+        let tail = b"%\x1b\\tail";
+        let (whole_events, whole_state) = route_after_finish_direct([tail.as_slice()]);
+        let (byte_events, byte_state) =
+            route_after_finish_direct(tail.iter().map(std::slice::from_ref));
+        assert_eq!(whole_events, byte_events);
+        assert_eq!(whole_state, GatewayLifecycleState::Direct);
+        assert_eq!(byte_state, GatewayLifecycleState::Direct);
+        assert!(whole_events.iter().any(|event| matches!(
+            event,
+            GatewayEvent::ConnectionFailed {
+                connection_id: 1,
+                reason: GatewayFailure::Protocol(_),
+            }
+        )));
+        assert!(
+            whole_events
+                .iter()
+                .any(|event| matches!(event, GatewayEvent::ConnectionEnded { connection_id: 1 }))
+        );
+        assert!(
+            whole_events.iter().any(
+                |event| matches!(event, GatewayEvent::DirectOutput(bytes) if bytes == b"tail")
+            )
+        );
     }
 }

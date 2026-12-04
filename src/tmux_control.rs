@@ -193,6 +193,10 @@ impl TmuxControlParser {
         self.state == ParseState::PossibleStringTerminator
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.state == ParseState::Failed
+    }
+
     pub(crate) fn is_pending_command(&self) -> bool {
         self.pending_command.is_some()
     }
@@ -292,12 +296,8 @@ impl TmuxControlParser {
             ParseState::Records => {
                 let rest = &bytes[*index..];
                 let remaining = self.remaining_line_bytes();
-                if let Some(nl_offset) = rest.iter().position(|&byte| byte == b'\n') {
-                    if nl_offset > remaining {
-                        return Err(ControlParseError::LineTooLong {
-                            limit: self.limits.max_line_bytes,
-                        });
-                    }
+                let scan = &rest[..rest.len().min(remaining.saturating_add(1))];
+                if let Some(nl_offset) = scan.iter().position(|&byte| byte == b'\n') {
                     let segment = &rest[..nl_offset];
                     if self.line.is_empty() {
                         let line = strip_trailing_cr(segment);
