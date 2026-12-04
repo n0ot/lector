@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io::Write,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time,
 };
 use terminput::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
@@ -766,7 +766,7 @@ pub struct App {
     tmux_termination_deadline_ms: Option<u128>,
     nested_tmux_gateways: BTreeMap<(u64, u64), NestedTmuxGatewayState>,
     tmux_hierarchy: ConnectionHierarchy,
-    tmux_connections: Vec<TmuxConnectionState>,
+    tmux_connections: BTreeMap<u64, TmuxConnectionState>,
     pending_tmux_commands: VecDeque<PendingTmuxCommand>,
     waiting_tmux_bootstraps: VecDeque<PendingTmuxCommand>,
     tmux_carrier_leases: BTreeMap<
@@ -823,7 +823,7 @@ impl NestedTmuxGatewayState {
 
 struct TmuxConnectionState {
     id: u64,
-    topology: TmuxTopology,
+    topology: Arc<TmuxTopology>,
     initial_command_seen: bool,
     inventory_replies_remaining: usize,
     pending_inventory: Vec<Vec<u8>>,
@@ -1082,12 +1082,19 @@ impl TmuxConnectionState {
                                 Some(connection.inventory_failure_detail.clone().unwrap_or_else(
                                     || "tmux inventory transaction failed".to_owned(),
                                 ))
-                            } else {
-                                connection
-                                    .topology
+                            } else if let Some(topology) = Arc::get_mut(&mut connection.topology) {
+                                topology
                                     .replace_inventory(&inventory)
                                     .err()
                                     .map(|error| error.to_string())
+                            } else {
+                                match connection.topology.replaced_inventory(&inventory) {
+                                    Ok(next) => {
+                                        connection.topology = Arc::new(next);
+                                        None
+                                    }
+                                    Err(error) => Some(error.to_string()),
+                                }
                             };
                             if inventory_invalidated {
                                 // Inventory is a sequence of independent
@@ -1096,11 +1103,15 @@ impl TmuxConnectionState {
                                 // generation may be a mixed snapshot. Drain
                                 // it, retain the last valid model, and begin
                                 // a fresh generation after the notification.
-                                connection.topology.mark_resync_required();
+                                if !connection.topology.needs_resync() {
+                                    Arc::make_mut(&mut connection.topology).mark_resync_required();
+                                }
                                 connection.inventory_retry_count = 0;
                                 step.request_resync = true;
                             } else if let Some(detail) = inventory_error {
-                                connection.topology.mark_resync_required();
+                                if !connection.topology.needs_resync() {
+                                    Arc::make_mut(&mut connection.topology).mark_resync_required();
+                                }
                                 if connection.inventory_retry_count == 0 {
                                     connection.inventory_retry_count = 1;
                                     step.request_resync = true;
@@ -1123,8 +1134,11 @@ impl TmuxConnectionState {
                                     && active_pane.is_some_and(|active| {
                                         step.native_copy_mode_panes.contains(&active)
                                     });
-                                for pane_id in &step.native_copy_mode_panes {
-                                    connection.topology.clear_native_copy_mode(*pane_id);
+                                if !step.native_copy_mode_panes.is_empty() {
+                                    let topology = Arc::make_mut(&mut connection.topology);
+                                    for pane_id in &step.native_copy_mode_panes {
+                                        topology.clear_native_copy_mode(*pane_id);
+                                    }
                                 }
                                 step.destroyed_gateway_panes.extend(
                                     previous_panes.into_iter().filter(|pane_id| {
@@ -1239,8 +1253,8 @@ impl TmuxConnectionState {
                                 if connection.topology.capture_matches_pane_layout(metadata) {
                                     // A layout notification can arrive before the corresponding
                                     // inventory. Keep reconciliation at the accepted capture size.
-                                    step.sync_topology =
-                                        connection.topology.update_pane_capture_size(metadata);
+                                    step.sync_topology = Arc::make_mut(&mut connection.topology)
+                                        .update_pane_capture_size(metadata);
                                 } else if !capture.geometry_retried {
                                     step.request_resync = true;
                                     connection.bootstrap_geometry_retries.insert(pane_id);
@@ -1335,8 +1349,7 @@ impl TmuxConnectionState {
                                     && capture.output.is_some()
                                     && capture.metadata.capture_basis_matches(&post_metadata) =>
                             {
-                                if connection
-                                    .topology
+                                if Arc::make_mut(&mut connection.topology)
                                     .update_pane_capture_metadata(&post_metadata)
                                     .is_ok()
                                 {
@@ -1528,7 +1541,9 @@ impl TmuxConnectionState {
                         if crate::tmux_prefix::command_may_change_key_configuration(&description)
                             && connection.inventory_phase == TmuxInventoryPhase::Idle
                         {
-                            connection.topology.mark_resync_required();
+                            if !connection.topology.needs_resync() {
+                                Arc::make_mut(&mut connection.topology).mark_resync_required();
+                            }
                             connection.inventory_retry_count = 0;
                             step.request_resync = true;
                         }
@@ -1637,7 +1652,8 @@ impl TmuxConnectionState {
                         .keys()
                         .copied()
                         .collect::<Vec<_>>();
-                    let outcome = connection.topology.apply_notification(&name, &arguments)?;
+                    let outcome = Arc::make_mut(&mut connection.topology)
+                        .apply_notification(&name, &arguments)?;
                     if outcome == crate::tmux_model::ReconcileOutcome::Applied {
                         step.destroyed_gateway_panes.extend(
                             previous_panes
@@ -2114,7 +2130,7 @@ impl App {
             tmux_termination_deadline_ms: None,
             nested_tmux_gateways: BTreeMap::new(),
             tmux_hierarchy: ConnectionHierarchy::new(),
-            tmux_connections: Vec::new(),
+            tmux_connections: BTreeMap::new(),
             pending_tmux_commands: VecDeque::new(),
             waiting_tmux_bootstraps: VecDeque::new(),
             tmux_carrier_leases: BTreeMap::new(),
@@ -2161,8 +2177,7 @@ impl App {
         pane_id: u64,
     ) -> Option<&TmuxPaneFlowState> {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)?
+            .get(&connection_id)?
             .pane_flow
             .get(&crate::tmux_model::PaneId(pane_id))
     }
@@ -2211,8 +2226,7 @@ impl App {
     #[must_use]
     pub fn debug_tmux_expected_reply_count(&self, connection_id: u64) -> Option<usize> {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| connection.expected_replies.len())
     }
 
@@ -2221,11 +2235,7 @@ impl App {
         connection_id: u64,
         pane_id: crate::tmux_model::PaneId,
     ) -> Option<TmuxBellSource> {
-        let topology = &self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)?
-            .topology;
+        let topology = &self.tmux_connections.get(&connection_id)?.topology;
         let session_id = topology.attached_session()?;
         let session = topology.session(session_id)?;
         let pane = topology.pane(pane_id)?;
@@ -2252,11 +2262,7 @@ impl App {
     }
 
     fn tmux_bell_concise_announcement(&self, source: &TmuxBellSource) -> Option<String> {
-        let topology = &self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == source.connection_id)?
-            .topology;
+        let topology = &self.tmux_connections.get(&source.connection_id)?.topology;
         let session = topology.session(source.session_id)?;
         let window_index = session
             .windows
@@ -2301,8 +2307,7 @@ impl App {
         }
         let window_is_background = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| connection.topology.session(source.session_id))
             .is_some_and(|session| session.active_window != Some(source.window_id));
         if window_is_background
@@ -2791,7 +2796,7 @@ impl App {
             .min();
         let pane_resync_deadline = self
             .tmux_connections
-            .iter()
+            .values()
             .flat_map(|connection| connection.pane_flow.values())
             .filter(|flow| !flow.resync_requested)
             .filter_map(|flow| flow.resync_after_ms)
@@ -3018,11 +3023,7 @@ impl App {
         sr: &mut ScreenReader,
         term_out: &mut dyn Write,
     ) -> Result<bool> {
-        if !self
-            .tmux_connections
-            .iter()
-            .any(|connection| connection.id == connection_id)
-        {
+        if !self.tmux_connections.contains_key(&connection_id) {
             return Ok(false);
         }
         if let Some(GatewayOrigin::Pane {
@@ -3038,11 +3039,7 @@ impl App {
             }
             self.active_tmux_connection = Some(parent_connection_id);
             self.cancel_stabilization_bursts();
-            if let Some(connection) = self
-                .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
-            {
+            if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
                 connection.prefix_state = None;
             }
             self.pending_confirmation = None;
@@ -3059,11 +3056,7 @@ impl App {
         }
         self.active_tmux_connection = Some(connection_id);
         self.cancel_stabilization_bursts();
-        if let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        {
+        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
             connection.prefix_state = None;
         }
         self.pending_confirmation = None;
@@ -3113,8 +3106,7 @@ impl App {
     #[must_use]
     pub fn debug_tmux_topology(&self, connection_id: u64) -> Option<String> {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| connection.topology.debug_dump())
     }
 

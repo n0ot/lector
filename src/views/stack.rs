@@ -730,6 +730,7 @@ mod tests {
         tmux_model::TmuxTopology,
         views::{MessageView, PtyView, TmuxConnectionView},
     };
+    use std::sync::Arc;
 
     fn ready_tmux_connection(connection_id: u64) -> TmuxConnectionView {
         const LAYOUT: &str = "abcd,20x4,0,0{10x4,0,0,20,9x4,11,0,21}";
@@ -742,6 +743,7 @@ mod tests {
         ];
         let mut topology = TmuxTopology::new(connection_id);
         topology.replace_inventory(&lines).expect("topology");
+        let topology = Arc::new(topology);
         let mut connection = TmuxConnectionView::new(4, 20, connection_id);
         let requests = connection.sync_topology(&topology).expect("sync topology");
         for request in requests {

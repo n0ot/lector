@@ -14,7 +14,7 @@ use crate::{
     },
     view::View,
 };
-use std::{any::Any, io::Write};
+use std::{any::Any, io::Write, sync::Arc};
 use terminput::MouseEvent;
 
 const CONNECTION_TEXT: &str = "tmux connection is active.\r\n\
@@ -27,7 +27,7 @@ pub struct TmuxConnectionView {
     placeholder: View,
     portal: View,
     panes: TmuxPaneSet,
-    topology: TmuxTopology,
+    topology: Arc<TmuxTopology>,
     active_window: ActiveWindowProjection,
     showing_portal: bool,
     inventory_error: Option<String>,
@@ -143,7 +143,7 @@ impl TmuxConnectionView {
             placeholder,
             portal,
             panes: TmuxPaneSet::new(connection_id),
-            topology: TmuxTopology::new(connection_id),
+            topology: Arc::new(TmuxTopology::new(connection_id)),
             active_window: ActiveWindowProjection::MissingActiveWindow,
             showing_portal: false,
             inventory_error: None,
@@ -152,7 +152,7 @@ impl TmuxConnectionView {
 
     pub fn sync_topology(
         &mut self,
-        topology: &TmuxTopology,
+        topology: &Arc<TmuxTopology>,
     ) -> std::result::Result<Vec<BootstrapRequest>, TmuxPaneError> {
         let next_active_window = ActiveWindowProjection::from_topology(topology);
         let previous_document = self.active_document();
@@ -175,7 +175,9 @@ impl TmuxConnectionView {
                 2
             }
         });
-        self.topology.clone_from(topology);
+        if !Arc::ptr_eq(&self.topology, topology) {
+            self.topology = Arc::clone(topology);
+        }
         self.active_window = next_active_window;
         self.inventory_error = None;
         self.render_placeholder();
@@ -331,7 +333,7 @@ impl TmuxConnectionView {
         pending_escape: &[u8],
         now_ms: u128,
     ) -> std::result::Result<(), TmuxPaneError> {
-        self.topology
+        Arc::make_mut(&mut self.topology)
             .update_pane_capture_metadata(metadata)
             .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
         self.panes
@@ -346,7 +348,7 @@ impl TmuxConnectionView {
         line_flags: bool,
         now_ms: u128,
     ) -> std::result::Result<(), TmuxPaneError> {
-        self.topology
+        Arc::make_mut(&mut self.topology)
             .update_pane_capture_metadata(metadata)
             .map_err(|_| TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
         self.panes.apply_resync_capture_with_line_flags(
@@ -866,9 +868,10 @@ mod tests {
         presentation::CursorOwner,
         terminal::TerminalGeometry,
         tmux_control::CommandStatus,
-        tmux_model::{PaneId, TmuxTopology},
+        tmux_model::{PaneCaptureMetadata, PaneId, TmuxTopology},
         view::AccessibleDocumentComparison,
     };
+    use std::sync::Arc;
 
     const SPLIT_LAYOUT: &str = "abcd,20x4,0,0{10x4,0,0,20,9x4,11,0,21}";
 
@@ -877,7 +880,7 @@ mod tests {
         visible_layout: &str,
         active_pane: Option<PaneId>,
         title: &str,
-    ) -> TmuxTopology {
+    ) -> Arc<TmuxTopology> {
         let lines = [
             b"S\t$1\twork".to_vec(),
             format!("W\t$1\t@10\t1\t1\t{layout}\t{visible_layout}\t*\t{title}").into_bytes(),
@@ -895,7 +898,7 @@ mod tests {
         ];
         let mut topology = TmuxTopology::new(1);
         topology.replace_inventory(&lines).expect("topology");
-        topology
+        Arc::new(topology)
     }
 
     fn ready_connection() -> TmuxConnectionView {
@@ -914,7 +917,7 @@ mod tests {
         connection
     }
 
-    fn topology_with_two_windows(active_window: u64) -> TmuxTopology {
+    fn topology_with_two_windows(active_window: u64) -> Arc<TmuxTopology> {
         let lines = [
             b"S\t$1\twork".to_vec(),
             format!(
@@ -935,7 +938,7 @@ mod tests {
         ];
         let mut topology = TmuxTopology::new(1);
         topology.replace_inventory(&lines).expect("topology");
-        topology
+        Arc::new(topology)
     }
 
     fn ready_two_window_connection() -> TmuxConnectionView {
@@ -954,7 +957,7 @@ mod tests {
         connection
     }
 
-    fn topology_with_first_window_linked_into_another_session(index: u32) -> TmuxTopology {
+    fn topology_with_first_window_linked_into_another_session(index: u32) -> Arc<TmuxTopology> {
         let lines = [
             b"S\t$1\twork".to_vec(),
             b"S\t$2\tlinked".to_vec(),
@@ -968,7 +971,7 @@ mod tests {
         ];
         let mut topology = TmuxTopology::new(1);
         topology.replace_inventory(&lines).expect("linked topology");
-        topology
+        Arc::new(topology)
     }
 
     #[test]
@@ -1092,7 +1095,7 @@ mod tests {
         let cases = [
             topology_with_layout("", "", Some(PaneId(20)), "missing"),
             topology_with_layout("not-a-layout", "not-a-layout", Some(PaneId(20)), "invalid"),
-            TmuxTopology::new(1),
+            Arc::new(TmuxTopology::new(1)),
         ];
 
         for topology in cases {
@@ -1288,5 +1291,56 @@ mod tests {
             let policy = pane.application_accessibility_policy();
             assert!(policy.suppress_auto_read && policy.suppress_cursor_tracking);
         }
+    }
+
+    #[test]
+    fn sync_topology_shares_arc_and_resync_capture_copy_on_writes_locally() {
+        let topology = topology_with_layout(SPLIT_LAYOUT, SPLIT_LAYOUT, Some(PaneId(20)), "editor");
+        let mut connection = TmuxConnectionView::new(4, 20, 1);
+        let requests = connection.sync_topology(&topology).expect("sync topology");
+        assert!(Arc::ptr_eq(&connection.topology, &topology));
+        assert_eq!(Arc::strong_count(&topology), 2);
+        for request in requests {
+            connection
+                .apply_bootstrap(
+                    request.pane_id,
+                    CommandStatus::Success,
+                    &[format!("pane {}", request.pane_id.0).into_bytes()],
+                    0,
+                )
+                .expect("bootstrap");
+        }
+
+        // Re-syncing the identical Arc keeps pointer identity without cloning.
+        connection.sync_topology(&topology).expect("re-sync");
+        assert!(Arc::ptr_eq(&connection.topology, &topology));
+
+        let updated = PaneCaptureMetadata {
+            pane_id: PaneId(20),
+            left: 0,
+            top: 0,
+            width: 10,
+            height: 4,
+            dead: false,
+            cursor_x: 3,
+            cursor_y: 1,
+            cursor_visible: false,
+            cursor_shape: "bar".to_owned(),
+            alternate_on: true,
+            pane_in_mode: 0,
+            history_size: 42,
+            program_status: None,
+        };
+        connection
+            .apply_resync_capture_with_line_flags(&updated, &[b"line".to_vec()], &[], true, 10)
+            .expect("resync capture");
+        assert!(!Arc::ptr_eq(&connection.topology, &topology));
+        assert_eq!(Arc::strong_count(&topology), 1);
+        let view_pane = connection.topology.pane(PaneId(20)).expect("view pane");
+        assert!(view_pane.alternate_on);
+        assert_eq!(view_pane.history_size, 42);
+        let caller_pane = topology.pane(PaneId(20)).expect("caller pane");
+        assert!(!caller_pane.alternate_on);
+        assert_eq!(caller_pane.history_size, 0);
     }
 }

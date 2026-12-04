@@ -105,6 +105,25 @@ pub struct Pane {
     pub history_size: u32,
 }
 
+impl Pane {
+    /// Applies pane-local geometry, cursor, screen mode, and history fields
+    /// sampled around an authoritative capture.
+    pub fn apply_capture_metadata(&mut self, metadata: &PaneCaptureMetadata) {
+        self.left = metadata.left;
+        self.top = metadata.top;
+        self.width = metadata.width;
+        self.height = metadata.height;
+        self.dead = metadata.dead;
+        self.cursor_x = metadata.cursor_x;
+        self.cursor_y = metadata.cursor_y;
+        self.cursor_visible = metadata.cursor_visible;
+        self.cursor_shape.clone_from(&metadata.cursor_shape);
+        self.alternate_on = metadata.alternate_on;
+        self.pane_in_mode = metadata.pane_in_mode;
+        self.history_size = metadata.history_size;
+    }
+}
+
 /// Pane-local state sampled immediately around an authoritative capture.
 ///
 /// Inventory is intentionally not used for recovery: alternate-screen, tmux
@@ -511,22 +530,13 @@ impl TmuxTopology {
                 .ok_or(TopologyError::ContradictoryInventory(
                     "pane capture metadata references a missing pane",
                 ))?;
-        pane.left = metadata.left;
-        pane.top = metadata.top;
-        pane.width = metadata.width;
-        pane.height = metadata.height;
-        pane.dead = metadata.dead;
-        pane.cursor_x = metadata.cursor_x;
-        pane.cursor_y = metadata.cursor_y;
-        pane.cursor_visible = metadata.cursor_visible;
-        pane.cursor_shape.clone_from(&metadata.cursor_shape);
-        pane.alternate_on = metadata.alternate_on;
-        pane.pane_in_mode = metadata.pane_in_mode;
-        pane.history_size = metadata.history_size;
+        pane.apply_capture_metadata(metadata);
         Ok(())
     }
 
-    pub fn replace_inventory(&mut self, lines: &[Vec<u8>]) -> Result<(), TopologyError> {
+    /// Parses and validates a complete inventory snapshot while preserving
+    /// this topology's connection label and surviving internal carrier links.
+    pub fn replaced_inventory(&self, lines: &[Vec<u8>]) -> Result<Self, TopologyError> {
         let mut next = Self::new(self.connection_id);
         next.label.clone_from(&self.label);
         for line in lines {
@@ -543,7 +553,11 @@ impl TmuxTopology {
                     == Some(window_id)
             })
             .collect();
-        *self = next;
+        Ok(next)
+    }
+
+    pub fn replace_inventory(&mut self, lines: &[Vec<u8>]) -> Result<(), TopologyError> {
+        *self = self.replaced_inventory(lines)?;
         Ok(())
     }
 
@@ -1382,4 +1396,68 @@ fn parse_id(bytes: &[u8], prefix: u8, kind: &'static str) -> Result<u64, Topolog
     text(digits, "id")?
         .parse()
         .map_err(|_| TopologyError::InvalidId { kind })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_apply_capture_metadata_updates_capture_fields_and_preserves_identity() {
+        let mut pane = Pane {
+            id: PaneId(20),
+            window_id: WindowId(10),
+            index: 3,
+            title: "original".to_owned(),
+            left: 0,
+            top: 0,
+            width: 80,
+            height: 24,
+            dead: false,
+            cursor_x: 1,
+            cursor_y: 2,
+            cursor_visible: true,
+            cursor_shape: String::new(),
+            alternate_on: false,
+            pane_in_mode: 0,
+            mode: "copy-mode".to_owned(),
+            history_size: 5,
+        };
+        let metadata = PaneCaptureMetadata {
+            pane_id: PaneId(20),
+            left: 10,
+            top: 4,
+            width: 40,
+            height: 12,
+            dead: true,
+            cursor_x: 7,
+            cursor_y: 9,
+            cursor_visible: false,
+            cursor_shape: "bar".to_owned(),
+            alternate_on: true,
+            pane_in_mode: 1,
+            history_size: 200,
+            program_status: None,
+        };
+
+        pane.apply_capture_metadata(&metadata);
+
+        assert_eq!(pane.id, PaneId(20));
+        assert_eq!(pane.window_id, WindowId(10));
+        assert_eq!(pane.index, 3);
+        assert_eq!(pane.title, "original");
+        assert_eq!(pane.mode, "copy-mode");
+        assert_eq!(pane.left, 10);
+        assert_eq!(pane.top, 4);
+        assert_eq!(pane.width, 40);
+        assert_eq!(pane.height, 12);
+        assert!(pane.dead);
+        assert_eq!(pane.cursor_x, 7);
+        assert_eq!(pane.cursor_y, 9);
+        assert!(!pane.cursor_visible);
+        assert_eq!(pane.cursor_shape, "bar");
+        assert!(pane.alternate_on);
+        assert_eq!(pane.pane_in_mode, 1);
+        assert_eq!(pane.history_size, 200);
+    }
 }

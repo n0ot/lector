@@ -22,8 +22,7 @@ impl App {
         let now_ms = self.clock.now_ms();
         let previous = self
             .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
+            .get_mut(&connection_id)
             .and_then(|connection| connection.prefix_state.take())
             .filter(|state| match &state.phase {
                 TmuxPrefixPhase::Awaiting { .. } => true,
@@ -127,11 +126,7 @@ impl App {
     }
 
     fn set_tmux_prefix_state(&mut self, connection_id: u64, state: TmuxPrefixState) {
-        if let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        {
+        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
             connection.prefix_state = Some(state);
         }
     }
@@ -143,8 +138,7 @@ impl App {
         key: &str,
     ) -> Option<crate::tmux_model::TmuxBinding> {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)?
+            .get(&connection_id)?
             .topology
             .binding_in_table(table, key)
             .cloned()
@@ -152,8 +146,7 @@ impl App {
 
     fn tmux_default_key_table(&self, connection_id: u64) -> String {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| {
                 connection
                     .key_table_override
@@ -167,8 +160,7 @@ impl App {
     fn is_tmux_prefix(&self, connection_id: u64, key: &str) -> bool {
         let Some(topology) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| &connection.topology)
         else {
             return false;
@@ -181,8 +173,7 @@ impl App {
 
     fn tmux_repeat_time(&self, connection_id: u64) -> u128 {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| connection.topology.option("repeat-time"))
             .and_then(|value| value.parse::<u128>().ok())
             .unwrap_or(500)
@@ -221,19 +212,15 @@ impl App {
                     }
                     TmuxSessionChange::NotApplicable => {}
                 }
-                let scope = self
-                    .tmux_connections
-                    .iter()
-                    .find(|connection| connection.id == connection_id)
-                    .map_or(
-                        crate::tmux_prefix::SelectWindowScope::NotApplicable,
-                        |connection| {
-                            crate::tmux_prefix::scope_select_window_command(
-                                &connection.topology,
-                                &command,
-                            )
-                        },
-                    );
+                let scope = self.tmux_connections.get(&connection_id).map_or(
+                    crate::tmux_prefix::SelectWindowScope::NotApplicable,
+                    |connection| {
+                        crate::tmux_prefix::scope_select_window_command(
+                            &connection.topology,
+                            &command,
+                        )
+                    },
+                );
                 match scope {
                     crate::tmux_prefix::SelectWindowScope::NotApplicable => {
                         self.queue_tmux_user_command(connection_id, &command)
@@ -257,11 +244,7 @@ impl App {
                 self.begin_tmux_confirmation(sr, connection_id, &command, term_out)
             }
             crate::tmux_prefix::BindingAction::SendPrefix => {
-                let Some(connection) = self
-                    .tmux_connections
-                    .iter()
-                    .find(|connection| connection.id == connection_id)
-                else {
+                let Some(connection) = self.tmux_connections.get(&connection_id) else {
                     return Ok(());
                 };
                 let prefix = connection.topology.option("prefix").unwrap_or("C-b");
@@ -298,11 +281,7 @@ impl App {
             } => {
                 self.queue_tmux_user_command(connection_id, &command)?;
                 if persistent {
-                    if let Some(connection) = self
-                        .tmux_connections
-                        .iter_mut()
-                        .find(|connection| connection.id == connection_id)
-                    {
+                    if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
                         connection.key_table_override = Some(table);
                     }
                 } else {
@@ -327,8 +306,7 @@ impl App {
     ) -> Result<()> {
         let Some(topology) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| &connection.topology)
         else {
             return Ok(());
@@ -423,8 +401,7 @@ impl App {
     ) -> bool {
         let Some(topology) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == confirmation.connection_id)
+            .get(&confirmation.connection_id)
             .map(|connection| &connection.topology)
         else {
             return false;
