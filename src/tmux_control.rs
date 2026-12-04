@@ -6,6 +6,7 @@
 use thiserror::Error;
 
 const CONTROL_START: &[u8] = b"\x1bP1000p";
+const MAX_RETAINED_LINE_CAPACITY: usize = 4 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParserLimits {
@@ -184,8 +185,27 @@ impl TmuxControlParser {
 
     pub fn reset(&mut self) {
         self.state = ParseState::Start { matched: 0 };
-        self.line.clear();
+        self.clear_line_buffer();
         self.pending_command = None;
+    }
+
+    pub(crate) fn is_awaiting_string_terminator(&self) -> bool {
+        self.state == ParseState::PossibleStringTerminator
+    }
+
+    pub(crate) fn is_pending_command(&self) -> bool {
+        self.pending_command.is_some()
+    }
+
+    pub(crate) fn remaining_line_bytes(&self) -> usize {
+        self.limits.max_line_bytes.saturating_sub(self.line.len())
+    }
+
+    fn clear_line_buffer(&mut self) {
+        self.line.clear();
+        if self.line.capacity() > MAX_RETAINED_LINE_CAPACITY {
+            self.line.shrink_to(MAX_RETAINED_LINE_CAPACITY);
+        }
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<ControlEvent>, ControlParseError> {
@@ -194,10 +214,11 @@ impl TmuxControlParser {
         }
 
         let mut events = Vec::new();
-        for &byte in bytes {
-            if let Err(error) = self.push_byte(byte, &mut events) {
+        let mut index = 0;
+        while index < bytes.len() {
+            if let Err(error) = self.push_chunk(bytes, &mut index, &mut events) {
                 self.state = ParseState::Failed;
-                self.line.clear();
+                self.clear_line_buffer();
                 self.pending_command = None;
                 return Err(error);
             }
@@ -228,21 +249,30 @@ impl TmuxControlParser {
             },
         };
         self.state = ParseState::Failed;
-        self.line.clear();
+        self.clear_line_buffer();
         self.pending_command = None;
         Err(error)
     }
 
-    fn push_byte(
+    fn push_chunk(
         &mut self,
-        byte: u8,
+        bytes: &[u8],
+        index: &mut usize,
         events: &mut Vec<ControlEvent>,
     ) -> Result<(), ControlParseError> {
         match self.state {
             ParseState::Start { matched } => {
+                if matched == 0 && bytes[*index..].starts_with(CONTROL_START) {
+                    *index += CONTROL_START.len();
+                    self.state = ParseState::Records;
+                    events.push(ControlEvent::Started);
+                    return Ok(());
+                }
+                let byte = bytes[*index];
                 if byte != CONTROL_START[matched] {
                     return Err(ControlParseError::InvalidStartMarker { offset: matched });
                 }
+                *index += 1;
                 let matched = matched + 1;
                 if matched == CONTROL_START.len() {
                     self.state = ParseState::Records;
@@ -252,29 +282,50 @@ impl TmuxControlParser {
                 }
             }
             ParseState::Records
-                if self.line.is_empty() && byte == 0x1b && self.pending_command.is_none() =>
+                if self.line.is_empty()
+                    && self.pending_command.is_none()
+                    && bytes[*index] == 0x1b =>
             {
                 self.state = ParseState::PossibleStringTerminator;
-            }
-            ParseState::Records if byte == b'\n' => {
-                while self.line.last() == Some(&b'\r') {
-                    self.line.pop();
-                }
-                let line = std::mem::take(&mut self.line);
-                self.process_line(line, events)?;
+                *index += 1;
             }
             ParseState::Records => {
-                if self.line.len() == self.limits.max_line_bytes {
-                    return Err(ControlParseError::LineTooLong {
-                        limit: self.limits.max_line_bytes,
-                    });
+                let rest = &bytes[*index..];
+                let remaining = self.remaining_line_bytes();
+                if let Some(nl_offset) = rest.iter().position(|&byte| byte == b'\n') {
+                    if nl_offset > remaining {
+                        return Err(ControlParseError::LineTooLong {
+                            limit: self.limits.max_line_bytes,
+                        });
+                    }
+                    let segment = &rest[..nl_offset];
+                    if self.line.is_empty() {
+                        let line = strip_trailing_cr(segment);
+                        process_line(self.limits, &mut self.pending_command, line, events)?;
+                    } else {
+                        self.line.extend_from_slice(segment);
+                        let line = strip_trailing_cr(&self.line);
+                        let result =
+                            process_line(self.limits, &mut self.pending_command, line, events);
+                        self.clear_line_buffer();
+                        result?;
+                    }
+                    *index += nl_offset + 1;
+                } else {
+                    if rest.len() > remaining {
+                        return Err(ControlParseError::LineTooLong {
+                            limit: self.limits.max_line_bytes,
+                        });
+                    }
+                    self.line.extend_from_slice(rest);
+                    *index = bytes.len();
                 }
-                self.line.push(byte);
             }
             ParseState::PossibleStringTerminator => {
-                if byte != b'\\' {
+                if bytes[*index] != b'\\' {
                     return Err(ControlParseError::InvalidStringTerminator);
                 }
+                *index += 1;
                 self.state = ParseState::Ended;
                 events.push(ControlEvent::Ended);
             }
@@ -283,151 +334,162 @@ impl TmuxControlParser {
         }
         Ok(())
     }
+}
 
-    fn process_line(
-        &mut self,
-        line: Vec<u8>,
-        events: &mut Vec<ControlEvent>,
-    ) -> Result<(), ControlParseError> {
-        if let Some(pending) = self.pending_command.as_mut() {
-            if let Some(rest) = line.strip_prefix(b"%end ")
-                && parse_command_tag(rest).is_ok_and(|tag| tag == pending.tag)
-            {
-                self.finish_command(CommandStatus::Success, events);
-                return Ok(());
-            }
-            if let Some(rest) = line.strip_prefix(b"%error ")
-                && parse_command_tag(rest).is_ok_and(|tag| tag == pending.tag)
-            {
-                self.finish_command(CommandStatus::Error, events);
-                return Ok(());
-            }
-            // Command output is arbitrary text. In particular, capture-pane
-            // of a pane running a nested control client can contain complete
-            // `%begin`/`%end` records. Only the terminator whose tag matches
-            // this outer block is framing; every other line is payload.
-            if pending.output.len() == self.limits.max_command_output_lines {
-                return Err(ControlParseError::TooManyCommandOutputLines {
-                    limit: self.limits.max_command_output_lines,
-                });
-            }
+fn strip_trailing_cr(mut line: &[u8]) -> &[u8] {
+    while let Some(stripped) = line.strip_suffix(b"\r") {
+        line = stripped;
+    }
+    line
+}
 
-            let output_bytes = pending.output_bytes.checked_add(line.len()).ok_or(
-                ControlParseError::CommandOutputTooLong {
-                    limit: self.limits.max_command_output_bytes,
-                },
-            )?;
-            if output_bytes > self.limits.max_command_output_bytes {
-                return Err(ControlParseError::CommandOutputTooLong {
-                    limit: self.limits.max_command_output_bytes,
-                });
-            }
-            pending.output_bytes = output_bytes;
-            pending.output.push(line);
-            return Ok(());
-        }
-
-        if let Some(rest) = line.strip_prefix(b"%begin ") {
-            let tag = parse_command_tag(rest)?;
-            self.pending_command = Some(PendingCommand {
-                tag,
-                output: Vec::new(),
-                output_bytes: 0,
-            });
-            return Ok(());
-        }
-        if line.starts_with(b"%end ") || line.starts_with(b"%error ") {
-            return Err(ControlParseError::UnexpectedCommandTerminator);
-        }
-        if [
-            b"%begin".as_slice(),
-            b"%end".as_slice(),
-            b"%error".as_slice(),
-            b"%output".as_slice(),
-            b"%extended-output".as_slice(),
-            b"%pause".as_slice(),
-            b"%continue".as_slice(),
-        ]
-        .contains(&line.as_slice())
+fn process_line(
+    limits: ParserLimits,
+    pending_command: &mut Option<PendingCommand>,
+    line: &[u8],
+    events: &mut Vec<ControlEvent>,
+) -> Result<(), ControlParseError> {
+    if let Some(pending) = pending_command.as_mut() {
+        if let Some(rest) = line.strip_prefix(b"%end ")
+            && parse_command_tag(rest).is_ok_and(|tag| tag == pending.tag)
         {
-            return Err(ControlParseError::MalformedRecord);
-        }
-        if !line.starts_with(b"%") {
-            return Err(ControlParseError::MalformedRecord);
-        }
-        if line.len() > self.limits.max_notification_bytes {
-            return Err(ControlParseError::NotificationTooLong {
-                limit: self.limits.max_notification_bytes,
-            });
-        }
-
-        if let Some(rest) = line.strip_prefix(b"%output ") {
-            let (pane, value) = split_once_space(rest)?;
-            events.push(ControlEvent::Output {
-                pane_id: parse_pane_id(pane)?,
-                bytes: decode_octal(value)?,
-            });
+            finish_command(pending_command, CommandStatus::Success, events);
             return Ok(());
         }
-        if let Some(rest) = line.strip_prefix(b"%extended-output ") {
-            events.push(parse_extended_output(rest)?);
-            return Ok(());
-        }
-        if let Some(rest) = line.strip_prefix(b"%pause ") {
-            events.push(ControlEvent::Pause {
-                pane_id: parse_single_pane(rest)?,
-            });
-            return Ok(());
-        }
-        if let Some(rest) = line.strip_prefix(b"%continue ") {
-            events.push(ControlEvent::Continue {
-                pane_id: parse_single_pane(rest)?,
-            });
-            return Ok(());
-        }
-        if line == b"%exit" {
-            events.push(ControlEvent::Exit { reason: None });
-            return Ok(());
-        }
-        if let Some(reason) = line.strip_prefix(b"%exit ") {
-            events.push(ControlEvent::Exit {
-                reason: (!reason.is_empty()).then(|| reason.to_vec()),
-            });
-            return Ok(());
-        }
-
-        let body = &line[1..];
-        let (name, arguments) = match body.iter().position(|&byte| byte == b' ') {
-            Some(index) => (&body[..index], &body[index + 1..]),
-            None => (body, &[][..]),
-        };
-        if name.is_empty()
-            || !name
-                .iter()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        if let Some(rest) = line.strip_prefix(b"%error ")
+            && parse_command_tag(rest).is_ok_and(|tag| tag == pending.tag)
         {
-            return Err(ControlParseError::MalformedRecord);
+            finish_command(pending_command, CommandStatus::Error, events);
+            return Ok(());
         }
-        events.push(ControlEvent::Notification {
-            name: name.to_vec(),
-            arguments: arguments.to_vec(),
-        });
-        Ok(())
+        // Command output is arbitrary text. In particular, capture-pane
+        // of a pane running a nested control client can contain complete
+        // `%begin`/`%end` records. Only the terminator whose tag matches
+        // this outer block is framing; every other line is payload.
+        if pending.output.len() == limits.max_command_output_lines {
+            return Err(ControlParseError::TooManyCommandOutputLines {
+                limit: limits.max_command_output_lines,
+            });
+        }
+
+        let output_bytes = pending.output_bytes.checked_add(line.len()).ok_or(
+            ControlParseError::CommandOutputTooLong {
+                limit: limits.max_command_output_bytes,
+            },
+        )?;
+        if output_bytes > limits.max_command_output_bytes {
+            return Err(ControlParseError::CommandOutputTooLong {
+                limit: limits.max_command_output_bytes,
+            });
+        }
+        pending.output_bytes = output_bytes;
+        pending.output.push(line.to_vec());
+        return Ok(());
     }
 
-    fn finish_command(&mut self, status: CommandStatus, events: &mut Vec<ControlEvent>) {
-        let pending = self
-            .pending_command
-            .take()
-            .expect("command completion requires a pending command");
-        events.push(ControlEvent::Command {
-            timestamp: pending.tag.timestamp,
-            number: pending.tag.number,
-            flags: pending.tag.flags,
-            status,
-            output: pending.output,
+    if let Some(rest) = line.strip_prefix(b"%begin ") {
+        let tag = parse_command_tag(rest)?;
+        *pending_command = Some(PendingCommand {
+            tag,
+            output: Vec::new(),
+            output_bytes: 0,
+        });
+        return Ok(());
+    }
+    if line.starts_with(b"%end ") || line.starts_with(b"%error ") {
+        return Err(ControlParseError::UnexpectedCommandTerminator);
+    }
+    if [
+        b"%begin".as_slice(),
+        b"%end".as_slice(),
+        b"%error".as_slice(),
+        b"%output".as_slice(),
+        b"%extended-output".as_slice(),
+        b"%pause".as_slice(),
+        b"%continue".as_slice(),
+    ]
+    .contains(&line)
+    {
+        return Err(ControlParseError::MalformedRecord);
+    }
+    if !line.starts_with(b"%") {
+        return Err(ControlParseError::MalformedRecord);
+    }
+    if line.len() > limits.max_notification_bytes {
+        return Err(ControlParseError::NotificationTooLong {
+            limit: limits.max_notification_bytes,
         });
     }
+
+    if let Some(rest) = line.strip_prefix(b"%output ") {
+        let (pane, value) = split_once_space(rest)?;
+        events.push(ControlEvent::Output {
+            pane_id: parse_pane_id(pane)?,
+            bytes: decode_octal(value)?,
+        });
+        return Ok(());
+    }
+    if let Some(rest) = line.strip_prefix(b"%extended-output ") {
+        events.push(parse_extended_output(rest)?);
+        return Ok(());
+    }
+    if let Some(rest) = line.strip_prefix(b"%pause ") {
+        events.push(ControlEvent::Pause {
+            pane_id: parse_single_pane(rest)?,
+        });
+        return Ok(());
+    }
+    if let Some(rest) = line.strip_prefix(b"%continue ") {
+        events.push(ControlEvent::Continue {
+            pane_id: parse_single_pane(rest)?,
+        });
+        return Ok(());
+    }
+    if line == b"%exit" {
+        events.push(ControlEvent::Exit { reason: None });
+        return Ok(());
+    }
+    if let Some(reason) = line.strip_prefix(b"%exit ") {
+        events.push(ControlEvent::Exit {
+            reason: (!reason.is_empty()).then(|| reason.to_vec()),
+        });
+        return Ok(());
+    }
+
+    let body = &line[1..];
+    let (name, arguments) = match body.iter().position(|&byte| byte == b' ') {
+        Some(index) => (&body[..index], &body[index + 1..]),
+        None => (body, &[][..]),
+    };
+    if name.is_empty()
+        || !name
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    {
+        return Err(ControlParseError::MalformedRecord);
+    }
+    events.push(ControlEvent::Notification {
+        name: name.to_vec(),
+        arguments: arguments.to_vec(),
+    });
+    Ok(())
+}
+
+fn finish_command(
+    pending_command: &mut Option<PendingCommand>,
+    status: CommandStatus,
+    events: &mut Vec<ControlEvent>,
+) {
+    let pending = pending_command
+        .take()
+        .expect("command completion requires a pending command");
+    events.push(ControlEvent::Command {
+        timestamp: pending.tag.timestamp,
+        number: pending.tag.number,
+        flags: pending.tag.flags,
+        status,
+        output: pending.output,
+    });
 }
 
 fn parse_command_tag(bytes: &[u8]) -> Result<CommandTag, ControlParseError> {
@@ -514,10 +576,13 @@ fn decode_octal(bytes: &[u8]) -> Result<Vec<u8>, ControlParseError> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] != b'\\' {
-            decoded.push(bytes[index]);
-            index += 1;
-            continue;
+        let Some(escape_offset) = bytes[index..].iter().position(|&byte| byte == b'\\') else {
+            decoded.extend_from_slice(&bytes[index..]);
+            break;
+        };
+        if escape_offset > 0 {
+            decoded.extend_from_slice(&bytes[index..index + escape_offset]);
+            index += escape_offset;
         }
         let digits = bytes
             .get(index + 1..index + 4)
@@ -532,4 +597,53 @@ fn decode_octal(bytes: &[u8]) -> Result<Vec<u8>, ControlParseError> {
         index += 4;
     }
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_buffer_reuses_normal_capacity_and_caps_oversized_retention() {
+        let mut parser = TmuxControlParser::new();
+        parser.push(b"\x1bP1000p").unwrap();
+
+        let partial = vec![b'a'; 256];
+        parser.push(b"%message ").unwrap();
+        parser.push(&partial).unwrap();
+        let reused_capacity = parser.line.capacity();
+        assert!(reused_capacity >= 265);
+        parser.push(b"\n").unwrap();
+        assert!(parser.line.is_empty());
+        assert_eq!(parser.line.capacity(), reused_capacity);
+
+        let huge_partial = vec![b'b'; MAX_RETAINED_LINE_CAPACITY + 2048];
+        parser.push(b"%message ").unwrap();
+        parser.push(&huge_partial).unwrap();
+        assert!(parser.line.capacity() > MAX_RETAINED_LINE_CAPACITY);
+        parser.push(b"\n").unwrap();
+        assert!(parser.line.is_empty());
+        assert!(parser.line.capacity() <= MAX_RETAINED_LINE_CAPACITY);
+    }
+
+    #[test]
+    fn decode_octal_bulk_copies_clean_runs_and_validates_escapes() {
+        let encoded = b"clean prefix\\000mid run\\033\\134clean suffix";
+        assert_eq!(
+            decode_octal(encoded).unwrap(),
+            b"clean prefix\x00mid run\x1b\\clean suffix"
+        );
+        assert_eq!(
+            decode_octal(b"plain ascii run").unwrap(),
+            b"plain ascii run"
+        );
+        assert_eq!(
+            decode_octal(b"bad\\12").unwrap_err(),
+            ControlParseError::InvalidOctalEscape
+        );
+        assert_eq!(
+            decode_octal(b"bad\\400tail").unwrap_err(),
+            ControlParseError::InvalidOctalEscape
+        );
+    }
 }
