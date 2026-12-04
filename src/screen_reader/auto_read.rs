@@ -1167,6 +1167,17 @@ fn next_grapheme_diff_state(
 const MAX_RETAINED_LCS_CAPACITY: usize = 65_536;
 const MAX_LCS_CELLS: usize = 4_000_000;
 
+fn lcs_table_len(old_len: usize, new_len: usize) -> Option<usize> {
+    old_len
+        .checked_add(1)
+        .and_then(|rows| {
+            new_len
+                .checked_add(1)
+                .and_then(|cols| rows.checked_mul(cols))
+        })
+        .filter(|&len| len <= MAX_LCS_CELLS)
+}
+
 fn collect_inserted_fields<'a>(
     old_text: &str,
     new_text: &'a str,
@@ -1183,28 +1194,36 @@ fn collect_inserted_fields<'a>(
         .count();
     let old_rest = &old_all[prefix..];
     let new_rest = &new_all[prefix..];
-    let suffix = old_rest
-        .iter()
-        .rev()
-        .zip(new_rest.iter().rev())
-        .take_while(|(old, new)| old == new)
-        .count();
-    let old_fields = &old_rest[..old_rest.len() - suffix];
-    let new_fields = &new_rest[..new_rest.len() - suffix];
-    let old_len = old_fields.len();
-    let new_len = new_fields.len();
-    if new_len == 0 {
+    if new_rest.is_empty() {
         return false;
     }
-    let Some(table_len) = old_len
-        .checked_add(1)
-        .and_then(|rows| {
-            new_len
-                .checked_add(1)
-                .and_then(|cols| rows.checked_mul(cols))
-        })
-        .filter(|&len| len <= MAX_LCS_CELLS)
-    else {
+
+    let (old_fields, new_fields, table_len) =
+        if let Some(table_len) = lcs_table_len(old_rest.len(), new_rest.len()) {
+            (old_rest, new_rest, Some(table_len))
+        } else {
+            // Preserve left-to-right duplicate token alignment on normal lines;
+            // trim common suffix only when the prefix-trimmed span exceeds MAX_LCS_CELLS.
+            let suffix = old_rest
+                .iter()
+                .rev()
+                .zip(new_rest.iter().rev())
+                .take_while(|(old, new)| old == new)
+                .count();
+            let old_fields = &old_rest[..old_rest.len() - suffix];
+            let new_fields = &new_rest[..new_rest.len() - suffix];
+            if new_fields.is_empty() {
+                return false;
+            }
+            (
+                old_fields,
+                new_fields,
+                lcs_table_len(old_fields.len(), new_fields.len()),
+            )
+        };
+    let old_len = old_fields.len();
+    let new_len = new_fields.len();
+    let Some(table_len) = table_len else {
         let mut last_spoken_hunk = String::new();
         let mut spoke = false;
         flush_inserted_field_hunk(
@@ -1556,8 +1575,8 @@ mod tests {
             write!(&mut old_line, "w{idx:03} ").unwrap();
             if idx == 10 {
                 new_line.push_str("z010 ");
-            } else if idx == 250 {
-                new_line.push_str("z250 ");
+            } else if idx == 300 {
+                new_line.push_str("z300 ");
             } else {
                 write!(&mut new_line, "w{idx:03} ").unwrap();
             }
@@ -1580,11 +1599,32 @@ mod tests {
         );
 
         assert_eq!(state, DiffState::Multi);
-        assert_eq!(output, "z010 z250");
+        assert_eq!(output, "z010 z300");
         assert!(
-            lcs.capacity() <= MAX_RETAINED_LCS_CAPACITY,
-            "retained LCS capacity {} exceeded cap {MAX_RETAINED_LCS_CAPACITY}",
+            lcs.capacity() <= MAX_RETAINED_LCS_CAPACITY && lcs.capacity() > 0,
+            "retained LCS capacity {} outside expected shrunk bounds (0..={MAX_RETAINED_LCS_CAPACITY})",
             lcs.capacity()
+        );
+    }
+
+    #[test]
+    fn inserted_fields_preserve_left_to_right_duplicate_token_alignment_and_final_source() {
+        let new_text = "lead alpha beta tail beta";
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(collect_inserted_fields(
+            "alpha beta",
+            new_text,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert_eq!(output, "lead tail beta");
+        assert_eq!(sources, vec![(0, "lead"), (5, "tail"), (10, "beta")]);
+        assert_eq!(
+            source_range(new_text, sources[2].1),
+            Some(new_text.len() - 4..new_text.len())
         );
     }
 
