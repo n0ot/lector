@@ -559,6 +559,239 @@ impl TextCaches {
     }
 }
 
+#[derive(Default)]
+struct ApplicationAccessibilityState {
+    session: ApplicationAccessibilitySession,
+    pending_announcement: Option<ViewRevision>,
+    policy_floor: ViewRevision,
+    live_policy: ApplicationAccessibilityPolicy,
+    presented_policy: ApplicationAccessibilityPolicy,
+    pending_speech: VecDeque<PendingApplicationSpeech>,
+    pending_speech_bytes: usize,
+    internal: bool,
+    semantic_indent_level: u16,
+}
+
+impl ApplicationAccessibilityState {
+    fn active_policy(&self, presentation_tracking: bool) -> ApplicationAccessibilityPolicy {
+        if !self.internal && self.session.status() != SessionStatus::Enabled {
+            return ApplicationAccessibilityPolicy::default();
+        }
+        if presentation_tracking {
+            self.presented_policy
+        } else {
+            self.live_policy
+        }
+    }
+
+    fn live_policy(&self) -> ApplicationAccessibilityPolicy {
+        self.live_policy
+    }
+
+    fn presented_policy(&self) -> ApplicationAccessibilityPolicy {
+        self.presented_policy
+    }
+
+    fn apply_presented_policy(
+        &mut self,
+        accessibility_epoch_is_current: bool,
+        frame_revision: ViewRevision,
+        policy: ApplicationAccessibilityPolicy,
+    ) {
+        self.presented_policy =
+            if accessibility_epoch_is_current && frame_revision >= self.policy_floor {
+                policy
+            } else {
+                ApplicationAccessibilityPolicy::default()
+            };
+    }
+
+    fn is_internal(&self) -> bool {
+        self.internal
+    }
+
+    fn set_internal_policy(&mut self, semantic: bool) {
+        self.internal = true;
+        self.live_policy = ApplicationAccessibilityPolicy {
+            suppress_auto_read: semantic,
+            suppress_cursor_tracking: semantic,
+        };
+    }
+
+    fn toggle(&mut self) -> SessionStatus {
+        let status = self.session.toggle();
+        if status == SessionStatus::Muted {
+            self.pending_announcement = None;
+            self.clear_speech();
+        }
+        status
+    }
+
+    fn move_session_from(&mut self, shadow: &mut Self, live_revision: ViewRevision) {
+        self.live_policy = shadow.live_policy;
+        self.session = std::mem::take(&mut shadow.session);
+        self.pending_announcement = shadow.pending_announcement.take().map(|_| live_revision);
+    }
+
+    fn carry_pending_for_presentation_handoff(
+        &mut self,
+        epoch_generation: u64,
+        presented_revision: ViewRevision,
+    ) {
+        if self.internal {
+            // Internal views can describe their initial state before the
+            // scheduler takes ownership. Carry those unpresented messages
+            // into the new epoch; delivery still waits for a render receipt.
+            for pending in &mut self.pending_speech {
+                pending.epoch_generation = epoch_generation;
+            }
+        }
+        if let Some(pending) = &mut self.pending_announcement {
+            *pending = presented_revision;
+        }
+    }
+
+    fn take_announcement(&mut self, through_revision: ViewRevision) -> bool {
+        if self
+            .pending_announcement
+            .is_some_and(|pending| pending <= through_revision)
+        {
+            self.pending_announcement = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn queue_internal_speech(
+        &mut self,
+        epoch_generation: u64,
+        revision: ViewRevision,
+        speech: ApplicationAccessibilitySpeech,
+    ) {
+        debug_assert!(self.internal);
+        self.queue_application_speech(epoch_generation, revision, speech);
+    }
+
+    fn take_presented_speech(
+        &mut self,
+        epoch_generation: u64,
+        through_revision: ViewRevision,
+    ) -> Vec<ApplicationAccessibilitySpeech> {
+        let mut speech = Vec::new();
+        while self.pending_speech.front().is_some_and(|pending| {
+            pending.epoch_generation < epoch_generation
+                || pending.epoch_generation == epoch_generation
+                    && pending.revision <= through_revision
+        }) {
+            let pending = self.pending_speech.pop_front().expect("front was present");
+            self.pending_speech_bytes = self
+                .pending_speech_bytes
+                .saturating_sub(pending.speech.heap_bytes());
+            if pending.epoch_generation == epoch_generation {
+                speech.push(pending.speech);
+            }
+        }
+        speech
+    }
+
+    fn consume_update(
+        &mut self,
+        update: &mut UpdateSummary,
+        retain_speech: bool,
+        epoch_generation: u64,
+        revision: ViewRevision,
+    ) {
+        let mut replies = Vec::new();
+        update.effects.events.retain(|event| {
+            let (content, truncated) = match event {
+                TerminalEvent::TerminalContextChanged => {
+                    self.session.reset_context();
+                    self.clear(revision);
+                    // A token invalidated within this batch must never be
+                    // sent as the response to an earlier query.
+                    replies.clear();
+                    return false;
+                }
+                TerminalEvent::UnknownSequence { content, truncated }
+                    if is_protocol_message(content) =>
+                {
+                    (content, *truncated)
+                }
+                _ => return true,
+            };
+            if !self.internal {
+                match self.session.receive(content, truncated, &mut replies) {
+                    Some(SessionEvent::Activated) => {
+                        self.pending_announcement = Some(revision);
+                    }
+                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::Set(policy))) => {
+                        self.live_policy = policy;
+                    }
+                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::Speak(speech)))
+                        if retain_speech && self.session.status() == SessionStatus::Enabled =>
+                    {
+                        self.queue_application_speech(epoch_generation, revision, speech);
+                    }
+                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::End)) => {
+                        self.clear(revision);
+                        replies.clear();
+                    }
+                    _ => {}
+                }
+            }
+            false
+        });
+        update.pty_replies.extend(replies);
+    }
+
+    fn queue_application_speech(
+        &mut self,
+        epoch_generation: u64,
+        revision: ViewRevision,
+        speech: ApplicationAccessibilitySpeech,
+    ) {
+        self.pending_speech_bytes = self
+            .pending_speech_bytes
+            .saturating_add(speech.heap_bytes());
+        self.pending_speech.push_back(PendingApplicationSpeech {
+            epoch_generation,
+            revision,
+            speech,
+        });
+        while self.pending_speech.len() > APPLICATION_SPEECH_MAX_ENTRIES
+            || self.pending_speech_bytes > APPLICATION_SPEECH_MAX_BYTES
+        {
+            let Some(discarded) = self.pending_speech.pop_front() else {
+                break;
+            };
+            self.pending_speech_bytes = self
+                .pending_speech_bytes
+                .saturating_sub(discarded.speech.heap_bytes());
+        }
+    }
+
+    fn clear(&mut self, revision: ViewRevision) {
+        self.pending_announcement = None;
+        self.policy_floor = revision;
+        self.presented_policy = ApplicationAccessibilityPolicy::default();
+        self.live_policy = ApplicationAccessibilityPolicy::default();
+        self.clear_speech();
+    }
+
+    fn clear_speech(&mut self) {
+        self.pending_speech.clear();
+        self.pending_speech_bytes = 0;
+        self.semantic_indent_level = 0;
+    }
+
+    fn semantic_indentation_changed(&mut self, level: u16) -> bool {
+        let changed = level != self.semantic_indent_level;
+        self.semantic_indent_level = level;
+        changed
+    }
+}
+
 pub struct View {
     view_id: ViewId,
     program_status: crate::program_status::ProgramStatusTracker,
@@ -574,14 +807,7 @@ pub struct View {
     presented_accessibility_evidence_revision: ViewRevision,
     presented_accessibility_evidence_exact: bool,
     presented_accessibility_requires_snapshot_diff: bool,
-    application_accessibility_session: ApplicationAccessibilitySession,
-    pending_application_accessibility_announcement: Option<ViewRevision>,
-    application_policy_floor: ViewRevision,
-    live_application_accessibility_policy: ApplicationAccessibilityPolicy,
-    presented_application_accessibility_policy: ApplicationAccessibilityPolicy,
-    pending_application_speech: VecDeque<PendingApplicationSpeech>,
-    pending_application_speech_bytes: usize,
-    internal_accessibility: bool,
+    application_accessibility: ApplicationAccessibilityState,
     accessibility_journal: AccessibilityJournal,
     completed_linear_record_cache: Option<CompletedLinearRecordCache>,
     completed_linear_record_report: String,
@@ -633,7 +859,6 @@ pub struct View {
     review_mark: Option<GhosttyReviewMark>,
     review_cursor_indent_level: u16,
     application_cursor_indent_level: u16,
-    application_semantic_indent_level: u16,
     fallback_semantic_input: Option<FallbackSemanticInput>,
     text_caches: TextCaches,
 }
@@ -675,14 +900,7 @@ impl View {
             presented_accessibility_evidence_revision: ViewRevision(0),
             presented_accessibility_evidence_exact: true,
             presented_accessibility_requires_snapshot_diff: false,
-            application_accessibility_session: ApplicationAccessibilitySession::default(),
-            pending_application_accessibility_announcement: None,
-            application_policy_floor: ViewRevision(0),
-            live_application_accessibility_policy: ApplicationAccessibilityPolicy::default(),
-            presented_application_accessibility_policy: ApplicationAccessibilityPolicy::default(),
-            pending_application_speech: VecDeque::new(),
-            pending_application_speech_bytes: 0,
-            internal_accessibility: false,
+            application_accessibility: ApplicationAccessibilityState::default(),
             accessibility_journal: AccessibilityJournal::default(),
             completed_linear_record_cache: None,
             completed_linear_record_report: String::new(),
@@ -726,7 +944,6 @@ impl View {
             review_mark: None,
             review_cursor_indent_level: 0,
             application_cursor_indent_level: 0,
-            application_semantic_indent_level: 0,
             fallback_semantic_input: None,
             text_caches: TextCaches::default(),
         }
@@ -893,9 +1110,10 @@ impl View {
         } else {
             self.live_revision
         };
-        self.consume_application_accessibility(
+        self.application_accessibility.consume_update(
             &mut update,
             retain_for_accessibility,
+            self.live_accessibility_epoch.generation,
             application_revision,
         );
         if self.presentation_tracking {
@@ -1133,7 +1351,8 @@ impl View {
         {
             return;
         }
-        if self.internal_accessibility && self.application_accessibility_policy().suppress_auto_read
+        if self.application_accessibility.is_internal()
+            && self.application_accessibility_policy().suppress_auto_read
         {
             // The internal view has already described this presentation
             // semantically. Do not defer its document introduction until a
@@ -1214,17 +1433,11 @@ impl View {
         self.standalone_update = UpdateSummary::default();
         self.advance_accessibility_update_generation();
         self.reset_accessibility_journal_for_handoff();
-        if self.internal_accessibility {
-            // Internal views can describe their initial state before the
-            // scheduler takes ownership. Carry those unpresented messages
-            // into the new epoch; delivery still waits for a render receipt.
-            for pending in &mut self.pending_application_speech {
-                pending.epoch_generation = self.live_accessibility_epoch.generation;
-            }
-        }
-        if let Some(pending) = &mut self.pending_application_accessibility_announcement {
-            *pending = self.presented_revision;
-        }
+        self.application_accessibility
+            .carry_pending_for_presentation_handoff(
+                self.live_accessibility_epoch.generation,
+                self.presented_revision,
+            );
         if matches!(
             self.accessibility_read_state,
             AccessibilityReadState::Frozen { .. }
@@ -1285,6 +1498,7 @@ impl View {
         let snapshot = self.with_live_screen(|view| view.live_screen().clone());
         let history_basis = PresentedHistoryBasis::from_snapshot(&snapshot);
         let history = self.presentation_history_if_changed();
+        let live_policy = self.application_accessibility.live_policy();
         PresentedViewFrame {
             view_id: self.view_id,
             revision: self.live_revision,
@@ -1295,12 +1509,8 @@ impl View {
             history_basis,
             history,
             accessibility_epoch: self.live_accessibility_epoch,
-            application_auto_read_suppressed: self
-                .live_application_accessibility_policy
-                .suppress_auto_read,
-            application_cursor_tracking_suppressed: self
-                .live_application_accessibility_policy
-                .suppress_cursor_tracking,
+            application_auto_read_suppressed: live_policy.suppress_auto_read,
+            application_cursor_tracking_suppressed: live_policy.suppress_cursor_tracking,
             synchronized_output_closed: self.live_revision_synchronized_output_closed,
             cursor_visibility_restored: self.live_revision_cursor_restored,
         }
@@ -1316,6 +1526,7 @@ impl View {
     ) -> PresentedViewFrame {
         debug_assert!(self.presentation_tracking);
         let history_basis = self.presented_history_basis;
+        let presented_policy = self.application_accessibility.presented_policy();
         PresentedViewFrame {
             view_id: self.view_id,
             revision: self.presented_revision,
@@ -1326,12 +1537,8 @@ impl View {
             history_basis,
             history: None,
             accessibility_epoch: self.presented_accessibility_epoch,
-            application_auto_read_suppressed: self
-                .presented_application_accessibility_policy
-                .suppress_auto_read,
-            application_cursor_tracking_suppressed: self
-                .presented_application_accessibility_policy
-                .suppress_cursor_tracking,
+            application_auto_read_suppressed: presented_policy.suppress_auto_read,
+            application_cursor_tracking_suppressed: presented_policy.suppress_cursor_tracking,
             synchronized_output_closed: false,
             cursor_visibility_restored: false,
         }
@@ -1424,15 +1631,14 @@ impl View {
             accessibility_epoch_is_current && frame.synchronized_output_closed;
         self.presented_revision_cursor_restored =
             accessibility_epoch_is_current && frame.cursor_visibility_restored;
-        self.presented_application_accessibility_policy =
-            if accessibility_epoch_is_current && frame_revision >= self.application_policy_floor {
-                ApplicationAccessibilityPolicy {
-                    suppress_auto_read: frame.application_auto_read_suppressed,
-                    suppress_cursor_tracking: frame.application_cursor_tracking_suppressed,
-                }
-            } else {
-                ApplicationAccessibilityPolicy::default()
-            };
+        self.application_accessibility.apply_presented_policy(
+            accessibility_epoch_is_current,
+            frame_revision,
+            ApplicationAccessibilityPolicy {
+                suppress_auto_read: frame.application_auto_read_suppressed,
+                suppress_cursor_tracking: frame.application_cursor_tracking_suppressed,
+            },
+        );
         self.install_presented_snapshot(snapshot, caught_up);
         self.refresh_fallback_semantic_input();
         self.publish_accessibility_evidence(accessibility_epoch, frame_revision);
@@ -1565,16 +1771,8 @@ impl View {
     }
 
     pub(crate) fn application_accessibility_policy(&self) -> ApplicationAccessibilityPolicy {
-        if !self.internal_accessibility
-            && self.application_accessibility_session.status() != SessionStatus::Enabled
-        {
-            return ApplicationAccessibilityPolicy::default();
-        }
-        if self.presentation_tracking {
-            self.presented_application_accessibility_policy
-        } else {
-            self.live_application_accessibility_policy
-        }
+        self.application_accessibility
+            .active_policy(self.presentation_tracking)
     }
 
     #[cfg(test)]
@@ -1589,60 +1787,42 @@ impl View {
     }
 
     pub(crate) fn toggle_application_accessibility(&mut self) -> SessionStatus {
-        let status = self.application_accessibility_session.toggle();
-        if status == SessionStatus::Muted {
-            self.pending_application_accessibility_announcement = None;
-            self.clear_application_speech();
-        }
-        status
+        self.application_accessibility.toggle()
     }
 
     /// Buffered live output during tmux bootstrap is observed by a shadow
     /// parser. Keep the session that generated the replies the pane receives.
     pub(crate) fn move_application_accessibility_session_from(&mut self, shadow: &mut Self) {
-        self.live_application_accessibility_policy = shadow.live_application_accessibility_policy;
-        self.application_accessibility_session =
-            std::mem::take(&mut shadow.application_accessibility_session);
-        self.pending_application_accessibility_announcement = shadow
-            .pending_application_accessibility_announcement
-            .take()
-            .map(|_| self.live_revision);
+        self.application_accessibility
+            .move_session_from(&mut shadow.application_accessibility, self.live_revision);
     }
 
     pub(crate) fn take_application_accessibility_announcement(&mut self) -> bool {
-        let revision = if self.presentation_tracking {
+        let through_revision = if self.presentation_tracking {
             self.presented_revision
         } else {
             self.live_revision
         };
-        if self
-            .pending_application_accessibility_announcement
-            .is_some_and(|pending| pending <= revision)
-        {
-            self.pending_application_accessibility_announcement = None;
-            true
-        } else {
-            false
-        }
+        self.application_accessibility
+            .take_announcement(through_revision)
     }
 
     /// Internal views use the same bounded, revision-gated speech delivery as
     /// applications, but their explicit navigation is independent of auto-read.
     pub(crate) fn set_internal_accessibility_policy(&mut self, semantic: bool) {
-        self.internal_accessibility = true;
-        self.live_application_accessibility_policy = ApplicationAccessibilityPolicy {
-            suppress_auto_read: semantic,
-            suppress_cursor_tracking: semantic,
-        };
+        self.application_accessibility.set_internal_policy(semantic);
     }
 
     pub(crate) fn has_internal_accessibility(&self) -> bool {
-        self.internal_accessibility
+        self.application_accessibility.is_internal()
     }
 
     pub(crate) fn queue_internal_speech(&mut self, speech: ApplicationAccessibilitySpeech) {
-        debug_assert!(self.internal_accessibility);
-        self.push_application_speech(self.live_revision, speech);
+        self.application_accessibility.queue_internal_speech(
+            self.live_accessibility_epoch.generation,
+            self.live_revision,
+            speech,
+        );
     }
 
     /// Takes semantic speech whose owning view and presentation revision are
@@ -1652,38 +1832,16 @@ impl View {
     pub(crate) fn take_presented_application_speech(
         &mut self,
     ) -> Vec<ApplicationAccessibilitySpeech> {
-        let through_revision = if self.presentation_tracking {
-            self.presented_revision
+        let (epoch_generation, through_revision) = if self.presentation_tracking {
+            (
+                self.presented_accessibility_epoch.generation,
+                self.presented_revision,
+            )
         } else {
-            self.live_revision
+            (self.live_accessibility_epoch.generation, self.live_revision)
         };
-        let epoch_generation = if self.presentation_tracking {
-            self.presented_accessibility_epoch.generation
-        } else {
-            self.live_accessibility_epoch.generation
-        };
-        let mut speech = Vec::new();
-        while self
-            .pending_application_speech
-            .front()
-            .is_some_and(|pending| {
-                pending.epoch_generation < epoch_generation
-                    || pending.epoch_generation == epoch_generation
-                        && pending.revision <= through_revision
-            })
-        {
-            let pending = self
-                .pending_application_speech
-                .pop_front()
-                .expect("front was present");
-            self.pending_application_speech_bytes = self
-                .pending_application_speech_bytes
-                .saturating_sub(pending.speech.heap_bytes());
-            if pending.epoch_generation == epoch_generation {
-                speech.push(pending.speech);
-            }
-        }
-        speech
+        self.application_accessibility
+            .take_presented_speech(epoch_generation, through_revision)
     }
 
     pub(crate) fn location_program(&self, live: bool) -> crate::presentation::LocationProgram {
@@ -1722,105 +1880,9 @@ impl View {
         self.program_status.restore(status);
     }
 
-    fn consume_application_accessibility(
-        &mut self,
-        update: &mut UpdateSummary,
-        retain_speech: bool,
-        revision: ViewRevision,
-    ) {
-        let mut replies = Vec::new();
-        update.effects.events.retain(|event| {
-            let (content, truncated) = match event {
-                TerminalEvent::TerminalContextChanged => {
-                    self.application_accessibility_session.reset_context();
-                    self.clear_application_accessibility(revision);
-                    // A token invalidated within this batch must never be
-                    // sent as the response to an earlier query.
-                    replies.clear();
-                    return false;
-                }
-                TerminalEvent::UnknownSequence { content, truncated }
-                    if is_protocol_message(content) =>
-                {
-                    (content, *truncated)
-                }
-                _ => return true,
-            };
-            if !self.internal_accessibility {
-                match self.application_accessibility_session.receive(
-                    content,
-                    truncated,
-                    &mut replies,
-                ) {
-                    Some(SessionEvent::Activated) => {
-                        self.pending_application_accessibility_announcement = Some(revision);
-                    }
-                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::Set(policy))) => {
-                        self.live_application_accessibility_policy = policy;
-                    }
-                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::Speak(speech)))
-                        if retain_speech
-                            && self.application_accessibility_session.status()
-                                == SessionStatus::Enabled =>
-                    {
-                        self.push_application_speech(revision, speech);
-                    }
-                    Some(SessionEvent::Command(ApplicationAccessibilityCommand::End)) => {
-                        self.clear_application_accessibility(revision);
-                        replies.clear();
-                    }
-                    _ => {}
-                }
-            }
-            false
-        });
-        update.pty_replies.extend(replies);
-    }
-
-    fn push_application_speech(
-        &mut self,
-        revision: ViewRevision,
-        speech: ApplicationAccessibilitySpeech,
-    ) {
-        self.pending_application_speech_bytes = self
-            .pending_application_speech_bytes
-            .saturating_add(speech.heap_bytes());
-        self.pending_application_speech
-            .push_back(PendingApplicationSpeech {
-                epoch_generation: self.live_accessibility_epoch.generation,
-                revision,
-                speech,
-            });
-        while self.pending_application_speech.len() > APPLICATION_SPEECH_MAX_ENTRIES
-            || self.pending_application_speech_bytes > APPLICATION_SPEECH_MAX_BYTES
-        {
-            let Some(discarded) = self.pending_application_speech.pop_front() else {
-                break;
-            };
-            self.pending_application_speech_bytes = self
-                .pending_application_speech_bytes
-                .saturating_sub(discarded.speech.heap_bytes());
-        }
-    }
-
-    fn clear_application_accessibility(&mut self, revision: ViewRevision) {
-        self.pending_application_accessibility_announcement = None;
-        self.application_policy_floor = revision;
-        self.presented_application_accessibility_policy = ApplicationAccessibilityPolicy::default();
-        self.live_application_accessibility_policy = ApplicationAccessibilityPolicy::default();
-        self.clear_application_speech();
-    }
-
-    fn clear_application_speech(&mut self) {
-        self.pending_application_speech.clear();
-        self.pending_application_speech_bytes = 0;
-        self.application_semantic_indent_level = 0;
-    }
-
     pub(crate) fn application_semantic_indentation_changed(&mut self, level: u16) -> bool {
-        let changed = level != self.application_semantic_indent_level;
-        self.application_semantic_indent_level = level;
-        changed
+        self.application_accessibility
+            .semantic_indentation_changed(level)
     }
 
     fn advance_live_revision(&mut self) {
@@ -4107,6 +4169,90 @@ mod tests {
         );
         assert!(view.take_presented_application_speech().is_empty());
         assert!(!view.take_application_accessibility_announcement());
+    }
+
+    #[test]
+    fn application_accessibility_state_enforces_entry_and_byte_bounds() {
+        use super::{
+            APPLICATION_SPEECH_MAX_BYTES, APPLICATION_SPEECH_MAX_ENTRIES,
+            ApplicationAccessibilitySpeech, ApplicationAccessibilityState, ViewRevision,
+        };
+
+        let mut state = ApplicationAccessibilityState::default();
+        for idx in 0..=(APPLICATION_SPEECH_MAX_ENTRIES + 2) {
+            state.queue_application_speech(
+                1,
+                ViewRevision(idx as u64 + 1),
+                ApplicationAccessibilitySpeech {
+                    text: format!("msg-{idx}"),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(state.pending_speech.len(), APPLICATION_SPEECH_MAX_ENTRIES);
+        assert_eq!(
+            state.pending_speech.front().unwrap().revision,
+            ViewRevision(4)
+        );
+
+        let taken = state.take_presented_speech(1, ViewRevision(10));
+        assert_eq!(taken.len(), 7);
+        assert_eq!(taken[0].text, "msg-3");
+        assert_eq!(taken[6].text, "msg-9");
+
+        // Stale epoch entries before epoch 2 are dropped without delivery.
+        let taken = state.take_presented_speech(2, ViewRevision(10));
+        assert!(taken.is_empty());
+        assert_eq!(state.pending_speech_bytes, 0);
+
+        let chunk_bytes = APPLICATION_SPEECH_MAX_BYTES / 3;
+        for idx in 1..=4 {
+            state.queue_application_speech(
+                2,
+                ViewRevision(idx),
+                ApplicationAccessibilitySpeech {
+                    text: "a".repeat(chunk_bytes),
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(state.pending_speech_bytes <= APPLICATION_SPEECH_MAX_BYTES);
+        assert_eq!(state.pending_speech.len(), 3);
+        assert_eq!(
+            state.pending_speech.front().unwrap().revision,
+            ViewRevision(2)
+        );
+        let delivered = state.take_presented_speech(2, ViewRevision(4));
+        assert_eq!(delivered.len(), 3);
+        assert_eq!(state.pending_speech_bytes, 0);
+    }
+
+    #[test]
+    fn application_accessibility_state_clamps_policy_floor_and_resets_indent() {
+        use super::{ApplicationAccessibilityPolicy, ApplicationAccessibilityState, ViewRevision};
+
+        let mut state = ApplicationAccessibilityState::default();
+        state.set_internal_policy(true);
+        assert!(state.semantic_indentation_changed(4));
+        assert!(!state.semantic_indentation_changed(4));
+
+        state.clear(ViewRevision(5));
+        assert_eq!(state.live_policy(), Default::default());
+        assert_eq!(state.presented_policy(), Default::default());
+        assert!(state.semantic_indentation_changed(4));
+
+        let suppressing = ApplicationAccessibilityPolicy {
+            suppress_auto_read: true,
+            suppress_cursor_tracking: true,
+        };
+        state.apply_presented_policy(false, ViewRevision(10), suppressing);
+        assert_eq!(state.presented_policy(), Default::default());
+
+        state.apply_presented_policy(true, ViewRevision(4), suppressing);
+        assert_eq!(state.presented_policy(), Default::default());
+
+        state.apply_presented_policy(true, ViewRevision(5), suppressing);
+        assert_eq!(state.presented_policy(), suppressing);
     }
 
     #[test]
