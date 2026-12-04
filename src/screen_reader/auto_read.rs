@@ -33,6 +33,18 @@ impl AutoReadBuffers {
         self.live_text == self.printed_text
     }
 
+    pub(super) fn take_screen_scratch(&mut self) -> (String, String) {
+        (
+            std::mem::take(&mut self.interface_state),
+            std::mem::take(&mut self.interface_state_candidate),
+        )
+    }
+
+    pub(super) fn restore_screen_scratch(&mut self, prev: String, curr: String) {
+        self.interface_state = prev;
+        self.interface_state_candidate = curr;
+    }
+
     pub(super) fn snapshot_contents_differ(
         &mut self,
         current: &crate::terminal::TerminalSnapshot,
@@ -222,7 +234,7 @@ impl ScreenReader {
                 if !suppress_echo
                     && has_linked_text
                     && let Some(filtered) =
-                        self.hook_on_live_read(text, print_cursor_moves, print_scrolled)?
+                        self.hook_on_live_read_cow(text, print_cursor_moves, print_scrolled)?
                     && (!filtered.is_empty() || (filtered.as_ref() == text && !links.is_empty()))
                 {
                     if crate::diagnostics::enabled() {
@@ -415,7 +427,7 @@ impl ScreenReader {
             let state_links = project_screen_links(view, new_text, false, &sources);
             self.auto_read_buffers.interface_state_candidate = candidate;
             if has_state {
-                let state_to_speak = self.hook_on_live_read(&state, cursor_moves, scrolled)?;
+                let state_to_speak = self.hook_on_live_read_cow(&state, cursor_moves, scrolled)?;
                 self.auto_read_buffers.diff_text = diff_text;
                 if pending_key_echo {
                     // The application has visibly acknowledged a mode change
@@ -564,7 +576,7 @@ impl ScreenReader {
         }
 
         let original_nonempty = !diff_text.is_empty();
-        if let Some(text) = self.hook_on_live_read(&diff_text, cursor_moves, scrolled)?
+        if let Some(text) = self.hook_on_live_read_cow(&diff_text, cursor_moves, scrolled)?
             && !text.is_empty()
         {
             let document = compare_document && !prefer_inline_cursor_row;
@@ -1162,8 +1174,23 @@ fn collect_inserted_fields<'a>(
     lcs: &mut Vec<usize>,
     sources: &mut TextSources<'a>,
 ) -> bool {
-    let old_fields: Vec<_> = old_text.split_whitespace().collect();
-    let new_fields: Vec<_> = new_text.split_whitespace().collect();
+    let old_all: Vec<_> = old_text.split_whitespace().collect();
+    let new_all: Vec<_> = new_text.split_whitespace().collect();
+    let prefix = old_all
+        .iter()
+        .zip(new_all.iter())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let old_rest = &old_all[prefix..];
+    let new_rest = &new_all[prefix..];
+    let suffix = old_rest
+        .iter()
+        .rev()
+        .zip(new_rest.iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let old_fields = &old_rest[..old_rest.len() - suffix];
+    let new_fields = &new_rest[..new_rest.len() - suffix];
     let old_len = old_fields.len();
     let new_len = new_fields.len();
     if new_len == 0 {
@@ -1182,7 +1209,7 @@ fn collect_inserted_fields<'a>(
         let mut spoke = false;
         flush_inserted_field_hunk(
             &[],
-            &new_fields,
+            new_fields,
             out,
             &mut last_spoken_hunk,
             &mut spoke,
@@ -1562,7 +1589,35 @@ mod tests {
     }
 
     #[test]
-    fn oversized_single_line_avoids_quadratic_lcs_allocation_and_preserves_sources() {
+    fn oversized_identical_fields_with_whitespace_only_change_returns_false() {
+        use std::fmt::Write;
+
+        let word_count = 2_100usize;
+        assert!((word_count + 1) * (word_count + 1) > MAX_LCS_CELLS);
+        let mut old_line = String::new();
+        let mut new_line = String::new();
+        for idx in 0..word_count {
+            write!(&mut old_line, "t{idx:04} ").unwrap();
+            write!(&mut new_line, "t{idx:04}  ").unwrap();
+        }
+
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(!collect_inserted_fields(
+            &old_line,
+            &new_line,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert!(output.is_empty());
+        assert!(sources.is_empty());
+        assert_eq!(lcs.capacity(), 0);
+    }
+
+    #[test]
+    fn oversized_row_single_changed_field_speaks_only_changed_field_without_hitting_cap() {
         use std::fmt::Write;
 
         let word_count = 2_100usize;
@@ -1576,6 +1631,38 @@ mod tests {
             } else {
                 write!(&mut new_line, "t{idx:04} ").unwrap();
             }
+        }
+        old_line.push('\n');
+        new_line.push('\n');
+
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(collect_inserted_fields(
+            &old_line,
+            &new_line,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert_eq!(output, "u0100");
+        assert!(lcs.capacity() <= 16);
+        assert_eq!(sources, vec![(0, "u0100")]);
+        let range = source_range(&new_line, sources[0].1).expect("source slice within new_line");
+        assert_eq!(&new_line[range], "u0100");
+    }
+
+    #[test]
+    fn oversized_distinct_single_line_avoids_quadratic_lcs_allocation_and_preserves_sources() {
+        use std::fmt::Write;
+
+        let word_count = 2_100usize;
+        assert!((word_count + 1) * (word_count + 1) > MAX_LCS_CELLS);
+        let mut old_line = String::new();
+        let mut new_line = String::new();
+        for idx in 0..word_count {
+            write!(&mut old_line, "t{idx:04} ").unwrap();
+            write!(&mut new_line, "u{idx:04} ").unwrap();
         }
         old_line.push('\n');
         new_line.push('\n');

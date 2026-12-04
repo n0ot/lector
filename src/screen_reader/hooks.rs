@@ -124,7 +124,7 @@ impl ScreenReader {
         self.finish_lua_hook_call("on_error", result, |_| Ok(()))
     }
 
-    pub fn hook_on_screen_update(&mut self, view: &mut View, overlay_active: bool) -> Result<()> {
+    pub fn hook_on_screen_update(&mut self, view: &View, overlay_active: bool) -> Result<()> {
         let Some(key) = &self.lua_hooks.on_screen_update else {
             return Ok(());
         };
@@ -132,12 +132,56 @@ impl ScreenReader {
             return Ok(());
         };
         let func: Function = lua.registry_value(key).map_err(Error::lua)?;
+        if let Some((prev_screen, screen, _, _)) = view.full_contents_if_cached() {
+            return self.call_on_screen_update(
+                &lua,
+                func,
+                view,
+                overlay_active,
+                prev_screen,
+                screen,
+            );
+        }
+        let (mut prev_screen, mut screen) = self.auto_read_buffers.take_screen_scratch();
+        view.prev_screen().contents_full_into(&mut prev_screen);
+        view.contents_full_into(&mut screen);
+        let result =
+            self.call_on_screen_update(&lua, func, view, overlay_active, &prev_screen, &screen);
+        self.auto_read_buffers
+            .restore_screen_scratch(prev_screen, screen);
+        result
+    }
+
+    pub(crate) fn hook_on_screen_update_cached(
+        &mut self,
+        view: &mut View,
+        overlay_active: bool,
+    ) -> Result<()> {
+        let Some(key) = &self.lua_hooks.on_screen_update else {
+            return Ok(());
+        };
+        let Some(lua) = self.lua_ctx.clone() else {
+            return Ok(());
+        };
+        let func: Function = lua.registry_value(key).map_err(Error::lua)?;
+        view.prepare_full_contents_cache();
+        let (prev_screen, screen, _, _) = view.full_contents_from_cache();
+        self.call_on_screen_update(&lua, func, view, overlay_active, prev_screen, screen)
+    }
+
+    fn call_on_screen_update(
+        &mut self,
+        lua: &Lua,
+        func: Function,
+        view: &View,
+        overlay_active: bool,
+        prev_screen: &str,
+        screen: &str,
+    ) -> Result<()> {
         let (rows, cols) = view.size();
         let (cursor_row, cursor_col) = view.screen().cursor_position();
         let (prev_cursor_row, prev_cursor_col) = view.prev_screen().cursor_position();
-        view.prepare_full_contents_cache();
-        let changed = self.screen_contents_changed(view);
-        let (prev_screen, screen, _, _) = view.full_contents_from_cache();
+        let changed = self.screen_contents_changed(view, prev_screen, screen);
         let tbl = lua.create_table().map_err(Error::lua)?;
         tbl.set("rows", rows).map_err(Error::lua)?;
         tbl.set("cols", cols).map_err(Error::lua)?;
@@ -151,11 +195,11 @@ impl ScreenReader {
         tbl.set("overlay", overlay_active).map_err(Error::lua)?;
         tbl.set("screen", screen).map_err(Error::lua)?;
         tbl.set("prev_screen", prev_screen).map_err(Error::lua)?;
-        let result = crate::lua::enter(&lua, self, || func.call::<()>(tbl));
+        let result = crate::lua::enter(lua, self, || func.call::<()>(tbl));
         self.finish_lua_hook_call("on_screen_update", result, |_| Ok(()))
     }
 
-    fn screen_contents_changed(&mut self, view: &View) -> bool {
+    fn screen_contents_changed(&mut self, view: &View, prev_full: &str, curr_full: &str) -> bool {
         let current = view.screen();
         let previous = view.prev_screen();
         if Arc::ptr_eq(&current.rows, &previous.rows) {
@@ -179,8 +223,10 @@ impl ScreenReader {
         if all_cells_shared {
             return false;
         }
-        let (prev_full, curr_full, prev_hashes, curr_hashes) = view.full_contents_from_cache();
-        if same_wrapping && prev_hashes == curr_hashes && prev_full == curr_full {
+        let hashes_match = view
+            .full_contents_if_cached()
+            .is_none_or(|(_, _, prev_hashes, curr_hashes)| prev_hashes == curr_hashes);
+        if same_wrapping && hashes_match && prev_full == curr_full {
             let mut untrimmed_equal = true;
             for (curr, prev) in current.rows.iter().zip(previous.rows.iter()) {
                 if !Arc::ptr_eq(&curr.cells, &prev.cells)
@@ -320,7 +366,17 @@ impl ScreenReader {
         Ok(matches!(result, Value::Boolean(true)))
     }
 
-    pub fn hook_on_live_read<'a>(
+    pub fn hook_on_live_read(
+        &mut self,
+        text: &str,
+        cursor_moves: usize,
+        scrolled: bool,
+    ) -> Result<Option<String>> {
+        self.hook_on_live_read_cow(text, cursor_moves, scrolled)
+            .map(|filtered| filtered.map(Cow::into_owned))
+    }
+
+    pub(crate) fn hook_on_live_read_cow<'a>(
         &mut self,
         text: &'a str,
         cursor_moves: usize,

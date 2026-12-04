@@ -3214,7 +3214,7 @@ impl App {
                 } else if screen_transition {
                     view.defer_accessibility_screen_transition();
                 }
-                sr.hook_on_screen_update(view, overlay_active)?;
+                sr.hook_on_screen_update_cached(view, overlay_active)?;
                 view.finalize_changes(now_ms);
                 Ok(())
             })?;

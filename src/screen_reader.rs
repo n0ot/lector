@@ -2793,10 +2793,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            sr.hook_on_live_read("unaltered", 1, false)
-                .unwrap()
-                .as_deref(),
-            Some("unaltered")
+            sr.hook_on_live_read("unaltered", 1, false).unwrap(),
+            Some("unaltered".to_owned())
         );
         assert!(matches!(
             sr.get_hook(&lua, "on_live_read").unwrap(),
@@ -2878,7 +2876,7 @@ mod tests {
         let (mut sr, _) = make_sr();
         let input = "sample output";
 
-        let uninstalled = sr.hook_on_live_read(input, 0, false).unwrap().unwrap();
+        let uninstalled = sr.hook_on_live_read_cow(input, 0, false).unwrap().unwrap();
         assert!(
             matches!(uninstalled, Cow::Borrowed(s) if std::ptr::eq(s.as_ptr(), input.as_ptr()))
         );
@@ -2890,7 +2888,7 @@ mod tests {
             .unwrap();
         sr.set_hook(&lua, "on_live_read", Value::Function(passthrough))
             .unwrap();
-        let unchanged = sr.hook_on_live_read(input, 1, false).unwrap().unwrap();
+        let unchanged = sr.hook_on_live_read_cow(input, 1, false).unwrap().unwrap();
         assert!(matches!(unchanged, Cow::Borrowed(s) if std::ptr::eq(s.as_ptr(), input.as_ptr())));
 
         let rewrite = lua
@@ -2898,12 +2896,17 @@ mod tests {
             .unwrap();
         sr.set_hook(&lua, "on_live_read", Value::Function(rewrite))
             .unwrap();
-        let modified = sr.hook_on_live_read(input, 1, true).unwrap().unwrap();
+        let modified = sr.hook_on_live_read_cow(input, 1, true).unwrap().unwrap();
         assert!(matches!(modified, Cow::Owned(ref s) if s == "sample output edited"));
+        assert_eq!(
+            sr.hook_on_live_read(input, 1, true).unwrap(),
+            Some("sample output edited".to_owned())
+        );
 
         let silence = lua.create_function(|_, ()| Ok(false)).unwrap();
         sr.set_hook(&lua, "on_live_read", Value::Function(silence))
             .unwrap();
+        assert!(sr.hook_on_live_read_cow(input, 0, false).unwrap().is_none());
         assert!(sr.hook_on_live_read(input, 0, false).unwrap().is_none());
     }
 
@@ -2936,21 +2939,21 @@ mod tests {
         // identical (`"abcdef\nnext\n\n"`), while `wrapped` and `contents()` change.
         let mut view = View::new(3, 6);
         view.process_changes(b"abcdefnext");
-        sr.hook_on_screen_update(&mut view, false).unwrap();
+        sr.hook_on_screen_update_cached(&mut view, false).unwrap();
         view.finalize_changes(0);
 
         // Cursor move + SGR attribute only: text and wrap flags are unchanged.
         view.process_changes(b"\x1b[1;1H\x1b[1ma\x1b[0m\x1b[2;1H");
-        sr.hook_on_screen_update(&mut view, false).unwrap();
+        sr.hook_on_screen_update_cached(&mut view, false).unwrap();
         view.finalize_changes(1);
 
         // Clearing and positioning explicitly drops `wrapped` on row 0 without changing `contents_full()`.
         view.process_changes(b"\x1b[2J\x1b[1;1Habcdef\x1b[2;1Hnext");
-        sr.hook_on_screen_update(&mut view, false).unwrap();
+        sr.hook_on_screen_update_cached(&mut view, false).unwrap();
         view.finalize_changes(2);
 
-        // Identical frame with shared rows Arc.
-        sr.hook_on_screen_update(&mut view, false).unwrap();
+        // Identical frame with shared rows Arc via public `&View` signature.
+        sr.hook_on_screen_update(&view, false).unwrap();
 
         let recorded: mlua::Table = lua.globals().get("recorded").unwrap();
         assert_eq!(recorded.len().unwrap(), 4);
@@ -3008,7 +3011,7 @@ mod tests {
         assert_eq!(view.prev_screen().contents(), "hello ");
         assert_eq!(view.screen().contents(), "hello");
         assert_eq!(view.prev_screen().contents_full(), view.contents_full());
-        sr.hook_on_screen_update(&mut view, false).unwrap();
+        sr.hook_on_screen_update(&view, false).unwrap();
         view.finalize_changes(1);
 
         // 2) Single explicit space cell erased (`" "` -> `""`).
@@ -3018,7 +3021,7 @@ mod tests {
         assert_eq!(view.prev_screen().contents(), " ");
         assert_eq!(view.screen().contents(), "");
         assert_eq!(view.prev_screen().contents_full(), view.contents_full());
-        sr.hook_on_screen_update(&mut view, false).unwrap();
+        sr.hook_on_screen_update_cached(&mut view, false).unwrap();
 
         // 3) Wrapped row trailing explicit whitespace modified while keeping `wrapped = true`.
         let mut wrapped_view = View::new(3, 7);
@@ -3032,7 +3035,8 @@ mod tests {
             wrapped_view.prev_screen().contents_full(),
             wrapped_view.contents_full()
         );
-        sr.hook_on_screen_update(&mut wrapped_view, false).unwrap();
+        sr.hook_on_screen_update_cached(&mut wrapped_view, false)
+            .unwrap();
 
         let recorded: mlua::Table = lua.globals().get("recorded").unwrap();
         assert_eq!(recorded.len().unwrap(), 3);

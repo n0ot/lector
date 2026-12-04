@@ -104,7 +104,7 @@ impl ScreenReader {
         }
 
         let original_nonempty = !text.is_empty();
-        if let Some(text) = self.hook_on_live_read(&text, cursor_moves, scrolled)?
+        if let Some(text) = self.hook_on_live_read_cow(&text, cursor_moves, scrolled)?
             && !text.is_empty()
         {
             self.speak(&text, false)?;

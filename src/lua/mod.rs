@@ -1181,8 +1181,8 @@ mod tests {
             assert!(!sr.help_mode());
             assert!(!sr.auto_read_enabled());
             assert_eq!(
-                sr.hook_on_live_read("value", 2, false)?.as_deref(),
-                Some("value hooked")
+                sr.hook_on_live_read("value", 2, false)?,
+                Some("value hooked".to_string())
             );
             assert!(sr.hook_on_key_unhandled(Some("q"), InputMode::Table)?);
             assert!(!sr.hook_on_key_unhandled(Some("x"), InputMode::Normal)?);
@@ -1211,7 +1211,7 @@ mod tests {
             assert!(sr.auto_read_enabled());
             let mut view = View::new(2, 8);
             view.process_changes(b"changed");
-            sr.hook_on_screen_update(&mut view, false)?;
+            sr.hook_on_screen_update(&view, false)?;
             assert!(!sr.auto_read_enabled());
             Ok(())
         })
