@@ -4,7 +4,7 @@ use crate::tmux_model::{SessionId, TmuxPaneIdentity, TmuxTopology, WindowId};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TmuxPaneVisit {
     serial: u64,
-    chooser: ViewId,
+    pub(super) chooser: ViewId,
     pub destination: TmuxPaneDestination,
 }
 
@@ -12,7 +12,7 @@ pub(super) struct TmuxPaneVisit {
 pub(super) struct TmuxPaneDestination {
     pub pane: TmuxPaneIdentity,
     pub session_id: SessionId,
-    window_id: WindowId,
+    pub(super) window_id: WindowId,
 }
 
 pub(super) struct PendingTmuxPaneVisit {
@@ -44,8 +44,8 @@ impl App {
     fn pending_tmux_pane_rows(&self) -> Vec<(TmuxPaneIdentity, String)> {
         let current = self.view_stack.base_tmux_pane();
         let mut rows = Vec::new();
-        for connection in self.tmux_connections.values() {
-            if !connection.has_inventory || !self.tmux_gateway_path_is_reachable(connection.id) {
+        for connection in self.tmux.connections.values() {
+            if !connection.has_inventory || !self.tmux.gateway_path_is_reachable(connection.id) {
                 continue;
             }
             let Some(view) = self.view_stack.tmux_connection(connection.id) else {
@@ -68,7 +68,7 @@ impl App {
                     continue;
                 };
                 let mut parts = Vec::new();
-                if self.active_tmux_connection != Some(connection.id) {
+                if self.tmux.active_connection != Some(connection.id) {
                     parts.push(topology.label().to_owned());
                 }
                 if Some(session_id) != attached {
@@ -134,7 +134,7 @@ impl App {
     }
 
     pub(super) fn confirm_presented_tmux_pane(&mut self, pane: Option<TmuxPaneIdentity>) {
-        let previous = std::mem::replace(&mut self.last_presented_tmux_pane, pane);
+        let previous = std::mem::replace(&mut self.tmux.last_presented_pane, pane);
         if let Some(pane) = pane.filter(|pane| Some(*pane) != previous)
             && let Some(view) = self.view_stack.tmux_connection_mut(pane.connection_id)
         {
@@ -149,16 +149,19 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         if let Some((visit, result)) = self
-            .pending_tmux_pane_visit
+            .tmux
+            .pending_pane_visit
             .as_ref()
             .map(|pending| (pending.visit, pending.command_succeeded))
-            && self.pending_tmux_pane_visit_is_current(visit)
+            && self
+                .tmux
+                .pending_pane_visit_is_current(&mut self.view_stack, visit)
             && result != Some(false)
         {
             return Ok(());
         }
         let chooser = self.view_stack.logical_active_view_id();
-        let Some(connection) = self.tmux_connections.get(&pane.connection_id) else {
+        let Some(connection) = self.tmux.connections.get(&pane.connection_id) else {
             return self.pending_tmux_pane_unavailable(sr, term_out);
         };
         let topology = &connection.topology;
@@ -175,87 +178,63 @@ impl App {
         };
         let switches_session = topology.attached_session() != Some(session_id);
         if self
-            .pending_tmux_session_switches
+            .tmux
+            .pending_session_switches
             .contains_key(&pane.connection_id)
-            || !self.tmux_pane_destination_exists(destination)
-            || !self.remember_tmux_gateway_parent_locations(pane.connection_id)
-            || !self.queue_tmux_gateway_path_resumes(pane.connection_id)
+            || !self
+                .tmux
+                .pane_destination_exists(&self.view_stack, destination)
+            || !self
+                .tmux
+                .remember_gateway_parent_locations(pane.connection_id)
+            || !self.tmux.queue_gateway_path_resumes(pane.connection_id)
         {
             return self.pending_tmux_pane_unavailable(sr, term_out);
         }
-        self.tmux_pane_visit_serial = self
-            .tmux_pane_visit_serial
+        self.tmux.pane_visit_serial = self
+            .tmux
+            .pane_visit_serial
             .checked_add(1)
             .context("tmux pane visit serial space is exhausted")?;
         let visit = TmuxPaneVisit {
-            serial: self.tmux_pane_visit_serial,
+            serial: self.tmux.pane_visit_serial,
             chooser,
             destination,
         };
-        self.pending_tmux_pane_visit = Some(PendingTmuxPaneVisit {
+        self.tmux.pending_pane_visit = Some(PendingTmuxPaneVisit {
             visit,
             switches_session,
             command_succeeded: None,
             location_observed: false,
         });
         if switches_session {
-            if !self.queue_tmux_session_switch_to(
+            if !self.tmux.queue_session_switch_to(
+                &mut self.view_stack,
                 pane.connection_id,
                 session_id,
                 Vec::new(),
                 Some(visit),
+                self.log_enabled,
             ) {
-                self.pending_tmux_pane_visit = None;
+                self.tmux.pending_pane_visit = None;
                 return self.pending_tmux_pane_unavailable(sr, term_out);
             }
         } else {
-            self.pending_tmux_commands.push_back(visit.command());
+            self.tmux.pending_commands.push_back(visit.command());
         }
         Ok(())
     }
 
-    fn tmux_pane_destination_exists(&self, destination: TmuxPaneDestination) -> bool {
-        let pane = destination.pane;
-        self.tmux_gateway_path_is_reachable(pane.connection_id)
-            && self
-                .view_stack
-                .tmux_connection(pane.connection_id)
-                .is_some_and(|view| {
-                    view.pane_identity(pane.pane_id) == Some(pane)
-                        && view.pane_portal_target(pane.pane_id).is_none()
-                })
-            && self
-                .tmux_connections
-                .get(&pane.connection_id)
-                .is_some_and(|connection| {
-                    let topology = &connection.topology;
-                    topology
-                        .pane(pane.pane_id)
-                        .is_some_and(|pane| pane.window_id == destination.window_id)
-                        && window_link_in_session(
-                            topology,
-                            destination.session_id,
-                            destination.window_id,
-                        )
-                        .is_some()
-                })
-    }
-
-    pub(super) fn pending_tmux_pane_visit_is_current(&mut self, visit: TmuxPaneVisit) -> bool {
-        self.pending_tmux_pane_visit
-            .as_ref()
-            .is_some_and(|pending| pending.visit == visit)
-            && self.view_stack.logical_active_view_id() == visit.chooser
-            && self.tmux_pane_destination_exists(visit.destination)
-    }
-
     pub(super) fn can_send_tmux_pane_visit(&mut self, visit: TmuxPaneVisit) -> bool {
-        if !self.pending_tmux_pane_visit_is_current(visit) {
+        if !self
+            .tmux
+            .pending_pane_visit_is_current(&mut self.view_stack, visit)
+        {
             return false;
         }
         let destination = visit.destination;
         let connection_id = destination.pane.connection_id;
-        let Some(connection) = self.tmux_connections.get(&connection_id) else {
+        let Some(connection) = self.tmux.connections.get(&connection_id) else {
             return false;
         };
         if connection.topology.attached_session() == Some(destination.session_id) {
@@ -263,14 +242,16 @@ impl App {
         }
         // A queued same-session visit must never become an unplanned session
         // switch. Recheck carrier links immediately before routing the bytes.
-        self.pending_tmux_session_switches
+        self.tmux
+            .pending_session_switches
             .get(&connection_id)
             .is_some_and(|pending| pending.pane_visit == Some(visit))
             && connection
                 .topology
                 .session(destination.session_id)
                 .is_some_and(|session| {
-                    self.live_tmux_gateway_windows(connection_id)
+                    self.tmux
+                        .live_gateway_windows(connection_id)
                         .iter()
                         .all(|window| session.windows.values().any(|id| id == window))
                 })
@@ -279,11 +260,12 @@ impl App {
     pub(super) fn reject_unsent_tmux_pane_visit(&mut self, visit: TmuxPaneVisit) {
         let connection_id = visit.destination.pane.connection_id;
         if self
-            .pending_tmux_session_switches
+            .tmux
+            .pending_session_switches
             .get(&connection_id)
             .is_some_and(|pending| pending.pane_visit == Some(visit))
         {
-            self.cancel_planned_tmux_session_switch(connection_id);
+            self.tmux.cancel_planned_session_switch(connection_id);
         }
         self.record_pending_tmux_pane_visit_reply(visit, false);
     }
@@ -293,7 +275,7 @@ impl App {
         visit: TmuxPaneVisit,
         success: bool,
     ) {
-        let Some(pending) = &mut self.pending_tmux_pane_visit else {
+        let Some(pending) = &mut self.tmux.pending_pane_visit else {
             return;
         };
         if pending.visit != visit {
@@ -303,7 +285,8 @@ impl App {
         if success && !self.tmux_pane_visit_location_matches(visit.destination) {
             // Notifications can follow the command reply or be unavailable.
             // Request a generation newer than the reply to settle either case.
-            self.queue_tmux_inventory(visit.destination.pane.connection_id);
+            self.tmux
+                .queue_inventory(visit.destination.pane.connection_id);
         }
     }
 
@@ -318,7 +301,8 @@ impl App {
     }
 
     fn tmux_pane_is_selected(&self, destination: TmuxPaneDestination) -> bool {
-        self.tmux_connections
+        self.tmux
+            .connections
             .get(&destination.pane.connection_id)
             .is_some_and(|connection| {
                 let topology = &connection.topology;
@@ -337,7 +321,7 @@ impl App {
         inventory_finished_for: Option<u64>,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        let Some(pending) = &self.pending_tmux_pane_visit else {
+        let Some(pending) = &self.tmux.pending_pane_visit else {
             return Ok(());
         };
         let PendingTmuxPaneVisit {
@@ -348,32 +332,35 @@ impl App {
         } = *pending;
         let connection_id = visit.destination.pane.connection_id;
         if self.view_stack.logical_active_view_id() != visit.chooser {
-            self.pending_tmux_pane_visit = None;
+            self.tmux.pending_pane_visit = None;
             return Ok(());
         }
-        if !self.tmux_pane_destination_exists(visit.destination)
+        if !self
+            .tmux
+            .pane_destination_exists(&self.view_stack, visit.destination)
             || command_succeeded == Some(false)
             || (switches_session
                 && command_succeeded.is_none()
                 && !self
-                    .pending_tmux_session_switches
+                    .tmux
+                    .pending_session_switches
                     .contains_key(&connection_id))
         {
-            self.pending_tmux_pane_visit = None;
+            self.tmux.pending_pane_visit = None;
             return self.pending_tmux_pane_unavailable(sr, term_out);
         }
         if command_succeeded != Some(true) {
             return Ok(());
         }
         let selected = self.tmux_pane_is_selected(visit.destination);
-        if selected && let Some(pending) = &mut self.pending_tmux_pane_visit {
+        if selected && let Some(pending) = &mut self.tmux.pending_pane_visit {
             pending.location_observed = true;
         }
         if !selected || !self.tmux_pane_is_active_in_layout(visit.destination) {
             // Once the target was selected, later focus elsewhere supersedes
             // this visit even while its first pane captures are outstanding.
             if (!selected && location_observed) || inventory_finished_for == Some(connection_id) {
-                self.pending_tmux_pane_visit = None;
+                self.tmux.pending_pane_visit = None;
                 return self.pending_tmux_pane_unavailable(sr, term_out);
             }
             return Ok(());
@@ -385,7 +372,7 @@ impl App {
         {
             return Ok(());
         }
-        self.pending_tmux_pane_visit = None;
+        self.tmux.pending_pane_visit = None;
         self.present_tmux_connection(connection_id, sr, term_out)?;
         Ok(())
     }
@@ -421,7 +408,7 @@ fn pending_pane_window_link(
         })
 }
 
-fn window_link_in_session(
+pub(super) fn window_link_in_session(
     topology: &TmuxTopology,
     session_id: SessionId,
     window_id: WindowId,

@@ -1,23 +1,6 @@
 use super::*;
 
-#[derive(Clone, Copy)]
-struct TmuxGatewayHop {
-    parent_connection_id: u64,
-    window_id: crate::tmux_model::WindowId,
-    pane_id: crate::tmux_model::PaneId,
-}
-
 impl App {
-    pub(super) fn cancel_confirmation_for_connections(&mut self, connections: &[u64]) {
-        if self
-            .pending_confirmation
-            .as_ref()
-            .is_some_and(|confirmation| connections.contains(&confirmation.connection_id()))
-        {
-            self.pending_confirmation = None;
-        }
-    }
-
     /// Requests lifecycle control for the currently selected tmux connection.
     /// Graceful teardown is ordered by the connection hierarchy. Abandoning a
     /// transport is staged behind the normal confirmation popup.
@@ -28,8 +11,9 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<bool> {
         let Some(connection_id) = self
-            .active_tmux_connection
-            .filter(|connection_id| self.tmux_connections.contains_key(connection_id))
+            .tmux
+            .active_connection
+            .filter(|connection_id| self.tmux.connections.contains_key(connection_id))
         else {
             return Ok(false);
         };
@@ -44,7 +28,7 @@ impl App {
         action: crate::tmux_lifecycle::GatewayControlAction,
         term_out: &mut dyn Write,
     ) -> Result<bool> {
-        if !self.tmux_connections.contains_key(&connection_id) {
+        if !self.tmux.connections.contains_key(&connection_id) {
             return Ok(false);
         }
 
@@ -57,11 +41,13 @@ impl App {
         // must address the connection which is actually stuck, not merely the
         // ancestor row from which the cascade was started.
         let connection_id = self
+            .tmux
             .pending_graceful_teardown
             .as_ref()
             .and_then(|pending| pending.awaiting)
             .filter(|awaiting| {
-                self.tmux_hierarchy
+                self.tmux
+                    .hierarchy
                     .teardown_order(connection_id)
                     .contains(awaiting)
             })
@@ -76,7 +62,7 @@ impl App {
             ),
             crate::tmux_lifecycle::GatewayControlAction::GracefulDetach => unreachable!(),
         };
-        self.pending_confirmation =
+        self.tmux.pending_confirmation =
             Some(PendingConfirmation::Gateway(PendingGatewayConfirmation {
                 connection_id,
                 action,
@@ -89,12 +75,12 @@ impl App {
         &mut self,
         confirmation: PendingGatewayConfirmation,
     ) -> Result<bool> {
-        if !self.tmux_hierarchy.contains(confirmation.connection_id) {
+        if !self.tmux.hierarchy.contains(confirmation.connection_id) {
             return Ok(false);
         }
-        self.pending_graceful_teardown = None;
+        self.tmux.pending_graceful_teardown = None;
         self.queue_gateway_transport_input(confirmation.connection_id, confirmation.action)?;
-        self.pending_force_abandon = Some(PendingForceAbandon {
+        self.tmux.pending_force_abandon = Some(PendingForceAbandon {
             connection_id: confirmation.connection_id,
             deadline_ms: self
                 .clock
@@ -114,9 +100,9 @@ impl App {
         sr: &mut ScreenReader,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        let remaining = self.tmux_hierarchy.teardown_order(connection_id).into();
-        self.pending_force_abandon = None;
-        self.pending_graceful_teardown = Some(PendingGracefulTeardown {
+        let remaining = self.tmux.hierarchy.teardown_order(connection_id).into();
+        self.tmux.pending_force_abandon = None;
+        self.tmux.pending_graceful_teardown = Some(PendingGracefulTeardown {
             remaining,
             awaiting: None,
             awaiting_deadline_ms: None,
@@ -132,10 +118,10 @@ impl App {
         sr: &mut ScreenReader,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        self.pending_force_abandon = None;
-        self.pending_confirmation = None;
-        self.pending_graceful_teardown = Some(PendingGracefulTeardown {
-            remaining: self.tmux_hierarchy.all_teardown_order().into(),
+        self.tmux.pending_force_abandon = None;
+        self.tmux.pending_confirmation = None;
+        self.tmux.pending_graceful_teardown = Some(PendingGracefulTeardown {
+            remaining: self.tmux.hierarchy.all_teardown_order().into(),
             awaiting: None,
             awaiting_deadline_ms: None,
             mode: GracefulTeardownMode::Shutdown,
@@ -146,7 +132,8 @@ impl App {
     /// Whether process shutdown still has a graceful tmux attempt in flight.
     #[must_use]
     pub fn tmux_shutdown_pending(&self) -> bool {
-        self.pending_graceful_teardown
+        self.tmux
+            .pending_graceful_teardown
             .as_ref()
             .is_some_and(|pending| pending.mode == GracefulTeardownMode::Shutdown)
     }
@@ -155,6 +142,7 @@ impl App {
     #[must_use]
     pub fn tmux_shutdown_timeout(&self) -> Option<time::Duration> {
         let deadline_ms = self
+            .tmux
             .pending_graceful_teardown
             .as_ref()
             .filter(|pending| pending.mode == GracefulTeardownMode::Shutdown)?
@@ -177,14 +165,19 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         self.advance_graceful_tmux_teardown(sr, term_out)?;
-        if let Some(connection_id) = self.tmux_gateway.active_connection() {
+        if let Some(connection_id) = self.tmux.gateway.active_connection() {
             self.drain_tmux_commands_for(connection_id, pty_out)?;
         }
-        if let Some(pending) = self.pending_graceful_teardown.as_mut().filter(|pending| {
-            pending.mode == GracefulTeardownMode::Shutdown
-                && pending.awaiting.is_some()
-                && pending.awaiting_deadline_ms.is_none()
-        }) {
+        if let Some(pending) = self
+            .tmux
+            .pending_graceful_teardown
+            .as_mut()
+            .filter(|pending| {
+                pending.mode == GracefulTeardownMode::Shutdown
+                    && pending.awaiting.is_some()
+                    && pending.awaiting_deadline_ms.is_none()
+            })
+        {
             pending.awaiting_deadline_ms = Some(
                 self.clock
                     .now_ms()
@@ -202,13 +195,15 @@ impl App {
         loop {
             let now_ms = self.clock.now_ms();
             let awaiting = self
+                .tmux
                 .pending_graceful_teardown
                 .as_ref()
                 .and_then(|pending| pending.awaiting);
             if let Some(connection_id) = awaiting
-                && self.tmux_hierarchy.contains(connection_id)
+                && self.tmux.hierarchy.contains(connection_id)
             {
                 let timed_out = self
+                    .tmux
                     .pending_graceful_teardown
                     .as_ref()
                     .and_then(|pending| pending.awaiting_deadline_ms)
@@ -220,32 +215,33 @@ impl App {
                     "tmux connection {connection_id} did not detach within {TMUX_SHUTDOWN_DETACH_TIMEOUT_MS} milliseconds; trying its ancestor"
                 ));
             }
-            if let Some(pending) = self.pending_graceful_teardown.as_mut() {
+            if let Some(pending) = self.tmux.pending_graceful_teardown.as_mut() {
                 pending.awaiting = None;
                 pending.awaiting_deadline_ms = None;
             }
 
             let next = loop {
-                let Some(pending) = self.pending_graceful_teardown.as_mut() else {
+                let Some(pending) = self.tmux.pending_graceful_teardown.as_mut() else {
                     return Ok(());
                 };
                 let Some(connection_id) = pending.remaining.pop_front() else {
-                    self.pending_graceful_teardown = None;
+                    self.tmux.pending_graceful_teardown = None;
                     self.log_event("completed graceful tmux connection teardown attempts");
                     return Ok(());
                 };
-                if self.tmux_hierarchy.contains(connection_id) {
+                if self.tmux.hierarchy.contains(connection_id) {
                     break connection_id;
                 }
             };
 
             let mode = self
+                .tmux
                 .pending_graceful_teardown
                 .as_ref()
                 .map(|pending| pending.mode)
                 .expect("graceful teardown exists while selecting its next connection");
             if self.queue_accessible_tmux_detach(next, sr, term_out)? {
-                if let Some(pending) = self.pending_graceful_teardown.as_mut() {
+                if let Some(pending) = self.tmux.pending_graceful_teardown.as_mut() {
                     pending.awaiting = Some(next);
                     pending.awaiting_deadline_ms = None;
                 }
@@ -256,7 +252,7 @@ impl App {
             }
 
             if mode == GracefulTeardownMode::Interactive {
-                self.pending_graceful_teardown = None;
+                self.tmux.pending_graceful_teardown = None;
                 return Ok(());
             }
             self.log_event(&format!(
@@ -275,14 +271,15 @@ impl App {
         // recovery work on the same control channel is obsolete. In
         // particular, a carrier resumed for a descendant must not put a pane
         // recapture ahead of its own eventual detach.
-        self.pending_tmux_commands
+        self.tmux
+            .pending_commands
             .retain(|command| command.connection_id != connection_id);
         // A nested control stream is carried as pane output by every ancestor.
         // The connection chooser can cover those panes long enough for tmux's
         // pause-after flow control to stop delivery. Resume the route from the
         // outside in so the child's `%exit` reaches Lector and the graceful
         // cascade can advance to its parent.
-        if !self.queue_tmux_gateway_path_resumes(connection_id) {
+        if !self.tmux.queue_gateway_path_resumes(connection_id) {
             return Ok(false);
         }
 
@@ -294,7 +291,7 @@ impl App {
         // it back through the user-command guard, which quite deliberately
         // rejects a raw detach while descendants are still registered (the
         // shutdown timeout path may be moving on from an unresponsive child).
-        self.pending_tmux_commands.push_back(PendingTmuxCommand {
+        self.tmux.pending_commands.push_back(PendingTmuxCommand {
             connection_id,
             bytes: b"detach-client\n".to_vec(),
             expected_replies: vec![ExpectedTmuxReply::UserCommand {
@@ -304,227 +301,6 @@ impl App {
             kind: PendingTmuxCommandKind::Ordinary,
         });
         Ok(true)
-    }
-
-    fn tmux_gateway_path(&self, connection_id: u64) -> Option<Vec<TmuxGatewayHop>> {
-        let mut gateway_path = Vec::new();
-        let mut routed_connection_id = connection_id;
-        for _ in 0..=64 {
-            match self.tmux_hierarchy.origin(routed_connection_id) {
-                Some(GatewayOrigin::Direct) => break,
-                Some(GatewayOrigin::Pane {
-                    parent_connection_id,
-                    session_id: _,
-                    window_id,
-                    pane_id,
-                }) => {
-                    gateway_path.push(TmuxGatewayHop {
-                        parent_connection_id,
-                        window_id: crate::tmux_model::WindowId(window_id),
-                        pane_id: crate::tmux_model::PaneId(pane_id),
-                    });
-                    routed_connection_id = parent_connection_id;
-                }
-                None => return None,
-            }
-        }
-        gateway_path.reverse();
-        Some(gateway_path)
-    }
-
-    /// Every pane which transports a live nested control connection must stay
-    /// flowing, even when that connection is not selected. Pane snapshots can
-    /// recover ordinary terminal output after `pause-after`; they cannot
-    /// reconstruct bytes lost from a nested tmux control protocol stream.
-    pub(super) fn live_tmux_gateway_carriers(&self) -> Vec<(u64, crate::tmux_model::PaneId)> {
-        self.tmux_connections
-            .keys()
-            .filter_map(|&id| match self.tmux_hierarchy.origin(id) {
-                Some(GatewayOrigin::Pane {
-                    parent_connection_id,
-                    pane_id,
-                    ..
-                }) => Some((parent_connection_id, crate::tmux_model::PaneId(pane_id))),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub(super) fn is_live_tmux_gateway_carrier(
-        &self,
-        parent_connection_id: u64,
-        pane_id: crate::tmux_model::PaneId,
-    ) -> bool {
-        self.tmux_connections.keys().any(|&id| {
-            matches!(
-                self.tmux_hierarchy.origin(id),
-                Some(GatewayOrigin::Pane {
-                    parent_connection_id: candidate_parent,
-                    pane_id: candidate_pane,
-                    ..
-                }) if candidate_parent == parent_connection_id && candidate_pane == pane_id.0
-            )
-        })
-    }
-
-    pub(super) fn live_tmux_gateway_windows(
-        &self,
-        parent_connection_id: u64,
-    ) -> BTreeSet<crate::tmux_model::WindowId> {
-        self.tmux_connections
-            .keys()
-            .filter_map(|&id| match self.tmux_hierarchy.origin(id) {
-                Some(GatewayOrigin::Pane {
-                    parent_connection_id: candidate_parent,
-                    window_id,
-                    ..
-                }) if candidate_parent == parent_connection_id => {
-                    Some(crate::tmux_model::WindowId(window_id))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub(super) fn classify_tmux_session_change(
-        &self,
-        connection_id: u64,
-        command: &str,
-    ) -> TmuxSessionChange {
-        if self.live_tmux_gateway_windows(connection_id).is_empty() {
-            return TmuxSessionChange::NotApplicable;
-        }
-        let words = command
-            .split_ascii_whitespace()
-            .map(|word| word.trim_matches(['\'', '"']))
-            .collect::<Vec<_>>();
-        let Some(program) = words.first().copied() else {
-            return TmuxSessionChange::NotApplicable;
-        };
-        if matches!(program, "detach-client" | "detach") {
-            return if words.len() == 1 {
-                TmuxSessionChange::Detach
-            } else {
-                TmuxSessionChange::Unsafe
-            };
-        }
-        if matches!(program, "attach-session" | "attach")
-            || matches!(program, "new-session" | "new") && !words.contains(&"-d")
-        {
-            return TmuxSessionChange::Unsafe;
-        }
-        if !matches!(program, "switch-client" | "switchc") {
-            // tmux bindings may contain command lists. We only rewrite a
-            // single, completely understood switch below; a later session
-            // command in a compound list must not bypass the carrier gate.
-            return if command
-                .split(';')
-                .skip(1)
-                .filter_map(|segment| segment.split_ascii_whitespace().next())
-                .map(|word| word.trim_matches(['\'', '"', '\\']))
-                .any(|word| {
-                    matches!(
-                        word,
-                        "switch-client"
-                            | "switchc"
-                            | "attach-session"
-                            | "attach"
-                            | "detach-client"
-                            | "detach"
-                            | "new-session"
-                            | "new"
-                    )
-                }) {
-                TmuxSessionChange::Unsafe
-            } else {
-                TmuxSessionChange::NotApplicable
-            };
-        }
-        if words
-            .iter()
-            .any(|word| *word == "-T" || word.starts_with("-T"))
-            && !words
-                .iter()
-                .any(|word| *word == "-t" || word.starts_with("-t"))
-        {
-            return TmuxSessionChange::NotApplicable;
-        }
-        let Some(connection) = self.tmux_connections.get(&connection_id) else {
-            return TmuxSessionChange::Unsafe;
-        };
-        let current = connection.topology.attached_session();
-        let by_name = || {
-            let mut sessions = connection.topology.sessions().values().collect::<Vec<_>>();
-            sessions.sort_by(|left, right| {
-                left.name
-                    .cmp(&right.name)
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-            sessions
-        };
-        if words.as_slice() == [program, "-n"] {
-            let sessions = by_name();
-            let Some(position) = sessions
-                .iter()
-                .position(|session| Some(session.id) == current)
-            else {
-                return TmuxSessionChange::Unsafe;
-            };
-            return sessions
-                .get((position + 1) % sessions.len())
-                .map_or(TmuxSessionChange::Unsafe, |session| {
-                    TmuxSessionChange::Target(session.id)
-                });
-        }
-        if words.as_slice() == [program, "-p"] {
-            let sessions = by_name();
-            let Some(position) = sessions
-                .iter()
-                .position(|session| Some(session.id) == current)
-            else {
-                return TmuxSessionChange::Unsafe;
-            };
-            let previous = position.checked_sub(1).unwrap_or(sessions.len() - 1);
-            return TmuxSessionChange::Target(sessions[previous].id);
-        }
-        if words.contains(&"-l") {
-            return TmuxSessionChange::Unsafe;
-        }
-        let simple_target = words.len() == 3 && words[1] == "-t"
-            || words.len() == 2 && words[1].starts_with("-t") && words[1].len() > 2;
-        if !simple_target {
-            return TmuxSessionChange::Unsafe;
-        }
-        let target = words.iter().enumerate().find_map(|(index, word)| {
-            if *word == "-t" {
-                words.get(index + 1).copied()
-            } else {
-                word.strip_prefix("-t").filter(|target| !target.is_empty())
-            }
-        });
-        let Some(target) = target else {
-            return TmuxSessionChange::Unsafe;
-        };
-        let target = target.trim_prefix('=');
-        if let Some(id) = target
-            .strip_prefix('$')
-            .and_then(|id| id.parse::<u64>().ok())
-            .map(crate::tmux_model::SessionId)
-            .filter(|id| connection.topology.session(*id).is_some())
-        {
-            return TmuxSessionChange::Target(id);
-        }
-        let exact = connection
-            .topology
-            .sessions()
-            .values()
-            .filter(|session| session.name == target)
-            .map(|session| session.id)
-            .collect::<Vec<_>>();
-        match exact.as_slice() {
-            [session_id] => TmuxSessionChange::Target(*session_id),
-            _ => TmuxSessionChange::Unsafe,
-        }
     }
 
     /// Queue a client session change only after every live nested carrier
@@ -537,820 +313,28 @@ impl App {
         destination_session_id: crate::tmux_model::SessionId,
         following_commands: Vec<String>,
     ) -> bool {
-        self.queue_tmux_session_switch_to(
+        self.tmux.queue_session_switch_to(
+            &mut self.view_stack,
             connection_id,
             destination_session_id,
             following_commands,
             None,
+            self.log_enabled,
         )
-    }
-
-    pub(super) fn queue_tmux_session_switch_to(
-        &mut self,
-        connection_id: u64,
-        destination_session_id: crate::tmux_model::SessionId,
-        following_commands: Vec<String>,
-        pane_visit: Option<TmuxPaneVisit>,
-    ) -> bool {
-        let destination_exists =
-            self.tmux_connections
-                .get(&connection_id)
-                .is_some_and(|connection| {
-                    connection
-                        .topology
-                        .session(destination_session_id)
-                        .is_some()
-                });
-        if !destination_exists
-            || self
-                .pending_tmux_session_switches
-                .contains_key(&connection_id)
-            || self
-                .tmux_carrier_leases
-                .values()
-                .any(|lease| lease.parent_connection_id == connection_id && !lease.verified)
-        {
-            return false;
-        }
-        self.pending_tmux_session_switches.insert(
-            connection_id,
-            PendingTmuxSessionSwitch {
-                destination_session_id,
-                following_commands,
-                pane_visit,
-                rejected_indices: BTreeSet::new(),
-                stage: TmuxSessionSwitchStage::Planning,
-            },
-        );
-        self.advance_tmux_session_switch(connection_id)
-    }
-
-    fn advance_tmux_session_switch(&mut self, connection_id: u64) -> bool {
-        let Some(pending) = self.pending_tmux_session_switches.get(&connection_id) else {
-            return false;
-        };
-        if pending.stage != TmuxSessionSwitchStage::Planning {
-            return true;
-        }
-        let destination_session_id = pending.destination_session_id;
-        let pane_visit = pending.pane_visit;
-        if let Some(visit) = pane_visit
-            && !self.pending_tmux_pane_visit_is_current(visit)
-        {
-            self.cancel_planned_tmux_session_switch(connection_id);
-            return false;
-        }
-        let carrier_windows = self.live_tmux_gateway_windows(connection_id);
-        let Some(connection) = self.tmux_connections.get(&connection_id) else {
-            self.pending_tmux_session_switches.remove(&connection_id);
-            return false;
-        };
-        let Some(destination) = connection.topology.session(destination_session_id) else {
-            self.pending_tmux_session_switches.remove(&connection_id);
-            return false;
-        };
-
-        if let Some(window_id) = carrier_windows.iter().copied().find(|window_id| {
-            !destination
-                .windows
-                .values()
-                .any(|candidate| candidate == window_id)
-        }) {
-            let pending = self
-                .pending_tmux_session_switches
-                .get(&connection_id)
-                .expect("session switch remains pending while choosing carrier index");
-            let leased_indices = self
-                .tmux_carrier_leases
-                .values()
-                .filter(|lease| {
-                    lease.parent_connection_id == connection_id
-                        && lease.session_id == destination_session_id
-                })
-                .map(|lease| lease.index)
-                .collect::<BTreeSet<_>>();
-            let candidate = (TMUX_CARRIER_INDEX_BASE..=TMUX_CARRIER_INDEX_LIMIT).find(|index| {
-                !destination.windows.contains_key(index)
-                    && !leased_indices.contains(index)
-                    && !pending.rejected_indices.contains(index)
-            });
-            let Some(index) = candidate else {
-                self.log_event(&format!(
-                    "tmux carrier index band exhausted connection={connection_id} session=${}",
-                    destination_session_id.0
-                ));
-                self.pending_tmux_session_switches.remove(&connection_id);
-                return false;
-            };
-            self.pending_tmux_session_switches
-                .get_mut(&connection_id)
-                .expect("session switch remains pending while linking carrier")
-                .stage = TmuxSessionSwitchStage::Creating { window_id, index };
-            self.pending_tmux_commands.push_back(PendingTmuxCommand {
-                connection_id,
-                bytes: format!(
-                    "link-window -d -s @{} -t ${}:{}\n",
-                    window_id.0, destination_session_id.0, index
-                )
-                .into_bytes(),
-                expected_replies: vec![ExpectedTmuxReply::CarrierLeaseCreate {
-                    session_id: destination_session_id,
-                    window_id,
-                    index,
-                }],
-                kind: PendingTmuxCommandKind::Ordinary,
-            });
-            return true;
-        }
-
-        let source_session_id = connection.topology.attached_session();
-        if source_session_id == Some(destination_session_id) && pane_visit.is_none() {
-            self.finish_tmux_session_switch(connection_id);
-            return true;
-        }
-        self.pending_tmux_session_switches
-            .get_mut(&connection_id)
-            .expect("session switch remains pending before switch-client")
-            .stage = TmuxSessionSwitchStage::Switching {
-            source_session_id,
-            command_succeeded: false,
-            notification_observed: source_session_id == Some(destination_session_id),
-        };
-        if let Some(visit) = pane_visit {
-            self.pending_tmux_commands.push_back(visit.command());
-            return true;
-        }
-        self.pending_tmux_commands.push_back(PendingTmuxCommand {
-            connection_id,
-            bytes: format!("switch-client -t ${}\n", destination_session_id.0).into_bytes(),
-            expected_replies: vec![ExpectedTmuxReply::CarrierSessionSwitch {
-                session_id: destination_session_id,
-            }],
-            kind: PendingTmuxCommandKind::Ordinary,
-        });
-        true
-    }
-
-    pub(super) fn cancel_planned_tmux_session_switch(&mut self, connection_id: u64) {
-        self.pending_tmux_session_switches.remove(&connection_id);
-        if let Some(session_id) = self
-            .tmux_connections
-            .get(&connection_id)
-            .and_then(|connection| connection.topology.attached_session())
-        {
-            self.queue_obsolete_tmux_carrier_unlinks(connection_id, session_id);
-        }
-    }
-
-    fn finish_tmux_session_switch(&mut self, connection_id: u64) {
-        let Some(pending) = self.pending_tmux_session_switches.remove(&connection_id) else {
-            return;
-        };
-        for command in pending.following_commands {
-            self.pending_tmux_commands.push_back(PendingTmuxCommand {
-                connection_id,
-                bytes: format!("{command}\n").into_bytes(),
-                expected_replies: vec![ExpectedTmuxReply::Ignored],
-                kind: PendingTmuxCommandKind::Ordinary,
-            });
-        }
-        self.queue_obsolete_tmux_carrier_unlinks(connection_id, pending.destination_session_id);
-    }
-
-    pub(super) fn queue_obsolete_tmux_carrier_unlinks(
-        &mut self,
-        parent_connection_id: u64,
-        retained_session_id: crate::tmux_model::SessionId,
-    ) {
-        let live_windows = self.live_tmux_gateway_windows(parent_connection_id);
-        let obsolete = self
-            .tmux_carrier_leases
-            .values()
-            .copied()
-            .filter(|lease| {
-                lease.parent_connection_id == parent_connection_id
-                    && (lease.session_id != retained_session_id
-                        || !live_windows.contains(&lease.window_id))
-            })
-            .collect::<Vec<_>>();
-        for lease in obsolete {
-            self.queue_tmux_carrier_unlink(lease);
-        }
-    }
-
-    fn queue_tmux_carrier_unlink(&mut self, lease: TmuxCarrierLease) {
-        self.pending_tmux_commands.push_back(PendingTmuxCommand {
-            connection_id: lease.parent_connection_id,
-            // The format guard makes cleanup conditional on the target index
-            // still naming the exact window Lector linked. A user replacement
-            // at the same index is never unlinked.
-            bytes: format!(
-                "if-shell -F -t '${}:{}' '#{{==:#{{window_id}},@{}}}' 'unlink-window -t ${}:{}'\n",
-                lease.session_id.0, lease.index, lease.window_id.0, lease.session_id.0, lease.index
-            )
-            .into_bytes(),
-            expected_replies: vec![ExpectedTmuxReply::CarrierLeaseUnlink {
-                session_id: lease.session_id,
-                window_id: lease.window_id,
-                index: lease.index,
-            }],
-            kind: PendingTmuxCommandKind::Ordinary,
-        });
-    }
-
-    pub(super) fn handle_tmux_carrier_lease_create_reply(
-        &mut self,
-        connection_id: u64,
-        session_id: crate::tmux_model::SessionId,
-        window_id: crate::tmux_model::WindowId,
-        index: u32,
-        success: bool,
-    ) {
-        let expected_stage = TmuxSessionSwitchStage::Creating { window_id, index };
-        let Some(pending) = self.pending_tmux_session_switches.get_mut(&connection_id) else {
-            return;
-        };
-        if pending.destination_session_id != session_id || pending.stage != expected_stage {
-            return;
-        }
-        if !success {
-            pending.rejected_indices.insert(index);
-            pending.stage = TmuxSessionSwitchStage::Planning;
-            self.advance_tmux_session_switch(connection_id);
-            return;
-        }
-
-        let lease = TmuxCarrierLease {
-            parent_connection_id: connection_id,
-            session_id,
-            window_id,
-            index,
-            verified: false,
-        };
-        self.tmux_carrier_leases
-            .insert((connection_id, session_id, window_id), lease);
-        self.pending_tmux_session_switches
-            .get_mut(&connection_id)
-            .expect("carrier session switch remains pending after link success")
-            .stage = TmuxSessionSwitchStage::Verifying { window_id, index };
-        self.pending_tmux_commands.push_back(PendingTmuxCommand {
-            connection_id,
-            bytes: format!(
-                "list-windows -t ${} -F 'L\t#{{window_id}}\t#{{window_index}}'\n",
-                session_id.0
-            )
-            .into_bytes(),
-            expected_replies: vec![ExpectedTmuxReply::CarrierLeaseVerify {
-                session_id,
-                window_id,
-                index,
-            }],
-            kind: PendingTmuxCommandKind::Ordinary,
-        });
-    }
-
-    pub(super) fn handle_tmux_carrier_lease_verify_reply(
-        &mut self,
-        connection_id: u64,
-        session_id: crate::tmux_model::SessionId,
-        window_id: crate::tmux_model::WindowId,
-        index: u32,
-        success: bool,
-        output: &[Vec<u8>],
-    ) {
-        let expected_stage = TmuxSessionSwitchStage::Verifying { window_id, index };
-        let stage_matches = self
-            .pending_tmux_session_switches
-            .get(&connection_id)
-            .is_some_and(|pending| {
-                pending.destination_session_id == session_id && pending.stage == expected_stage
-            });
-        if !stage_matches {
-            return;
-        }
-        let expected = format!("L\t@{}\t{}", window_id.0, index);
-        let verified = success
-            && output
-                .iter()
-                .any(|line| line.as_slice() == expected.as_bytes());
-        let key = (connection_id, session_id, window_id);
-        if !verified {
-            self.log_event(&format!(
-                "tmux carrier verification failed connection={connection_id} session=${} window=@{} index={index}",
-                session_id.0, window_id.0
-            ));
-            self.pending_tmux_session_switches.remove(&connection_id);
-            if let Some(lease) = self.tmux_carrier_leases.get(&key).copied() {
-                self.queue_tmux_carrier_unlink(lease);
-            }
-            self.queue_tmux_inventory(connection_id);
-            return;
-        }
-        let topology_updated =
-            self.tmux_connections
-                .get_mut(&connection_id)
-                .is_some_and(|connection| {
-                    Arc::make_mut(&mut connection.topology)
-                        .mark_internal_window_link(session_id, index, window_id)
-                        .is_ok()
-                });
-        if !topology_updated {
-            self.pending_tmux_session_switches.remove(&connection_id);
-            if let Some(lease) = self.tmux_carrier_leases.get(&key).copied() {
-                self.queue_tmux_carrier_unlink(lease);
-            }
-            self.queue_tmux_inventory(connection_id);
-            return;
-        }
-        if let Some(lease) = self.tmux_carrier_leases.get_mut(&key) {
-            lease.verified = true;
-        }
-        self.pending_tmux_session_switches
-            .get_mut(&connection_id)
-            .expect("carrier session switch remains pending after verification")
-            .stage = TmuxSessionSwitchStage::Planning;
-        self.advance_tmux_session_switch(connection_id);
-    }
-
-    pub(super) fn handle_tmux_carrier_session_switch_reply(
-        &mut self,
-        connection_id: u64,
-        session_id: crate::tmux_model::SessionId,
-        success: bool,
-    ) {
-        let mut finish = false;
-        let mut failed_source = None;
-        let Some(pending) = self.pending_tmux_session_switches.get_mut(&connection_id) else {
-            return;
-        };
-        if pending.destination_session_id != session_id {
-            return;
-        }
-        let TmuxSessionSwitchStage::Switching {
-            source_session_id,
-            command_succeeded,
-            notification_observed,
-        } = &mut pending.stage
-        else {
-            return;
-        };
-        if success {
-            *command_succeeded = true;
-            finish = *notification_observed;
-        } else {
-            failed_source = *source_session_id;
-        }
-        if finish {
-            self.finish_tmux_session_switch(connection_id);
-        } else if let Some(source_session_id) = failed_source {
-            self.pending_tmux_session_switches.remove(&connection_id);
-            self.queue_obsolete_tmux_carrier_unlinks(connection_id, source_session_id);
-        } else if !success {
-            self.pending_tmux_session_switches.remove(&connection_id);
-        }
-    }
-
-    pub(super) fn observe_tmux_carrier_session_change(
-        &mut self,
-        connection_id: u64,
-        session_id: crate::tmux_model::SessionId,
-    ) {
-        let mut finish = false;
-        if let Some(pending) = self.pending_tmux_session_switches.get_mut(&connection_id)
-            && pending.destination_session_id == session_id
-            && let TmuxSessionSwitchStage::Switching {
-                command_succeeded,
-                notification_observed,
-                ..
-            } = &mut pending.stage
-        {
-            *notification_observed = true;
-            finish = *command_succeeded;
-        }
-        if finish {
-            self.finish_tmux_session_switch(connection_id);
-        }
-    }
-
-    pub(super) fn handle_tmux_carrier_unlink_reply(
-        &mut self,
-        connection_id: u64,
-        session_id: crate::tmux_model::SessionId,
-        window_id: crate::tmux_model::WindowId,
-        index: u32,
-        success: bool,
-    ) {
-        let key = (connection_id, session_id, window_id);
-        if !self
-            .tmux_carrier_leases
-            .get(&key)
-            .is_some_and(|lease| lease.index == index)
-        {
-            return;
-        }
-        if !success {
-            self.queue_tmux_inventory(connection_id);
-            return;
-        }
-        self.tmux_carrier_leases.remove(&key);
-        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
-            Arc::make_mut(&mut connection.topology)
-                .forget_internal_window_link(session_id, index, window_id);
-        }
-        self.rejected_tmux_carrier_indices.remove(&key);
-    }
-
-    /// Reconcile lease identity by stable @window ID after every complete
-    /// inventory. In particular, `renumber-windows on` may move a high carrier
-    /// winlink to a low index when some unrelated window closes. The window
-    /// and pane models remain the same; only the owned alias is moved back to
-    /// the reserved band.
-    pub(super) fn reconcile_tmux_carrier_leases(&mut self, connection_id: u64) {
-        let leases = self
-            .tmux_carrier_leases
-            .values()
-            .copied()
-            .filter(|lease| lease.parent_connection_id == connection_id)
-            .collect::<Vec<_>>();
-        let mut repair_attached_session = None;
-        for lease in leases {
-            let key = (connection_id, lease.session_id, lease.window_id);
-            let (actual_index, attached_session_id) = self
-                .tmux_connections
-                .get(&connection_id)
-                .map(|connection| {
-                    (
-                        connection
-                            .topology
-                            .session(lease.session_id)
-                            .and_then(|session| {
-                                session.windows.iter().find_map(|(index, window_id)| {
-                                    (*window_id == lease.window_id).then_some(*index)
-                                })
-                            }),
-                        connection.topology.attached_session(),
-                    )
-                })
-                .unwrap_or((None, None));
-            let Some(actual_index) = actual_index else {
-                self.tmux_carrier_leases.remove(&key);
-                self.rejected_tmux_carrier_indices.remove(&key);
-                if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
-                    && connection.topology.is_internal_window_link(
-                        lease.session_id,
-                        lease.index,
-                        lease.window_id,
-                    )
-                {
-                    Arc::make_mut(&mut connection.topology).forget_internal_window_link(
-                        lease.session_id,
-                        lease.index,
-                        lease.window_id,
-                    );
-                }
-                if attached_session_id == Some(lease.session_id) {
-                    repair_attached_session = Some(lease.session_id);
-                }
-                continue;
-            };
-
-            if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
-                && (actual_index != lease.index
-                    || !connection.topology.is_internal_window_link(
-                        lease.session_id,
-                        actual_index,
-                        lease.window_id,
-                    ))
-            {
-                let topology = Arc::make_mut(&mut connection.topology);
-                if actual_index != lease.index {
-                    topology.forget_internal_window_link(
-                        lease.session_id,
-                        lease.index,
-                        lease.window_id,
-                    );
-                }
-                let _ = topology.mark_internal_window_link(
-                    lease.session_id,
-                    actual_index,
-                    lease.window_id,
-                );
-            }
-            if let Some(current) = self.tmux_carrier_leases.get_mut(&key) {
-                current.index = actual_index;
-                // A complete inventory is an authoritative stable-ID
-                // verification even if an earlier move reply was lost or
-                // ambiguous.
-                current.verified = true;
-            }
-            if !(TMUX_CARRIER_INDEX_BASE..=TMUX_CARRIER_INDEX_LIMIT).contains(&actual_index)
-                && lease.verified
-                && !self
-                    .pending_tmux_session_switches
-                    .contains_key(&connection_id)
-            {
-                self.queue_tmux_carrier_relocation(connection_id, key, actual_index);
-            }
-        }
-        if let Some(session_id) = repair_attached_session
-            && !self
-                .pending_tmux_session_switches
-                .contains_key(&connection_id)
-        {
-            self.queue_tmux_session_switch(connection_id, session_id, Vec::new());
-        }
-    }
-
-    fn queue_tmux_carrier_relocation(
-        &mut self,
-        connection_id: u64,
-        key: (
-            u64,
-            crate::tmux_model::SessionId,
-            crate::tmux_model::WindowId,
-        ),
-        old_index: u32,
-    ) {
-        let (_, session_id, window_id) = key;
-        let Some(session) = self
-            .tmux_connections
-            .get(&connection_id)
-            .and_then(|connection| connection.topology.session(session_id))
-        else {
-            return;
-        };
-        let rejected = self
-            .rejected_tmux_carrier_indices
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        let Some(new_index) = (TMUX_CARRIER_INDEX_BASE..=TMUX_CARRIER_INDEX_LIMIT)
-            .find(|index| !session.windows.contains_key(index) && !rejected.contains(index))
-        else {
-            self.log_event(&format!(
-                "tmux carrier relocation band exhausted connection={connection_id} session=${} window=@{}",
-                session_id.0, window_id.0
-            ));
-            return;
-        };
-        if let Some(lease) = self.tmux_carrier_leases.get_mut(&key) {
-            lease.verified = false;
-        }
-        self.pending_tmux_commands.push_back(PendingTmuxCommand {
-            connection_id,
-            bytes: format!(
-                "if-shell -F -t '${}:{}' '#{{==:#{{window_id}},@{}}}' 'move-window -d -s ${}:{} -t ${}:{}'\n",
-                session_id.0,
-                old_index,
-                window_id.0,
-                session_id.0,
-                old_index,
-                session_id.0,
-                new_index
-            )
-            .into_bytes(),
-            expected_replies: vec![ExpectedTmuxReply::CarrierLeaseMove {
-                session_id,
-                window_id,
-                old_index,
-                new_index,
-            }],
-            kind: PendingTmuxCommandKind::Ordinary,
-        });
-    }
-
-    pub(super) fn handle_tmux_carrier_move_reply(
-        &mut self,
-        connection_id: u64,
-        session_id: crate::tmux_model::SessionId,
-        window_id: crate::tmux_model::WindowId,
-        old_index: u32,
-        new_index: u32,
-        success: bool,
-    ) {
-        let key = (connection_id, session_id, window_id);
-        if !success {
-            self.rejected_tmux_carrier_indices
-                .entry(key)
-                .or_default()
-                .insert(new_index);
-            if let Some(lease) = self.tmux_carrier_leases.get_mut(&key) {
-                lease.verified = true;
-            }
-            self.queue_tmux_inventory(connection_id);
-            return;
-        }
-        self.pending_tmux_commands.push_back(PendingTmuxCommand {
-            connection_id,
-            bytes: format!(
-                "list-windows -t ${} -F 'L\t#{{window_id}}\t#{{window_index}}'\n",
-                session_id.0
-            )
-            .into_bytes(),
-            expected_replies: vec![ExpectedTmuxReply::CarrierLeaseMoveVerify {
-                session_id,
-                window_id,
-                old_index,
-                new_index,
-            }],
-            kind: PendingTmuxCommandKind::Ordinary,
-        });
-    }
-
-    pub(super) fn handle_tmux_carrier_move_verify_reply(
-        &mut self,
-        connection_id: u64,
-        move_target: (
-            crate::tmux_model::SessionId,
-            crate::tmux_model::WindowId,
-            u32,
-            u32,
-        ),
-        success: bool,
-        output: &[Vec<u8>],
-    ) {
-        let (session_id, window_id, old_index, new_index) = move_target;
-        let key = (connection_id, session_id, window_id);
-        let expected = format!("L\t@{}\t{}", window_id.0, new_index);
-        if !success
-            || !output
-                .iter()
-                .any(|line| line.as_slice() == expected.as_bytes())
-        {
-            self.rejected_tmux_carrier_indices
-                .entry(key)
-                .or_default()
-                .insert(new_index);
-            self.queue_tmux_inventory(connection_id);
-            return;
-        }
-        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
-            let topology = Arc::make_mut(&mut connection.topology);
-            topology.forget_internal_window_link(session_id, old_index, window_id);
-            let _ = topology.mark_internal_window_link(session_id, new_index, window_id);
-        }
-        if let Some(lease) = self.tmux_carrier_leases.get_mut(&key) {
-            lease.index = new_index;
-            lease.verified = true;
-        }
-        self.rejected_tmux_carrier_indices.remove(&key);
     }
 
     /// Queue the transport route to a connection before restoring that
     /// connection's own last user-visible tmux location. Routing an inner
     /// connection through an ancestor must not replace the ancestor's memory.
     pub(super) fn queue_tmux_connection_activation(&mut self, connection_id: u64) -> bool {
-        if !self.remember_tmux_gateway_parent_locations(connection_id) {
+        if !self.tmux.remember_gateway_parent_locations(connection_id) {
             return false;
         }
-        if !self.queue_tmux_gateway_path_resumes(connection_id) {
+        if !self.tmux.queue_gateway_path_resumes(connection_id) {
             return false;
         }
-        self.queue_preferred_tmux_location(connection_id);
-        true
-    }
-
-    pub(super) fn remember_tmux_gateway_parent_locations(&mut self, connection_id: u64) -> bool {
-        let Some(gateway_path) = self.tmux_gateway_path(connection_id) else {
-            return false;
-        };
-        for hop in &gateway_path {
-            if let Some(connection) = self.tmux_connections.get_mut(&hop.parent_connection_id)
-                && connection.preferred_location.is_none()
-            {
-                connection.preferred_location = connection.topology.attached_location();
-            }
-        }
-        true
-    }
-
-    fn queue_preferred_tmux_location(&mut self, connection_id: u64) {
-        let plan = self
-            .tmux_connections
-            .get(&connection_id)
-            .and_then(|connection| {
-                let preferred = connection.preferred_location.as_ref()?;
-                let topology = &connection.topology;
-                let session = topology.session(preferred.session_id)?;
-                let window = topology.window(preferred.window_id)?;
-                if !session
-                    .windows
-                    .values()
-                    .any(|window_id| *window_id == preferred.window_id)
-                {
-                    return None;
-                }
-                if let Some(pane_id) = preferred.pane_id
-                    && topology
-                        .pane(pane_id)
-                        .is_none_or(|pane| pane.window_id != preferred.window_id)
-                {
-                    return None;
-                }
-
-                let mut commands = Vec::new();
-                if session.active_window != Some(preferred.window_id) {
-                    commands.push(format!("select-window -t @{}", preferred.window_id.0));
-                }
-                if let Some(pane_id) = preferred.pane_id
-                    && window.active_pane != Some(pane_id)
-                {
-                    commands.push(format!("select-pane -t %{}", pane_id.0));
-                }
-                Some((
-                    preferred.session_id,
-                    topology.attached_session() != Some(preferred.session_id),
-                    commands,
-                ))
-            })
-            .unwrap_or_else(|| (crate::tmux_model::SessionId(u64::MAX), false, Vec::new()));
-        let (session_id, switch_session, commands) = plan;
-        if switch_session {
-            self.queue_tmux_session_switch(connection_id, session_id, commands);
-            return;
-        }
-        for command in commands {
-            self.pending_tmux_commands.push_back(PendingTmuxCommand {
-                connection_id,
-                bytes: format!("{command}\n").into_bytes(),
-                expected_replies: vec![ExpectedTmuxReply::Ignored],
-                kind: PendingTmuxCommandKind::Ordinary,
-            });
-        }
-    }
-
-    pub(super) fn tmux_gateway_path_is_reachable(&self, connection_id: u64) -> bool {
-        self.tmux_gateway_path(connection_id).is_some_and(|path| {
-            path.iter().all(|hop| {
-                self.tmux_connections
-                    .get(&hop.parent_connection_id)
-                    .is_some_and(|parent| {
-                        let topology = &parent.topology;
-                        topology
-                            .attached_session()
-                            .and_then(|session_id| topology.session(session_id))
-                            .is_some_and(|session| {
-                                session.windows.values().any(|id| *id == hop.window_id)
-                            })
-                            && topology
-                                .pane(hop.pane_id)
-                                .is_some_and(|pane| pane.window_id == hop.window_id && !pane.dead)
-                    })
-            })
-        })
-    }
-
-    pub(super) fn queue_tmux_gateway_path_resumes(&mut self, connection_id: u64) -> bool {
-        let Some(gateway_path) = self
-            .tmux_gateway_path(connection_id)
-            .filter(|_| self.tmux_gateway_path_is_reachable(connection_id))
-        else {
-            return false;
-        };
-        for hop in &gateway_path {
-            let mut canceled_pause = false;
-            self.pending_tmux_commands.retain(|command| {
-                let is_unsent_pause = command.connection_id == hop.parent_connection_id
-                    && command.expected_replies.iter().any(|reply| {
-                        matches!(reply, ExpectedTmuxReply::PanePause(pane_id) if *pane_id == hop.pane_id)
-                    });
-                canceled_pause |= is_unsent_pause;
-                !is_unsent_pause
-            });
-            if canceled_pause
-                && let Some(flow) = self
-                    .tmux_connections
-                    .get_mut(&hop.parent_connection_id)
-                    .and_then(|connection| connection.pane_flow.get_mut(&hop.pane_id))
-            {
-                flow.pause_requested = false;
-            }
-        }
-        for hop in gateway_path {
-            let parent_connection_id = hop.parent_connection_id;
-            let pane_id = hop.pane_id;
-            let needs_continue = self
-                .tmux_connections
-                .get_mut(&parent_connection_id)
-                .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
-                .is_some_and(|flow| {
-                    let needs_continue =
-                        (flow.is_paused || flow.pause_requested) && !flow.resume_requested;
-                    if needs_continue {
-                        flow.resume_requested = true;
-                    }
-                    needs_continue
-                });
-            if !needs_continue {
-                continue;
-            }
-            self.pending_tmux_commands.push_back(PendingTmuxCommand {
-                connection_id: parent_connection_id,
-                bytes: crate::tmux_input::continue_pane_command(pane_id),
-                expected_replies: vec![ExpectedTmuxReply::PaneContinue(pane_id)],
-                kind: PendingTmuxCommandKind::Ordinary,
-            });
-        }
+        self.tmux
+            .queue_preferred_location(&mut self.view_stack, connection_id, self.log_enabled);
         true
     }
 
@@ -1362,9 +346,10 @@ impl App {
         let bytes = action
             .transport_bytes()
             .context("graceful detach is a tmux command, not transport input")?;
-        match self.tmux_hierarchy.origin(connection_id) {
+        match self.tmux.hierarchy.origin(connection_id) {
             Some(GatewayOrigin::Direct) => {
-                self.pending_direct_gateway_input
+                self.tmux
+                    .pending_direct_gateway_input
                     .push_back(PendingDirectGatewayInput {
                         connection_id,
                         bytes: bytes.to_vec(),
@@ -1375,7 +360,7 @@ impl App {
                 parent_connection_id,
                 pane_id,
                 ..
-            }) => self.queue_tmux_input(
+            }) => self.tmux.queue_input(
                 parent_connection_id,
                 crate::tmux_model::PaneId(pane_id),
                 bytes,
@@ -1384,20 +369,9 @@ impl App {
         }
     }
 
-    pub(super) fn tmux_connection_items(&self) -> Vec<views::TmuxConnectionItem> {
-        self.tmux_connections
-            .values()
-            .map(|connection| views::TmuxConnectionItem {
-                connection_id: connection.id,
-                label: connection.topology.label().to_owned(),
-                host: connection.topology.host().map(str::to_owned),
-            })
-            .collect()
-    }
-
     pub(super) fn sync_tmux_connection_chooser(&mut self) -> bool {
-        let items = self.tmux_connection_items();
-        let active_connection = self.active_tmux_connection;
+        let items = self.tmux.connection_items();
+        let active_connection = self.tmux.active_connection;
         let Some(chooser) = self.view_stack.active_tmux_connection_chooser_mut() else {
             return false;
         };
@@ -1414,7 +388,8 @@ impl App {
             .filter(|view| view.is_ready() && !view.is_showing_connection_portal())
             .map(|view| view.connection_id())?;
         let topology = self
-            .tmux_connections
+            .tmux
+            .connections
             .get(&connection_id)
             .filter(|connection| connection.has_inventory)?
             .topology
@@ -1427,11 +402,11 @@ impl App {
         sr: &mut ScreenReader,
         term_out: &mut dyn Write,
     ) -> Result<bool> {
-        if self.tmux_connections.is_empty() {
+        if self.tmux.connections.is_empty() {
             return Ok(false);
         }
-        if let Some(connection_id) = self.active_tmux_connection
-            && let Some(connection) = self.tmux_connections.get_mut(&connection_id)
+        if let Some(connection_id) = self.tmux.active_connection
+            && let Some(connection) = self.tmux.connections.get_mut(&connection_id)
         {
             connection.prefix_state = None;
         }
@@ -1439,8 +414,8 @@ impl App {
         let chooser = views::TmuxConnectionChooserView::new(
             rows,
             cols,
-            self.tmux_connection_items(),
-            self.active_tmux_connection,
+            self.tmux.connection_items(),
+            self.tmux.active_connection,
         );
         self.handle_view_action(sr, views::ViewAction::Push(Box::new(chooser)), term_out)?;
         Ok(true)
@@ -1478,7 +453,7 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let label = label.trim();
-        let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
+        let Some(connection) = self.tmux.connections.get_mut(&connection_id) else {
             self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
             self.emit_physical_bells(term_out, 1)?;
             return Ok(());
@@ -1535,7 +510,7 @@ impl App {
         let view_id = views::ViewController::model(&mut chooser).view_id();
         self.handle_view_action(sr, views::ViewAction::Push(Box::new(chooser)), term_out)?;
         for (kind, bytes) in queries {
-            self.pending_tmux_commands.push_back(PendingTmuxCommand {
+            self.tmux.pending_commands.push_back(PendingTmuxCommand {
                 connection_id,
                 bytes,
                 expected_replies: vec![ExpectedTmuxReply::TreeChooser { view_id, kind }],
@@ -1553,7 +528,8 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let Some(topology) = self
-            .tmux_connections
+            .tmux
+            .connections
             .get(&connection_id)
             .map(|connection| &connection.topology)
         else {
@@ -1637,7 +613,8 @@ impl App {
             return Ok(false);
         };
         let history = self
-            .tmux_connections
+            .tmux
+            .connections
             .get(&connection_id)
             .map(|connection| connection.command_history.clone())
             .unwrap_or_default();
@@ -1667,7 +644,8 @@ impl App {
         }
         if let views::TmuxChooserTarget::Session(session_id) = target {
             let exists = self
-                .tmux_connections
+                .tmux
+                .connections
                 .get(&connection_id)
                 .is_some_and(|connection| connection.topology.session(session_id).is_some());
             if !exists {
@@ -1682,7 +660,8 @@ impl App {
         }
         if let views::TmuxChooserTarget::WindowPane(window_id, pane_id) = target {
             let destination = self
-                .tmux_connections
+                .tmux
+                .connections
                 .get(&connection_id)
                 .and_then(|connection| {
                     let topology = &connection.topology;
@@ -1704,7 +683,7 @@ impl App {
                 "switch-client -E -t '${}:@{}.%{}'",
                 session_id.0, window_id.0, pane_id.0,
             );
-            self.pending_tmux_commands.push_back(PendingTmuxCommand {
+            self.tmux.pending_commands.push_back(PendingTmuxCommand {
                 connection_id,
                 bytes: format!("{description}\n").into_bytes(),
                 expected_replies: vec![ExpectedTmuxReply::UserCommand {
@@ -1716,7 +695,8 @@ impl App {
             return Ok(());
         }
         let command =
-            self.tmux_connections
+            self.tmux
+                .connections
                 .get(&connection_id)
                 .and_then(|connection| match target {
                     views::TmuxChooserTarget::Session(_)
@@ -1763,7 +743,7 @@ impl App {
         command: String,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        if !self.tmux_connections.contains_key(&connection_id) {
+        if !self.tmux.connections.contains_key(&connection_id) {
             self.emit_physical_bells(term_out, 1)?;
             return Ok(());
         }
@@ -1777,7 +757,7 @@ impl App {
             )?;
             return Ok(());
         }
-        if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
+        if let Some(connection) = self.tmux.connections.get_mut(&connection_id)
             && connection.command_history.last() != Some(&command)
         {
             connection.command_history.push(command.clone());
@@ -1787,7 +767,7 @@ impl App {
                 connection.command_history.drain(..excess);
             }
         }
-        let session_change = self.classify_tmux_session_change(connection_id, &command);
+        let session_change = self.tmux.classify_session_change(connection_id, &command);
         self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
         match session_change {
             TmuxSessionChange::Target(session_id) => {
@@ -1814,5 +794,58 @@ impl App {
                 self.queue_tmux_prompt_command(connection_id, &command)
             }
         }
+    }
+
+    pub(super) fn queue_tmux_user_command(
+        &mut self,
+        connection_id: u64,
+        command: &str,
+    ) -> Result<()> {
+        self.queue_tmux_command(connection_id, command, false)
+    }
+
+    pub(super) fn queue_tmux_prompt_command(
+        &mut self,
+        connection_id: u64,
+        command: &str,
+    ) -> Result<()> {
+        self.queue_tmux_command(connection_id, command, true)
+    }
+
+    fn queue_tmux_command(
+        &mut self,
+        connection_id: u64,
+        command: &str,
+        show_success: bool,
+    ) -> Result<()> {
+        let _ = crate::tmux_prefix::classify_binding(command)?;
+        match self.tmux.classify_session_change(connection_id, command) {
+            TmuxSessionChange::Target(session_id) => {
+                anyhow::ensure!(
+                    self.queue_tmux_session_switch(connection_id, session_id, Vec::new()),
+                    "tmux session switch is already in progress"
+                );
+                return Ok(());
+            }
+            TmuxSessionChange::Detach | TmuxSessionChange::Unsafe => {
+                anyhow::bail!(
+                    "tmux session-changing command must use Lector's nested-safe session or detach path"
+                );
+            }
+            TmuxSessionChange::NotApplicable => {}
+        }
+        let command = command.to_owned();
+        let mut bytes = command.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.tmux.pending_commands.push_back(PendingTmuxCommand {
+            connection_id,
+            bytes,
+            expected_replies: vec![ExpectedTmuxReply::UserCommand {
+                description: command,
+                show_success,
+            }],
+            kind: PendingTmuxCommandKind::Ordinary,
+        });
+        Ok(())
     }
 }

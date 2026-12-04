@@ -136,7 +136,7 @@ impl App {
             }
             views::ViewAction::PopupResponse(response) => {
                 let confirmed = response == views::PopupResponse::Confirmed;
-                match self.pending_confirmation.take() {
+                match self.tmux.pending_confirmation.take() {
                     Some(PendingConfirmation::Gateway(confirmation)) => {
                         self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
                         if confirmed && !self.accept_gateway_confirmation(confirmation)? {
@@ -149,7 +149,7 @@ impl App {
                         }
                     }
                     Some(PendingConfirmation::Command(confirmation)) => {
-                        let target_exists = self.tmux_confirmation_target_exists(&confirmation);
+                        let target_exists = self.tmux.confirmation_target_exists(&confirmation);
                         self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
                         if confirmed && target_exists {
                             self.queue_tmux_user_command(
@@ -220,7 +220,7 @@ impl App {
                 pane_id,
                 bytes,
             } => {
-                self.queue_tmux_input(connection_id, pane_id, &bytes)?;
+                self.tmux.queue_input(connection_id, pane_id, &bytes)?;
                 self.last_stdin_update = Some(self.clock.now_ms());
             }
             views::ViewAction::Redraw => {

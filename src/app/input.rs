@@ -860,7 +860,9 @@ impl App {
                 ForwardedInputTarget::TmuxPane {
                     connection_id,
                     pane_id,
-                } => self.queue_tmux_input(connection_id, pane_id, &release.bytes)?,
+                } => self
+                    .tmux
+                    .queue_input(connection_id, pane_id, &release.bytes)?,
             }
             self.last_stdin_update = Some(now_ms);
         }
