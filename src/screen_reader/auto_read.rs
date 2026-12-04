@@ -61,6 +61,217 @@ impl AutoReadBuffers {
     }
 }
 
+struct AutoReadBuffersGuard<'a> {
+    reader: &'a mut ScreenReader,
+    buffers: AutoReadBuffers,
+}
+
+impl<'a> AutoReadBuffersGuard<'a> {
+    fn new(reader: &'a mut ScreenReader) -> Self {
+        let buffers = std::mem::take(&mut reader.auto_read_buffers);
+        Self { reader, buffers }
+    }
+
+    fn parts(&mut self) -> (&mut ScreenReader, &mut AutoReadBuffers) {
+        (self.reader, &mut self.buffers)
+    }
+}
+
+impl Drop for AutoReadBuffersGuard<'_> {
+    fn drop(&mut self) {
+        self.reader.auto_read_buffers = std::mem::take(&mut self.buffers);
+    }
+}
+
+struct AutoReadContext {
+    prefer_cursor: bool,
+    cursor_moves: usize,
+    line_feed_boundaries: usize,
+    cursor_operations_after_last_line_feed: usize,
+    scrolled: bool,
+    structural_repaint: bool,
+    compare_document: bool,
+    prev_cursor: (u16, u16),
+    cursor: (u16, u16),
+    cursor_changed: bool,
+    cursor_shape_changed: bool,
+    columns: usize,
+}
+
+impl AutoReadContext {
+    fn new(
+        view: &View,
+        document_comparison: AccessibleDocumentComparison,
+        prefer_cursor: bool,
+    ) -> Self {
+        let update = view.accessibility_update_summary();
+        let scrolled = update.scroll_operations > 0;
+        // A history-only lineage gap does not invalidate fixed visible-grid
+        // coordinates. It merely makes the retained-document comparison
+        // unavailable, so fall back to an explicit visible-grid diff.
+        let compare_document = document_comparison
+            == AccessibleDocumentComparison::CompleteDocument
+            && view.accessibility_document_changed();
+        let prev_cursor = view.prev_screen().cursor_position();
+        let cursor = view.screen().cursor_position();
+        Self {
+            prefer_cursor,
+            cursor_moves: update.cursor_operations,
+            line_feed_boundaries: update.line_feed_boundaries,
+            cursor_operations_after_last_line_feed: update.cursor_operations_after_last_line_feed,
+            scrolled,
+            structural_repaint: update.output_report_structural && !scrolled,
+            compare_document,
+            prev_cursor,
+            cursor,
+            cursor_changed: cursor != prev_cursor,
+            cursor_shape_changed: view.prev_screen().cursor.shape != view.screen().cursor.shape,
+            columns: usize::from(view.screen().size().1.max(1)),
+        }
+    }
+
+    fn cursor_row(&self) -> usize {
+        usize::from(self.cursor.0)
+    }
+
+    fn prev_cursor_row(&self) -> usize {
+        usize::from(self.prev_cursor.0)
+    }
+}
+
+struct SnapshotDiffContext<'a> {
+    old_text: &'a str,
+    new_text: &'a str,
+    cursor_row_changed: bool,
+    prev_cursor_row_changed: bool,
+    single_changed_row: Option<u16>,
+    changed_row_count: usize,
+    interface_repaint: bool,
+    transcript_growth_repaint: bool,
+    pending_key_echo: bool,
+    input_echo_row: Option<u16>,
+    unpainted_echo_candidate: bool,
+    cursor_row_inline_edit: bool,
+}
+
+impl<'a> SnapshotDiffContext<'a> {
+    fn new(
+        reader: &ScreenReader,
+        ctx: &AutoReadContext,
+        old_text: &'a str,
+        new_text: &'a str,
+        prev_hashes: &[u64],
+        curr_hashes: &[u64],
+    ) -> Self {
+        let cursor_row = ctx.cursor_row();
+        let cursor_row_changed = prev_hashes
+            .get(cursor_row)
+            .zip(curr_hashes.get(cursor_row))
+            .is_some_and(|(prev, curr)| prev != curr);
+        let prev_cursor_row = ctx.prev_cursor_row();
+        let prev_cursor_row_changed = prev_hashes
+            .get(prev_cursor_row)
+            .zip(curr_hashes.get(prev_cursor_row))
+            .is_some_and(|(prev, curr)| prev != curr);
+        let (single_changed_row, changed_row_count) = if prev_hashes.len() == curr_hashes.len() {
+            // Presentation backpressure can deliberately discard renderer
+            // damage hints while retaining exact before/after snapshots. The
+            // snapshots are authoritative for accessibility: restricting this
+            // count to `changed_rows` made a full-screen redraw look like zero
+            // changed rows whenever those optional hints were unavailable.
+            let mut changed_rows = prev_hashes
+                .iter()
+                .zip(curr_hashes)
+                .enumerate()
+                .filter_map(|(row, (prev, curr))| (prev != curr).then_some(row as u16));
+            let first = changed_rows.next();
+            let count = first.is_some() as usize + changed_rows.count();
+            match (first, count) {
+                (Some(row), 1) => (Some(row), 1),
+                _ => (None, count),
+            }
+        } else {
+            (None, usize::MAX)
+        };
+        let multiple_changed_rows = changed_row_count > 1;
+        let interface_repaint = ctx.structural_repaint
+            && ((ctx.line_feed_boundaries == 0
+                && (ctx.prefer_cursor || multiple_changed_rows || ctx.cursor_shape_changed))
+                || (ctx.line_feed_boundaries > 0
+                    && ctx.cursor_operations_after_last_line_feed > 0));
+        let transcript_growth_repaint = interface_repaint
+            && has_inserted_transcript_lines(old_text, new_text, prev_cursor_row.min(cursor_row));
+        let pending_key_echo = reader.has_pending_key_echo();
+        let pending_key_echo_count = reader.pending_key_echo.len();
+        let cursor_advanced = ctx.cursor.0 > ctx.prev_cursor.0
+            || (ctx.cursor.0 == ctx.prev_cursor.0 && ctx.cursor.1 > ctx.prev_cursor.1);
+        let previous_cursor_offset = usize::from(ctx.prev_cursor.0)
+            .saturating_mul(ctx.columns)
+            .saturating_add(usize::from(ctx.prev_cursor.1));
+        let cursor_offset = usize::from(ctx.cursor.0)
+            .saturating_mul(ctx.columns)
+            .saturating_add(usize::from(ctx.cursor.1));
+        let cursor_matches_initial_echo = cursor_offset >= previous_cursor_offset
+            && cursor_offset - previous_cursor_offset <= pending_key_echo_count;
+        let input_echo_row = if ctx.prefer_cursor
+            && pending_key_echo
+            && !ctx.scrolled
+            && multiple_changed_rows
+            && (reader.key_echo_stream_active || cursor_matches_initial_echo)
+        {
+            if cursor_row_changed {
+                Some(ctx.cursor.0)
+            } else if ctx.cursor.0 > ctx.prev_cursor.0 && prev_cursor_row_changed {
+                // Autowrap leaves the application cursor on the following
+                // blank row. The printable cell was committed on the row the
+                // cursor just left, so compare that row for exact echo.
+                Some(ctx.prev_cursor.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let unpainted_echo_candidate = ctx.prefer_cursor
+            && pending_key_echo
+            && reader.key_echo_stream_active
+            && !ctx.scrolled
+            && cursor_advanced
+            && !cursor_row_changed
+            && !prev_cursor_row_changed;
+        let cursor_row_inline_edit = ctx.prefer_cursor
+            && ctx.cursor_changed
+            && !ctx.scrolled
+            && ctx.cursor.0 == ctx.prev_cursor.0
+            && ctx.cursor.1 > ctx.prev_cursor.1
+            && cursor_row_changed
+            && multiple_changed_rows;
+
+        Self {
+            old_text,
+            new_text,
+            cursor_row_changed,
+            prev_cursor_row_changed,
+            single_changed_row,
+            changed_row_count,
+            interface_repaint,
+            transcript_growth_repaint,
+            pending_key_echo,
+            input_echo_row,
+            unpainted_echo_candidate,
+            cursor_row_inline_edit,
+        }
+    }
+
+    fn input_echo_cursor_row(&self) -> bool {
+        self.input_echo_row.is_some()
+    }
+
+    fn prefer_inline_cursor_row(&self) -> bool {
+        self.input_echo_cursor_row() || self.cursor_row_inline_edit
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum DiffState {
     NoChanges,
@@ -98,34 +309,75 @@ impl ScreenReader {
         if !(prefer_cursor && (self.has_pending_key_echo() || self.key_echo_stream_active)) {
             self.report_application_cursor_indentation_changes(view)?;
         }
-        let update = view.accessibility_update_summary();
-        let cursor_moves = update.cursor_operations;
-        let line_feed_boundaries = update.line_feed_boundaries;
-        let cursor_operations_after_last_line_feed = update.cursor_operations_after_last_line_feed;
-        let scrolled = update.scroll_operations > 0;
-        let structural_repaint = update.output_report_structural && !scrolled;
-        // A history-only lineage gap does not invalidate fixed visible-grid
-        // coordinates. It merely makes the retained-document comparison
-        // unavailable, so fall back to an explicit visible-grid diff.
-        let compare_document = document_comparison
-            == AccessibleDocumentComparison::CompleteDocument
-            && view.accessibility_document_changed();
-        let prev_cursor = view.prev_screen().cursor_position();
-        let cursor = view.screen().cursor_position();
+        let ctx = AutoReadContext::new(view, document_comparison, prefer_cursor);
         if prefer_cursor && self.read_visual_focus_transfer(view)? {
             return Ok(true);
         }
 
-        let mut live_text = std::mem::take(&mut self.auto_read_buffers.live_text);
+        let mut guard = AutoReadBuffersGuard::new(self);
+        let (reader, buffers) = guard.parts();
+        if let Some(handled) = reader.try_read_live_linear_output(view, &ctx, buffers)? {
+            return Ok(handled);
+        }
+
+        // Everything above this boundary is independently validated live
+        // output. Only ambiguous updates which fall through to the snapshot
+        // diff may need retained history.
+        if ctx.compare_document {
+            view.prepare_document_contents_cache();
+        }
+        view.prepare_full_contents_cache();
+        let (old_text, new_text, prev_hashes, curr_hashes) = view.full_contents_from_cache();
+        if !ctx.compare_document
+            && prev_hashes.len() == curr_hashes.len()
+            && prev_hashes == curr_hashes
+            && old_text == new_text
+        {
+            // Full-screen applications often close an acknowledged echo with
+            // a second synchronized transaction which only restores modes or
+            // cursor shape. Treat that receipt as handled while the validated
+            // echo stream is active; falling through to cursor tracking would
+            // announce a spurious indentation/layout change.
+            return Ok(ctx.prefer_cursor && reader.key_echo_stream_active && !ctx.cursor_changed);
+        }
+
+        let snapshot =
+            SnapshotDiffContext::new(reader, &ctx, old_text, new_text, prev_hashes, curr_hashes);
+        if snapshot.unpainted_echo_candidate {
+            // A trailing whitespace cell is visually indistinguishable from
+            // the blank cell it replaced, although a full-screen editor may
+            // repaint its ruler. Consume an echo only when the actual print
+            // report acknowledges it, then retain the other changed text.
+            reader.should_suppress_key_echo(&buffers.live_text);
+        }
+        if let Some(handled) =
+            reader.try_read_interface_state_or_region(view, &ctx, &snapshot, buffers)?
+        {
+            return Ok(handled);
+        }
+        if let Some(handled) =
+            reader.try_read_cursor_row_or_inline_edit(view, &ctx, &snapshot, buffers)?
+        {
+            return Ok(handled);
+        }
+        reader.read_document_or_screen_diff(view, &ctx, &snapshot, buffers)
+    }
+
+    fn try_read_live_linear_output(
+        &mut self,
+        view: &mut View,
+        ctx: &AutoReadContext,
+        buffers: &mut AutoReadBuffers,
+    ) -> Result<Option<bool>> {
         let mut printed_links = Vec::new();
         let linear_output_metrics = view
             .accessibility_update_summary()
-            .readable_linear_output_text_with_links_into(&mut live_text, &mut printed_links)
+            .readable_linear_output_text_with_links_into(&mut buffers.live_text, &mut printed_links)
             .map(|report| (report.cursor_operations, report.scroll_operations > 0));
         let linear_output_report = linear_output_metrics.is_some();
         if !linear_output_report {
             view.accessibility_update_summary()
-                .printed_text_with_links_into(&mut live_text, &mut printed_links);
+                .printed_text_with_links_into(&mut buffers.live_text, &mut printed_links);
         }
         let linear_output_covers_printed_output = linear_output_report
             && view
@@ -138,40 +390,34 @@ impl ScreenReader {
         // barrier such as a tab.
         let linear_output_omits_only_submitted_input =
             if linear_output_report && !linear_output_covers_printed_output {
-                let mut printed_text = std::mem::take(&mut self.auto_read_buffers.printed_text);
                 view.accessibility_update_summary()
-                    .printed_text_into(&mut printed_text);
-                let submitted_input = printed_text
-                    .strip_suffix(&live_text)
+                    .printed_text_into(&mut buffers.printed_text);
+                buffers
+                    .printed_text
+                    .strip_suffix(&buffers.live_text)
                     .and_then(|prefix| prefix.strip_suffix('\n'))
                     .and_then(|prefix| view.last_submitted_input().filter(|input| input == prefix))
-                    .is_some();
-                self.auto_read_buffers.printed_text = printed_text;
-                submitted_input
+                    .is_some()
             } else {
                 false
             };
         let validated_structural_line_report = {
             let update = view.accessibility_update_summary();
-            let report = live_text.trim();
+            let report = buffers.live_text.trim();
             update.output_report_structural
                 && !update.parser_continuation
                 && update.screen_before == crate::terminal::ScreenIdentity::Primary
                 && update.screen_after == crate::terminal::ScreenIdentity::Primary
-                && cursor_moves == 0
-                && !live_text.contains('\n')
+                && ctx.cursor_moves == 0
+                && !buffers.live_text.contains('\n')
                 && !report.is_empty()
-                && cursor_logical_line_matches(
-                    view,
-                    report,
-                    &mut self.auto_read_buffers.cursor_line,
-                )
+                && cursor_logical_line_matches(view, report, &mut buffers.cursor_line)
         };
         let readable_print_report = linear_output_covers_printed_output
             || linear_output_omits_only_submitted_input
             || validated_structural_line_report;
         let (print_cursor_moves, print_scrolled) =
-            linear_output_metrics.unwrap_or((cursor_moves, scrolled));
+            linear_output_metrics.unwrap_or((ctx.cursor_moves, ctx.scrolled));
         let completed_linear_record = view.accessibility_completes_linear_output_record();
         // A completed blank record is still an authoritative presentation
         // boundary. Consume any matching echo and report it as handled so a
@@ -180,11 +426,10 @@ impl ScreenReader {
         if completed_linear_record
             && printed_links.is_empty()
             && (linear_output_covers_printed_output || linear_output_omits_only_submitted_input)
-            && live_text.trim().is_empty()
+            && buffers.live_text.trim().is_empty()
         {
-            self.should_suppress_key_echo(&live_text);
-            self.auto_read_buffers.live_text = live_text;
-            return Ok(true);
+            self.should_suppress_key_echo(&buffers.live_text);
+            return Ok(Some(true));
         }
 
         // Printing a separator into an already-blank cell can advance the
@@ -192,7 +437,7 @@ impl ScreenReader {
         // is still an echo acknowledgement and must consume the corresponding
         // queued input character before a later word arrives.
         if !completed_linear_record {
-            let presented_contents_unchanged = if compare_document {
+            let presented_contents_unchanged = if ctx.compare_document {
                 view.prepare_document_contents_cache();
                 let (previous, current, previous_hashes, current_hashes) =
                     view.document_contents_cached();
@@ -208,228 +453,99 @@ impl ScreenReader {
             };
             if presented_contents_unchanged && !(readable_print_report && !printed_links.is_empty())
             {
-                let suppressed_echo = self.should_suppress_key_echo(&live_text);
-                self.auto_read_buffers.live_text = live_text;
-                return Ok(suppressed_echo
-                    || (prefer_cursor && self.key_echo_stream_active && cursor == prev_cursor));
+                let suppressed_echo = self.should_suppress_key_echo(&buffers.live_text);
+                return Ok(Some(
+                    suppressed_echo
+                        || (ctx.prefer_cursor
+                            && self.key_echo_stream_active
+                            && !ctx.cursor_changed),
+                ));
             }
         }
 
-        let mut live_read_result = None;
+        let mut links: Vec<_> = printed_links
+            .into_iter()
+            .map(|link| link.start..link.end)
+            .collect();
+        let text = trim_linked_text(&buffers.live_text, &mut links);
+        let has_linked_text = !text.is_empty() || !links.is_empty();
+        if readable_print_report
+            && (completed_linear_record || print_cursor_moves == 0 || print_scrolled)
         {
-            let mut links: Vec<_> = printed_links
-                .into_iter()
-                .map(|link| link.start..link.end)
-                .collect();
-            let text = trim_linked_text(&live_text, &mut links);
-            let has_linked_text = !text.is_empty() || !links.is_empty();
-            if readable_print_report
-                && (completed_linear_record || print_cursor_moves == 0 || print_scrolled)
+            let mut spoken = false;
+            // Match against the verbatim print stream. Trimming is a
+            // speech concern; dropping spaces here desynchronizes the
+            // input acknowledgement queue at every word boundary.
+            let suppress_echo = self.should_suppress_key_echo(&buffers.live_text);
+            if !suppress_echo
+                && has_linked_text
+                && let Some(filtered) =
+                    self.hook_on_live_read_cow(text, print_cursor_moves, print_scrolled)?
+                && (!filtered.is_empty() || (filtered.as_ref() == text && !links.is_empty()))
             {
-                let mut spoken = false;
-                // Match against the verbatim print stream. Trimming is a
-                // speech concern; dropping spaces here desynchronizes the
-                // input acknowledgement queue at every word boundary.
-                let suppress_echo = self.should_suppress_key_echo(&live_text);
-                if !suppress_echo
-                    && has_linked_text
-                    && let Some(filtered) =
-                        self.hook_on_live_read_cow(text, print_cursor_moves, print_scrolled)?
-                    && (!filtered.is_empty() || (filtered.as_ref() == text && !links.is_empty()))
-                {
-                    if crate::diagnostics::enabled() {
-                        crate::diagnostics::event(
-                            "screen-reader",
-                            "auto-read-progress",
-                            &format!("speaking live text bytes={}", filtered.len()),
-                        );
-                    }
-                    let links = if filtered.as_ref() == text {
-                        links.as_slice()
-                    } else {
-                        &[]
-                    };
-                    self.speak_with_links(&filtered, links, false)?;
+                if crate::diagnostics::enabled() {
                     crate::diagnostics::event(
                         "screen-reader",
                         "auto-read-progress",
-                        "finished speaking live text",
+                        &format!("speaking live text bytes={}", filtered.len()),
                     );
-                    spoken = true;
                 }
-                if suppress_echo || has_linked_text {
-                    live_read_result = Some(suppress_echo || spoken || has_linked_text);
-                }
+                let links = if filtered.as_ref() == text {
+                    links.as_slice()
+                } else {
+                    &[]
+                };
+                self.speak_with_links(&filtered, links, false)?;
+                crate::diagnostics::event(
+                    "screen-reader",
+                    "auto-read-progress",
+                    "finished speaking live text",
+                );
+                spoken = true;
+            }
+            if suppress_echo || has_linked_text {
+                return Ok(Some(suppress_echo || spoken || has_linked_text));
             }
         }
 
-        if let Some(result) = live_read_result {
-            self.auto_read_buffers.live_text = live_text;
-            return Ok(result);
-        }
-        self.auto_read_buffers.live_text = live_text;
+        Ok(None)
+    }
 
-        // Everything above this boundary is independently validated live
-        // output. Only ambiguous updates which fall through to the snapshot
-        // diff may need retained history.
-        if compare_document {
-            view.prepare_document_contents_cache();
-        }
-        let mut diff_text = std::mem::take(&mut self.auto_read_buffers.diff_text);
-        diff_text.clear();
-        let cursor_shape_changed = view.prev_screen().cursor.shape != view.screen().cursor.shape;
-        let columns = usize::from(view.screen().size().1.max(1));
-        let cursor_changed = cursor != prev_cursor;
-        let new_interface_region = if structural_repaint {
-            let mut region = std::mem::take(&mut self.auto_read_buffers.interface_region);
-            let has_region = collect_new_interface_region(
-                view,
-                &mut region,
-                &mut self.auto_read_buffers.interface_region_links,
-            );
-            self.auto_read_buffers.interface_region = region;
-            has_region
-        } else {
-            false
-        };
-        view.prepare_full_contents_cache();
-        let (old_text, new_text, prev_hashes, curr_hashes) = view.full_contents_from_cache();
-
-        if !compare_document
-            && prev_hashes.len() == curr_hashes.len()
-            && prev_hashes == curr_hashes
-            && old_text == new_text
-        {
-            self.auto_read_buffers.diff_text = diff_text;
-            // Full-screen applications often close an acknowledged echo with
-            // a second synchronized transaction which only restores modes or
-            // cursor shape. Treat that receipt as handled while the validated
-            // echo stream is active; falling through to cursor tracking would
-            // announce a spurious indentation/layout change.
-            return Ok(prefer_cursor && self.key_echo_stream_active && cursor == prev_cursor);
-        }
-
-        let cursor_row = usize::from(cursor.0);
-        let cursor_row_changed = prev_hashes
-            .get(cursor_row)
-            .zip(curr_hashes.get(cursor_row))
-            .is_some_and(|(prev, curr)| prev != curr);
-        let prev_cursor_row = usize::from(prev_cursor.0);
-        let prev_cursor_row_changed = prev_hashes
-            .get(prev_cursor_row)
-            .zip(curr_hashes.get(prev_cursor_row))
-            .is_some_and(|(prev, curr)| prev != curr);
-        let (single_changed_row, changed_row_count) = if prev_hashes.len() == curr_hashes.len() {
-            // Presentation backpressure can deliberately discard renderer
-            // damage hints while retaining exact before/after snapshots. The
-            // snapshots are authoritative for accessibility: restricting this
-            // count to `changed_rows` made a full-screen redraw look like zero
-            // changed rows whenever those optional hints were unavailable.
-            let mut changed_rows = prev_hashes
-                .iter()
-                .zip(curr_hashes)
-                .enumerate()
-                .filter_map(|(row, (prev, curr))| (prev != curr).then_some(row as u16));
-            let first = changed_rows.next();
-            let count = first.is_some() as usize + changed_rows.count();
-            match (first, count) {
-                (Some(row), 1) => (Some(row), 1),
-                _ => (None, count),
-            }
-        } else {
-            (None, usize::MAX)
-        };
-        let multiple_changed_rows = changed_row_count > 1;
-        let interface_repaint = structural_repaint
-            && ((line_feed_boundaries == 0
-                && (prefer_cursor || multiple_changed_rows || cursor_shape_changed))
-                || (line_feed_boundaries > 0 && cursor_operations_after_last_line_feed > 0));
-        let transcript_growth_repaint = interface_repaint
-            && has_inserted_transcript_lines(old_text, new_text, prev_cursor_row.min(cursor_row));
-        let pending_key_echo = self.has_pending_key_echo();
-        let pending_key_echo_count = self.pending_key_echo.len();
-        let cursor_advanced =
-            cursor.0 > prev_cursor.0 || (cursor.0 == prev_cursor.0 && cursor.1 > prev_cursor.1);
-        let previous_cursor_offset = usize::from(prev_cursor.0)
-            .saturating_mul(columns)
-            .saturating_add(usize::from(prev_cursor.1));
-        let cursor_offset = usize::from(cursor.0)
-            .saturating_mul(columns)
-            .saturating_add(usize::from(cursor.1));
-        let cursor_matches_initial_echo = cursor_offset >= previous_cursor_offset
-            && cursor_offset - previous_cursor_offset <= pending_key_echo_count;
-        let input_echo_row = if prefer_cursor
-            && pending_key_echo
-            && !scrolled
-            && multiple_changed_rows
-            && (self.key_echo_stream_active || cursor_matches_initial_echo)
-        {
-            if cursor_row_changed {
-                Some(cursor.0)
-            } else if cursor.0 > prev_cursor.0 && prev_cursor_row_changed {
-                // Autowrap leaves the application cursor on the following
-                // blank row. The printable cell was committed on the row the
-                // cursor just left, so compare that row for exact echo.
-                Some(prev_cursor.0)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let input_echo_cursor_row = input_echo_row.is_some();
-        let unpainted_echo_candidate = prefer_cursor
-            && pending_key_echo
-            && self.key_echo_stream_active
-            && !scrolled
-            && cursor_advanced
-            && !cursor_row_changed
-            && !prev_cursor_row_changed;
-        if unpainted_echo_candidate {
-            // A trailing whitespace cell is visually indistinguishable from
-            // the blank cell it replaced, although a full-screen editor may
-            // repaint its ruler. Consume an echo only when the actual print
-            // report acknowledges it, then retain the other changed text.
-            let live_text = std::mem::take(&mut self.auto_read_buffers.live_text);
-            self.should_suppress_key_echo(&live_text);
-            self.auto_read_buffers.live_text = live_text;
-        }
-        let cursor_row_inline_edit = prefer_cursor
-            && cursor_changed
-            && !scrolled
-            && cursor.0 == prev_cursor.0
-            && cursor.1 > prev_cursor.1
-            && cursor_row_changed
-            && multiple_changed_rows;
-        if interface_repaint
-            && cursor_shape_changed
-            && !cursor_row_changed
-            && !prev_cursor_row_changed
+    fn try_read_interface_state_or_region(
+        &mut self,
+        view: &View,
+        ctx: &AutoReadContext,
+        snapshot: &SnapshotDiffContext<'_>,
+        buffers: &mut AutoReadBuffers,
+    ) -> Result<Option<bool>> {
+        if snapshot.interface_repaint
+            && ctx.cursor_shape_changed
+            && !snapshot.cursor_row_changed
+            && !snapshot.prev_cursor_row_changed
         {
             // Cursor shape is application-controlled terminal state. When it
             // changes alongside status-only painting, the changed
             // labels describe a real interface-mode transition rather than a
             // typed character at the application cursor. Keep any pending
             // echo intact for a later cursor-row receipt.
-            let mut state = std::mem::take(&mut self.auto_read_buffers.interface_state);
-            let mut candidate =
-                std::mem::take(&mut self.auto_read_buffers.interface_state_candidate);
             let mut sources = TextSources::new();
             let has_state = collect_interface_state_changes(
-                old_text,
-                new_text,
-                (prev_cursor_row, cursor_row),
-                &mut state,
-                &mut candidate,
-                &mut self.auto_read_buffers.lcs,
+                snapshot.old_text,
+                snapshot.new_text,
+                (ctx.prev_cursor_row(), ctx.cursor_row()),
+                &mut buffers.interface_state,
+                &mut buffers.interface_state_candidate,
+                &mut buffers.lcs,
                 &mut sources,
             );
-            let state_links = project_screen_links(view, new_text, false, &sources);
-            self.auto_read_buffers.interface_state_candidate = candidate;
             if has_state {
-                let state_to_speak = self.hook_on_live_read_cow(&state, cursor_moves, scrolled)?;
-                self.auto_read_buffers.diff_text = diff_text;
-                if pending_key_echo {
+                let state_links = project_screen_links(view, snapshot.new_text, false, &sources);
+                let state_to_speak = self.hook_on_live_read_cow(
+                    &buffers.interface_state,
+                    ctx.cursor_moves,
+                    ctx.scrolled,
+                )?;
+                if snapshot.pending_key_echo {
                     // The application has visibly acknowledged a mode change
                     // without painting at its cursor. Treat that receipt as
                     // the start of a text-entry echo stream, but retain every
@@ -440,24 +556,27 @@ impl ScreenReader {
                 if let Some(text) = state_to_speak
                     && !text.is_empty()
                 {
-                    let links = if text.as_ref() == state {
+                    let links = if text.as_ref() == buffers.interface_state {
                         state_links.as_slice()
                     } else {
                         &[]
                     };
                     self.speak_with_links(&text, links, false)?;
                 }
-                self.auto_read_buffers.interface_state = state;
-                return Ok(true);
+                return Ok(Some(true));
             }
-            self.auto_read_buffers.interface_state = state;
         }
-        if interface_repaint
-            && !transcript_growth_repaint
-            && !input_echo_cursor_row
-            && !cursor_row_inline_edit
-            && !(changed_row_count == 1 && (cursor_row_changed || prev_cursor_row_changed))
-            && new_interface_region
+        if snapshot.interface_repaint
+            && !snapshot.transcript_growth_repaint
+            && !snapshot.input_echo_cursor_row()
+            && !snapshot.cursor_row_inline_edit
+            && !(snapshot.changed_row_count == 1
+                && (snapshot.cursor_row_changed || snapshot.prev_cursor_row_changed))
+            && collect_new_interface_region(
+                view,
+                &mut buffers.interface_region,
+                &mut buffers.interface_region_links,
+            )
         {
             // Cursor-addressed painting without line boundaries describes an
             // interface frame, not line-oriented command output. A bounded
@@ -466,130 +585,200 @@ impl ScreenReader {
             // full. Stable replacement-style redraws are otherwise ordinary
             // diffs; recent input and a stationary cursor cannot prove that
             // their changed text is incidental.
-            self.auto_read_buffers.diff_text = diff_text;
-            self.read_new_interface_region_repaint()?;
-            return Ok(true);
+            self.read_new_interface_region_repaint(buffers)?;
+            return Ok(Some(true));
+        }
+        Ok(None)
+    }
+
+    fn try_read_cursor_row_or_inline_edit(
+        &mut self,
+        view: &View,
+        ctx: &AutoReadContext,
+        snapshot: &SnapshotDiffContext<'_>,
+        buffers: &mut AutoReadBuffers,
+    ) -> Result<Option<bool>> {
+        if !snapshot.prefer_inline_cursor_row() {
+            return Ok(None);
         }
         // Keep fine-grained feedback for an inline edit, then append changes
         // from other rows. Their timing alone cannot establish irrelevance.
-        let prefer_inline_cursor_row = input_echo_cursor_row || cursor_row_inline_edit;
-        let inline_row = usize::from(input_echo_row.unwrap_or(cursor.0));
-        let (diff_old_text, diff_new_text) = if prefer_inline_cursor_row {
-            (
-                old_text
-                    .split_terminator('\n')
-                    .nth(inline_row)
-                    .unwrap_or(""),
-                new_text
-                    .split_terminator('\n')
-                    .nth(inline_row)
-                    .unwrap_or(""),
-            )
-        } else if compare_document {
-            let (previous, current, _, _) = view.document_contents_cached();
-            (previous, current)
-        } else {
-            (old_text, new_text)
-        };
+        let inline_row = usize::from(snapshot.input_echo_row.unwrap_or(ctx.cursor.0));
+        let diff_old_text = snapshot
+            .old_text
+            .split_terminator('\n')
+            .nth(inline_row)
+            .unwrap_or("");
+        let diff_new_text = snapshot
+            .new_text
+            .split_terminator('\n')
+            .nth(inline_row)
+            .unwrap_or("");
 
         let mut sources = TextSources::new();
-        let diff_state = collect_auto_read_diff(
+        collect_auto_read_diff(
             diff_old_text,
             diff_new_text,
-            &mut diff_text,
-            &mut self.auto_read_buffers.graphemes,
-            &mut self.auto_read_buffers.lcs,
+            &mut buffers.diff_text,
+            &mut buffers.graphemes,
+            &mut buffers.lcs,
             &mut sources,
         );
 
-        let cursor_crossed_changed_row = single_changed_row.is_some_and(|row| {
-            if cursor.0 > prev_cursor.0 {
-                row >= prev_cursor.0 && row < cursor.0
-            } else if cursor.0 < prev_cursor.0 {
-                row <= prev_cursor.0 && row > cursor.0
-            } else {
-                false
-            }
-        });
-        let cursor_on_changed_row = prefer_inline_cursor_row
-            || single_changed_row.is_some_and(|row| row == prev_cursor.0 || row == cursor.0);
-        // Cursor movement does not prove a parallel status update is
-        // incidental. Speak that update, then allow destination tracking too.
-        let track_destination = prefer_cursor
-            && diff_state == DiffState::Single
-            && cursor_moves > 0
-            && !scrolled
-            && cursor_changed
-            && !cursor_on_changed_row
-            && !cursor_crossed_changed_row;
-
+        let input_echo_cursor_row = snapshot.input_echo_cursor_row();
         let suppress_echo = if input_echo_cursor_row {
-            self.should_suppress_cursor_row_key_echo(&diff_text)
+            self.should_suppress_cursor_row_key_echo(&buffers.diff_text)
         } else {
-            self.should_suppress_key_echo(&diff_text)
+            self.should_suppress_key_echo(&buffers.diff_text)
         };
         if suppress_echo {
-            diff_text.clear();
+            buffers.diff_text.clear();
             sources.clear();
         }
         if input_echo_cursor_row && !suppress_echo {
             // A failed match provides no evidence of an inline edit. Restore
             // the complete diff, including context for replacement words.
             collect_auto_read_diff(
-                old_text,
-                new_text,
-                &mut diff_text,
-                &mut self.auto_read_buffers.graphemes,
-                &mut self.auto_read_buffers.lcs,
+                snapshot.old_text,
+                snapshot.new_text,
+                &mut buffers.diff_text,
+                &mut buffers.graphemes,
+                &mut buffers.lcs,
                 &mut sources,
             );
-        } else if prefer_inline_cursor_row {
+        } else {
             // Exact echo evidence applies only to the edited row. Changes
             // elsewhere may be important even when painted in the same frame.
-            let mut other = std::mem::take(&mut self.auto_read_buffers.interface_state_candidate);
-            for (row, (old, new)) in old_text
+            for (row, (old, new)) in snapshot
+                .old_text
                 .split_terminator('\n')
-                .zip(new_text.split_terminator('\n'))
+                .zip(snapshot.new_text.split_terminator('\n'))
                 .enumerate()
             {
                 if row == inline_row || old == new {
                     continue;
                 }
-                other.clear();
+                buffers.interface_state_candidate.clear();
                 let mut other_sources = TextSources::new();
                 collect_inserted_fields(
                     old,
                     new,
-                    &mut other,
-                    &mut self.auto_read_buffers.lcs,
+                    &mut buffers.interface_state_candidate,
+                    &mut buffers.lcs,
                     &mut other_sources,
                 );
-                if !other.is_empty() {
-                    if !diff_text.is_empty() {
-                        diff_text.push('\n');
+                if !buffers.interface_state_candidate.is_empty() {
+                    if !buffers.diff_text.is_empty() {
+                        buffers.diff_text.push('\n');
                     }
-                    extend_sources(&mut sources, other_sources, diff_text.len());
-                    diff_text.push_str(&other);
+                    extend_sources(&mut sources, other_sources, buffers.diff_text.len());
+                    buffers
+                        .diff_text
+                        .push_str(&buffers.interface_state_candidate);
                 }
             }
-            self.auto_read_buffers.interface_state_candidate = other;
         }
 
-        let original_nonempty = !diff_text.is_empty();
-        if let Some(text) = self.hook_on_live_read_cow(&diff_text, cursor_moves, scrolled)?
+        let original_nonempty = !buffers.diff_text.is_empty();
+        self.speak_auto_read_diff(
+            view,
+            ctx,
+            snapshot.new_text,
+            false,
+            &buffers.diff_text,
+            &sources,
+        )?;
+        Ok(Some(original_nonempty || suppress_echo))
+    }
+
+    fn read_document_or_screen_diff(
+        &mut self,
+        view: &View,
+        ctx: &AutoReadContext,
+        snapshot: &SnapshotDiffContext<'_>,
+        buffers: &mut AutoReadBuffers,
+    ) -> Result<bool> {
+        let (diff_old_text, diff_new_text) = if ctx.compare_document {
+            let (previous, current, _, _) = view.document_contents_cached();
+            (previous, current)
+        } else {
+            (snapshot.old_text, snapshot.new_text)
+        };
+
+        let mut sources = TextSources::new();
+        let diff_state = collect_auto_read_diff(
+            diff_old_text,
+            diff_new_text,
+            &mut buffers.diff_text,
+            &mut buffers.graphemes,
+            &mut buffers.lcs,
+            &mut sources,
+        );
+
+        let cursor_crossed_changed_row = snapshot.single_changed_row.is_some_and(|row| {
+            if ctx.cursor.0 > ctx.prev_cursor.0 {
+                row >= ctx.prev_cursor.0 && row < ctx.cursor.0
+            } else if ctx.cursor.0 < ctx.prev_cursor.0 {
+                row <= ctx.prev_cursor.0 && row > ctx.cursor.0
+            } else {
+                false
+            }
+        });
+        let cursor_on_changed_row = snapshot
+            .single_changed_row
+            .is_some_and(|row| row == ctx.prev_cursor.0 || row == ctx.cursor.0);
+        // Cursor movement does not prove a parallel status update is
+        // incidental. Speak that update, then allow destination tracking too.
+        let track_destination = ctx.prefer_cursor
+            && diff_state == DiffState::Single
+            && ctx.cursor_moves > 0
+            && !ctx.scrolled
+            && ctx.cursor_changed
+            && !cursor_on_changed_row
+            && !cursor_crossed_changed_row;
+
+        let suppress_echo = self.should_suppress_key_echo(&buffers.diff_text);
+        if suppress_echo {
+            buffers.diff_text.clear();
+            sources.clear();
+        }
+
+        let original_nonempty = !buffers.diff_text.is_empty();
+        self.speak_auto_read_diff(
+            view,
+            ctx,
+            if ctx.compare_document {
+                diff_new_text
+            } else {
+                snapshot.new_text
+            },
+            ctx.compare_document,
+            &buffers.diff_text,
+            &sources,
+        )?;
+        Ok((original_nonempty || suppress_echo) && !track_destination)
+    }
+
+    fn speak_auto_read_diff(
+        &mut self,
+        view: &View,
+        ctx: &AutoReadContext,
+        source: &str,
+        document: bool,
+        diff_text: &str,
+        sources: &TextSources<'_>,
+    ) -> Result<()> {
+        if let Some(text) = self.hook_on_live_read_cow(diff_text, ctx.cursor_moves, ctx.scrolled)?
             && !text.is_empty()
         {
-            let document = compare_document && !prefer_inline_cursor_row;
-            let source = if document { diff_new_text } else { new_text };
             let links = if text.as_ref() == diff_text {
-                project_screen_links(view, source, document, &sources)
+                project_screen_links(view, source, document, sources)
             } else {
                 Vec::new()
             };
             self.speak_with_links(&text, &links, false)?;
         }
-        self.auto_read_buffers.diff_text = diff_text;
-        Ok((original_nonempty || suppress_echo) && !track_destination)
+        Ok(())
     }
 
     /// Speak the application cursor's complete soft-wrapped logical line.
@@ -608,14 +797,14 @@ impl ScreenReader {
         self.read_application_cursor_logical_line_repaint(view)
     }
 
-    fn read_new_interface_region_repaint(&mut self) -> Result<()> {
-        let region = std::mem::take(&mut self.auto_read_buffers.interface_region);
-        let links = std::mem::take(&mut self.auto_read_buffers.interface_region_links);
-        if !self.should_suppress_key_echo(&region) {
-            self.speak_with_links(&region, &links, false)?;
+    fn read_new_interface_region_repaint(&mut self, buffers: &AutoReadBuffers) -> Result<()> {
+        if !self.should_suppress_key_echo(&buffers.interface_region) {
+            self.speak_with_links(
+                &buffers.interface_region,
+                &buffers.interface_region_links,
+                false,
+            )?;
         }
-        self.auto_read_buffers.interface_region = region;
-        self.auto_read_buffers.interface_region_links = links;
         Ok(())
     }
 
@@ -629,17 +818,14 @@ impl ScreenReader {
         {
             return Ok(false);
         }
-        let mut line = std::mem::take(&mut self.auto_read_buffers.cursor_line);
+        let mut guard = AutoReadBuffersGuard::new(self);
+        let (reader, buffers) = guard.parts();
         let mut links = crate::terminal::LinkSpans::default();
-        let has_logical_line = collect_application_cursor_logical_line(view, &mut line, &mut links);
-        let handled = if has_logical_line {
-            self.speak_with_links(&line, &links.spans, false)?;
-            true
-        } else {
-            false
-        };
-        self.auto_read_buffers.cursor_line = line;
-        Ok(handled)
+        if collect_application_cursor_logical_line(view, &mut buffers.cursor_line, &mut links) {
+            reader.speak_with_links(&buffers.cursor_line, &links.spans, false)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -1723,5 +1909,48 @@ mod tests {
             let range = source_range(&new_line, slice).expect("source slice within new_line");
             assert_eq!(&new_line[range], slice);
         }
+    }
+
+    #[test]
+    fn auto_read_buffers_guard_restores_capacity_on_early_error() {
+        struct NullDriver;
+        impl crate::speech::Driver for NullDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn get_rate(&self) -> f32 {
+                1.0
+            }
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let speech = crate::speech::Speech::new(Box::new(NullDriver));
+        let mut sr = super::ScreenReader::new(speech);
+        sr.auto_read_buffers.live_text.reserve(256);
+        sr.auto_read_buffers.diff_text.reserve(256);
+        sr.auto_read_buffers.lcs.reserve(64);
+        let live_cap = sr.auto_read_buffers.live_text.capacity();
+        let diff_cap = sr.auto_read_buffers.diff_text.capacity();
+        let lcs_cap = sr.auto_read_buffers.lcs.capacity();
+
+        let result: std::result::Result<(), &'static str> = (|| {
+            let mut guard = super::AutoReadBuffersGuard::new(&mut sr);
+            let (_reader, buffers) = guard.parts();
+            buffers.live_text.push_str("alpha");
+            buffers.diff_text.push_str("beta");
+            buffers.lcs.push(1);
+            Err("early")?;
+            Ok(())
+        })();
+
+        assert_eq!(result, Err("early"));
+        assert_eq!(sr.auto_read_buffers.live_text.capacity(), live_cap);
+        assert_eq!(sr.auto_read_buffers.diff_text.capacity(), diff_cap);
+        assert_eq!(sr.auto_read_buffers.lcs.capacity(), lcs_cap);
     }
 }
