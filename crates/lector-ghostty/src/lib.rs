@@ -3347,16 +3347,9 @@ impl Terminal {
     /// line limit; this boundary enforces Lector's exact logical cap.
     pub fn snapshot_with_history(&self) -> Result<TerminalSnapshot, Error> {
         let mut snapshot = self.snapshot.clone();
-        let actual_extent = self.actual_scrollback_extent()?;
-        let logical_extent = actual_extent.min(self.scrollback_capacity);
-        let origin = actual_extent.saturating_sub(logical_extent);
-        let (_, cols) = snapshot.size();
-        let mut history = Vec::with_capacity(logical_extent);
-        let mut raw = self.history_raw_scratch.borrow_mut();
-        for row in origin..actual_extent {
-            history.push(self.read_grid_row(row, cols, &mut raw)?);
-        }
-        snapshot.scrollback = history;
+        let (actual_extent, logical_extent) = self.history_window_bounds()?;
+        snapshot.scrollback =
+            self.read_history_window(actual_extent, logical_extent, 0, logical_extent)?;
         snapshot.scrollback_extent = logical_extent;
         Ok(snapshot)
     }
@@ -3366,18 +3359,49 @@ impl Terminal {
     /// added since their previous history generation instead of materializing
     /// the complete bounded scrollback after every line feed.
     pub fn history_rows_from(&self, logical_start: usize) -> Result<Vec<RowSnapshot>, Error> {
-        let actual_extent = self.actual_scrollback_extent()?;
-        let logical_extent = actual_extent.min(self.scrollback_capacity);
+        let (actual_extent, logical_extent) = self.history_window_bounds()?;
         if logical_start > logical_extent {
             return Err(Error::InvalidValue);
         }
-        let physical_start = actual_extent
-            .saturating_sub(logical_extent)
-            .saturating_add(logical_start);
+        self.read_history_window(actual_extent, logical_extent, logical_start, logical_extent)
+    }
+
+    /// Reads a contiguous subrange of the current logical history window.
+    /// Scrolled-back viewports use this to extract only the visible history
+    /// slice instead of scanning the entire retained scrollback across FFI.
+    pub fn history_rows_range(
+        &self,
+        logical_start: usize,
+        count: usize,
+    ) -> Result<Vec<RowSnapshot>, Error> {
+        let (actual_extent, logical_extent) = self.history_window_bounds()?;
+        let logical_end = logical_start
+            .checked_add(count)
+            .filter(|end| *end <= logical_extent)
+            .ok_or(Error::InvalidValue)?;
+        self.read_history_window(actual_extent, logical_extent, logical_start, logical_end)
+    }
+
+    fn history_window_bounds(&self) -> Result<(usize, usize), Error> {
+        let actual_extent = self.actual_scrollback_extent()?;
+        let logical_extent = actual_extent.min(self.scrollback_capacity);
+        Ok((actual_extent, logical_extent))
+    }
+
+    fn read_history_window(
+        &self,
+        actual_extent: usize,
+        logical_extent: usize,
+        logical_start: usize,
+        logical_end: usize,
+    ) -> Result<Vec<RowSnapshot>, Error> {
+        let window_origin = actual_extent.saturating_sub(logical_extent);
+        let physical_start = window_origin.saturating_add(logical_start);
+        let physical_end = window_origin.saturating_add(logical_end);
         let (_, cols) = self.snapshot.size();
-        let mut history = Vec::with_capacity(logical_extent.saturating_sub(logical_start));
+        let mut history = Vec::with_capacity(logical_end.saturating_sub(logical_start));
         let mut raw = self.history_raw_scratch.borrow_mut();
-        for row in physical_start..actual_extent {
+        for row in physical_start..physical_end {
             history.push(self.read_grid_row(row, cols, &mut raw)?);
         }
         Ok(history)
@@ -5549,6 +5573,84 @@ mod tests {
             1,
             "suffix capture must not revisit the other 9,999 retained rows"
         );
+    }
+
+    #[test]
+    fn history_rows_range_matches_snapshot_slices_and_bounds_across_histories() {
+        let assert_range_matches = |terminal: &Terminal, ranges: &[(usize, usize)]| {
+            let full = terminal.snapshot_with_history().expect("full snapshot");
+            let extent = full.scrollback.len();
+            assert_eq!(
+                terminal
+                    .history_rows_range(extent, 0)
+                    .expect("empty tail range"),
+                Vec::<RowSnapshot>::new()
+            );
+            assert_eq!(
+                terminal.history_rows_range(extent + 1, 0),
+                Err(super::Error::InvalidValue)
+            );
+            assert_eq!(
+                terminal.history_rows_range(extent, 1),
+                Err(super::Error::InvalidValue)
+            );
+            assert_eq!(
+                terminal.history_rows_range(usize::MAX, 1),
+                Err(super::Error::InvalidValue)
+            );
+            for &(start, count) in ranges {
+                terminal.history_row_reads.set(0);
+                let slice = terminal
+                    .history_rows_range(start, count)
+                    .expect("valid history slice");
+                assert_eq!(
+                    terminal.history_row_reads.get(),
+                    count,
+                    "ranged history read must only touch requested rows"
+                );
+                assert_eq!(slice.as_slice(), &full.scrollback[start..start + count]);
+            }
+            if extent > 0 {
+                let tail_start = extent / 2;
+                assert_eq!(
+                    terminal
+                        .history_rows_range(tail_start, extent - tail_start)
+                        .expect("range to end"),
+                    terminal
+                        .history_rows_from(tail_start)
+                        .expect("suffix from start")
+                );
+            }
+        };
+
+        // Empty history.
+        let empty = Terminal::new_with_scrollback(3, 8, 16).expect("empty terminal");
+        assert_range_matches(&empty, &[(0, 0)]);
+
+        // Partial and soft-wrapped history with styled/wide/combining cells.
+        let mut partial = Terminal::new_with_scrollback(3, 6, 32).expect("partial terminal");
+        partial
+            .advance(
+                b"123456wrap\r\n\x1b[32mstyle\x1b[0m\r\n\xe7\x95\x8ce\xcc\x81\r\nalpha\r\nbeta\r\ngamma",
+            )
+            .expect("seed partial wrapped history");
+        let partial_len = partial.snapshot().scrollback_extent;
+        assert!(partial_len >= 4);
+        assert_range_matches(
+            &partial,
+            &[(0, 0), (0, 2), (1, partial_len - 1), (0, partial_len)],
+        );
+
+        // Full history evicted beyond capacity (wrapping Ghostty pages).
+        const CAPACITY: usize = 128;
+        let mut full = Terminal::new_with_scrollback(2, 8, CAPACITY).expect("capped terminal");
+        let mut output = Vec::with_capacity((CAPACITY * 3) * 8);
+        for row in 0..(CAPACITY * 3) {
+            output.extend_from_slice(format!("h{row:05}\r\n").as_bytes());
+        }
+        full.advance(&output).expect("overflow capacity");
+        assert_eq!(full.snapshot().scrollback_extent, CAPACITY);
+        assert_range_matches(&full, &[(0, 1), (0, 24), (50, 24), (CAPACITY - 10, 10)]);
     }
 
     #[test]

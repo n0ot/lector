@@ -1355,6 +1355,10 @@ pub struct GhosttyEngine {
     snapshot_refresh_count: usize,
     #[cfg(test)]
     history_snapshot_refresh_count: usize,
+    #[cfg(test)]
+    history_snapshot_extract_count: std::cell::Cell<usize>,
+    #[cfg(test)]
+    history_range_row_reads: usize,
 }
 
 /// A Ghostty-owned review anchor. The reference follows its cell through
@@ -1461,6 +1465,10 @@ impl GhosttyEngine {
             snapshot_refresh_count: 0,
             #[cfg(test)]
             history_snapshot_refresh_count: 0,
+            #[cfg(test)]
+            history_snapshot_extract_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            history_range_row_reads: 0,
         })
     }
 
@@ -1565,6 +1573,10 @@ impl GhosttyEngine {
             snapshot_refresh_count: 0,
             #[cfg(test)]
             history_snapshot_refresh_count: 0,
+            #[cfg(test)]
+            history_snapshot_extract_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            history_range_row_reads: 0,
         })
     }
 
@@ -1589,6 +1601,9 @@ impl GhosttyEngine {
     pub fn normalized_snapshot_with_history(
         &self,
     ) -> Result<TerminalSnapshot, lector_ghostty::Error> {
+        #[cfg(test)]
+        self.history_snapshot_extract_count
+            .set(self.history_snapshot_extract_count.get().saturating_add(1));
         self.terminal
             .snapshot_with_history()
             .map(|snapshot| normalize_ghostty_snapshot(&snapshot))
@@ -1602,6 +1617,9 @@ impl GhosttyEngine {
     }
 
     pub fn ghostty_snapshot_with_history(&self) -> Result<GhosttySnapshot, lector_ghostty::Error> {
+        #[cfg(test)]
+        self.history_snapshot_extract_count
+            .set(self.history_snapshot_extract_count.get().saturating_add(1));
         self.terminal.snapshot_with_history()
     }
 
@@ -1677,38 +1695,39 @@ impl GhosttyEngine {
             return Ok(());
         };
         debug_assert_ne!(requested_offset, 0, "zero scrollback is the live viewport");
-        #[cfg(test)]
-        {
-            self.history_snapshot_refresh_count =
-                self.history_snapshot_refresh_count.saturating_add(1);
-        }
-        let full = self
-            .terminal
-            .snapshot_with_history()
-            .map(|snapshot| normalize_ghostty_snapshot(&snapshot))?;
-        let offset = requested_offset.min(full.scrollback.len());
+        let history_rows = live.scrollback_extent;
+        let offset = requested_offset.min(history_rows);
         if offset == 0 {
             self.viewport = Viewport::Live;
             self.snapshot = live;
             return Ok(());
         }
+        #[cfg(test)]
+        {
+            self.history_snapshot_refresh_count =
+                self.history_snapshot_refresh_count.saturating_add(1);
+        }
         let visible_rows = live.rows.len();
-        let history_rows = full.scrollback.len();
-        let mut all_rows = full.scrollback.into_iter().collect::<Vec<_>>();
-        all_rows.extend(full.rows.iter().cloned());
-        let start = history_rows.saturating_sub(offset);
-        let end = start.saturating_add(visible_rows).min(all_rows.len());
-        self.snapshot = live;
-        self.snapshot.rows = Arc::new(all_rows[start..end].to_vec());
-        while self.snapshot.rows.len() < visible_rows {
-            Arc::make_mut(&mut self.snapshot.rows).push(Row {
-                cells: Arc::new(vec![
-                    Cell::default();
-                    usize::from(self.snapshot.geometry.cols)
-                ]),
+        let start = history_rows - offset;
+        let history_count = visible_rows.min(offset);
+        #[cfg(test)]
+        {
+            self.history_range_row_reads =
+                self.history_range_row_reads.saturating_add(history_count);
+        }
+        let mut rows = self.terminal.history_rows_range(start, history_count)?;
+        if rows.len() < visible_rows {
+            let live_take = visible_rows - rows.len();
+            rows.extend(live.rows.iter().take(live_take).cloned());
+        }
+        while rows.len() < visible_rows {
+            rows.push(Row {
+                cells: Arc::new(vec![Cell::default(); usize::from(live.geometry.cols)]),
                 wrapped: false,
             });
         }
+        self.snapshot = live;
+        self.snapshot.rows = Arc::new(rows);
         self.snapshot.viewport = Viewport::Scrollback(offset);
         self.viewport = self.snapshot.viewport;
         Ok(())
@@ -1737,6 +1756,8 @@ impl GhosttyEngine {
     pub(crate) fn reset_snapshot_refresh_counts(&mut self) {
         self.snapshot_refresh_count = 0;
         self.history_snapshot_refresh_count = 0;
+        self.history_snapshot_extract_count.set(0);
+        self.history_range_row_reads = 0;
     }
 
     #[cfg(test)]
@@ -1745,6 +1766,16 @@ impl GhosttyEngine {
             self.snapshot_refresh_count,
             self.history_snapshot_refresh_count,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_snapshot_extract_count(&self) -> usize {
+        self.history_snapshot_extract_count.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn history_range_row_reads(&self) -> usize {
+        self.history_range_row_reads
     }
 }
 
@@ -2144,5 +2175,59 @@ mod tests {
         assert_eq!(before_document, "one\ntwo\n");
         assert_eq!(after_document, "one\ntwo\nthree\n");
         assert!(after_document.starts_with(&before_document));
+    }
+
+    #[test]
+    fn scrolled_back_pty_updates_read_only_visible_history_and_preserve_viewport_state() {
+        const CAPACITY: usize = 64;
+        let mut engine =
+            GhosttyEngine::new_with_scrollback(4, 12, CAPACITY).expect("create Ghostty engine");
+        let mut seed = Vec::new();
+        for index in 0..80 {
+            seed.extend_from_slice(format!("r{index:03}\r\n").as_bytes());
+        }
+        engine.advance(&seed).expect("seed capped scrollback");
+        assert_eq!(engine.scrollback_extent(), CAPACITY);
+
+        for (requested_offset, chunk) in [
+            (2usize, b"live-only".as_slice()),
+            (10usize, b"\r\nscroll-1\r\nscroll-2".as_slice()),
+            (CAPACITY + 5, b"\r\nscroll-3".as_slice()),
+        ] {
+            engine.select_viewport(Viewport::Scrollback(requested_offset));
+            engine.reset_snapshot_refresh_counts();
+            engine.advance(chunk).expect("advance while scrolled back");
+            assert_eq!(
+                engine.history_snapshot_extract_count(),
+                0,
+                "scrolled-back PTY update must not extract full history"
+            );
+            assert!(
+                engine.history_range_row_reads() <= 4,
+                "scrolled-back PTY update read {} history rows for a 4-row viewport",
+                engine.history_range_row_reads()
+            );
+
+            let actual = engine.snapshot().clone();
+            let full = engine
+                .normalized_snapshot_with_history()
+                .expect("reference full snapshot");
+            let expected_offset = requested_offset.min(full.scrollback.len());
+            let start = full.scrollback.len() - expected_offset;
+            let expected_rows: Vec<_> = full
+                .scrollback
+                .iter()
+                .chain(full.rows.iter())
+                .skip(start)
+                .take(4)
+                .cloned()
+                .collect();
+            assert_eq!(actual.rows.as_slice(), expected_rows.as_slice());
+            assert_eq!(actual.viewport, Viewport::Scrollback(expected_offset));
+            assert_eq!(actual.history_origin, full.history_origin);
+            assert_eq!(actual.scrollback_extent, full.scrollback_extent);
+            assert_eq!(actual.cursor, full.cursor);
+            assert_eq!(actual.geometry, full.geometry);
+        }
     }
 }
