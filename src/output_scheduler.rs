@@ -9,7 +9,7 @@ use crate::{
     presentation::{PresentedAccessibilityBundle, PresentedScene, RenderBatch, SurfaceId, ViewId},
     terminal::{ProgressState, TerminalEvent, TerminalGeometry},
 };
-use std::{collections::VecDeque, io, io::Write};
+use std::{collections::VecDeque, io, io::IoSlice, io::Write};
 
 const SYNCHRONIZED_OUTPUT_START: &[u8] = b"\x1b[?2026h";
 const SYNCHRONIZED_OUTPUT_END: &[u8] = b"\x1b[?2026l";
@@ -122,6 +122,7 @@ pub struct ScheduledTerminalEffect {
 #[derive(Clone, Debug)]
 struct ActiveTransaction {
     kind: ActiveTransactionKind,
+    synchronized_wrapper: bool,
     bytes: Vec<u8>,
     offset: usize,
     completed_render: Option<TrackedRender>,
@@ -150,8 +151,74 @@ enum ApplicationSynchronization {
 }
 
 impl ActiveTransaction {
-    fn remaining(&self) -> &[u8] {
-        &self.bytes[self.offset..]
+    fn total_len(&self) -> usize {
+        self.bytes.len()
+            + if self.synchronized_wrapper {
+                SYNCHRONIZED_OUTPUT_START.len() + SYNCHRONIZED_OUTPUT_END.len()
+            } else {
+                0
+            }
+    }
+
+    fn remaining_len(&self) -> usize {
+        self.total_len().saturating_sub(self.offset)
+    }
+
+    fn is_finished(&self) -> bool {
+        self.offset >= self.total_len()
+    }
+
+    fn write_remaining(
+        &self,
+        remaining_budget: usize,
+        writer: &mut dyn Write,
+    ) -> io::Result<usize> {
+        if !self.synchronized_wrapper {
+            let remaining = &self.bytes[self.offset..];
+            let bytes = &remaining[..remaining.len().min(remaining_budget)];
+            return writer.write(bytes);
+        }
+        let start_len = SYNCHRONIZED_OUTPUT_START.len();
+        let body_len = self.bytes.len();
+        let mut budget = remaining_budget;
+        let mut slices = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0;
+
+        if self.offset < start_len {
+            let available = &SYNCHRONIZED_OUTPUT_START[self.offset..];
+            let take = available.len().min(budget);
+            if take > 0 {
+                slices[count] = IoSlice::new(&available[..take]);
+                count += 1;
+                budget -= take;
+            }
+        }
+        let body_offset = self.offset.saturating_sub(start_len);
+        if budget > 0 && body_offset < body_len {
+            let available = &self.bytes[body_offset..];
+            let take = available.len().min(budget);
+            if take > 0 {
+                slices[count] = IoSlice::new(&available[..take]);
+                count += 1;
+                budget -= take;
+            }
+        }
+        let end_offset = self.offset.saturating_sub(start_len + body_len);
+        if budget > 0 && end_offset < SYNCHRONIZED_OUTPUT_END.len() {
+            let available = &SYNCHRONIZED_OUTPUT_END[end_offset..];
+            let take = available.len().min(budget);
+            if take > 0 {
+                slices[count] = IoSlice::new(&available[..take]);
+                count += 1;
+            }
+        }
+
+        debug_assert!(count > 0);
+        if count == 1 {
+            writer.write(&slices[0])
+        } else {
+            writer.write_vectored(&slices[..count])
+        }
     }
 }
 
@@ -313,7 +380,7 @@ impl OutputScheduler {
         });
         let replaceable_active_bytes = replaceable_active_index
             .and_then(|index| self.active.get(index))
-            .map_or(0, |transaction| transaction.bytes.len());
+            .map_or(0, ActiveTransaction::total_len);
         let retained_bytes = self
             .pending_bytes()
             .saturating_sub(replaceable_pending_bytes)
@@ -352,7 +419,7 @@ impl OutputScheduler {
                     && self.active[index].offset == 0
                 {
                     let bell = self.active.remove(index).expect("bell index exists");
-                    self.pending_bells = self.pending_bells.saturating_add(bell.bytes.len());
+                    self.pending_bells = self.pending_bells.saturating_add(bell.completed_bells);
                 } else {
                     index += 1;
                 }
@@ -597,7 +664,7 @@ impl OutputScheduler {
         let active = self
             .active
             .iter()
-            .map(|transaction| transaction.bytes.len().saturating_sub(transaction.offset))
+            .map(ActiveTransaction::remaining_len)
             .sum::<usize>();
         let queued = self
             .pending_bytes
@@ -675,7 +742,7 @@ impl OutputScheduler {
             .active
             .iter()
             .filter(|transaction| transaction.kind == ActiveTransactionKind::Control)
-            .map(|transaction| transaction.bytes.len().saturating_sub(transaction.offset))
+            .map(ActiveTransaction::remaining_len)
             .sum::<usize>();
         self.pending_bytes
             .iter()
@@ -814,7 +881,7 @@ impl OutputScheduler {
             if finish_started_transaction_only && transaction.offset == 0 {
                 break;
             }
-            if transaction.remaining().is_empty() {
+            if transaction.is_finished() {
                 reached_synchronization_bypass = self.finish_active_transaction();
                 if reached_synchronization_bypass {
                     break;
@@ -822,9 +889,7 @@ impl OutputScheduler {
                 continue;
             }
             let remaining_budget = budget.saturating_sub(report.bytes_written);
-            let bytes =
-                &transaction.remaining()[..transaction.remaining().len().min(remaining_budget)];
-            match writer.write(bytes) {
+            match transaction.write_remaining(remaining_budget, writer) {
                 Ok(0) => return self.fail(io::Error::from(io::ErrorKind::WriteZero)),
                 Ok(written) => {
                     transaction.offset = transaction.offset.saturating_add(written);
@@ -845,7 +910,7 @@ impl OutputScheduler {
             && self
                 .active
                 .front()
-                .is_some_and(|transaction| transaction.remaining().is_empty())
+                .is_some_and(ActiveTransaction::is_finished)
         {
             reached_synchronization_bypass = self.finish_active_transaction();
         }
@@ -897,6 +962,7 @@ impl OutputScheduler {
                 kind: match pending.class {
                     ScheduledOutputClass::Control => ActiveTransactionKind::Control,
                 },
+                synchronized_wrapper: false,
                 bytes: pending.bytes,
                 offset: 0,
                 completed_render: None,
@@ -907,6 +973,7 @@ impl OutputScheduler {
         for effect in self.pending_effects.drain(..) {
             self.active.push_back(ActiveTransaction {
                 kind: ActiveTransactionKind::Effect,
+                synchronized_wrapper: false,
                 bytes: encode_terminal_effect(&effect.event),
                 offset: 0,
                 completed_render: None,
@@ -919,20 +986,19 @@ impl OutputScheduler {
                 mut transactions,
                 predicted,
             } = render.batch;
-            let bytes = if !self.synchronized_output_supported && transactions.len() == 1 {
+            let (bytes, synchronized_wrapper) = if transactions.is_empty() {
+                (Vec::new(), self.synchronized_output_supported)
+            } else if transactions.len() == 1
+                && !contains_synchronization_marker(&transactions[0].bytes)
+            {
+                // Single-transaction batches without inline DEC 2026 markers
+                // move directly into the active transaction and emit any outer
+                // synchronized-output wrapper around them without allocating or
+                // copying the frame buffer.
                 let transaction = transactions
                     .pop()
                     .expect("a one-transaction render has one transaction");
-                if contains_synchronization_marker(&transaction.bytes) {
-                    let mut bytes = Vec::with_capacity(render.byte_len);
-                    append_without_synchronization_markers(&mut bytes, &transaction.bytes);
-                    bytes
-                } else {
-                    // Scheduled production rendering disables inline DEC 2026
-                    // wrappers. Move its usual single transaction directly
-                    // instead of allocating and copying the complete frame.
-                    transaction.bytes
-                }
+                (transaction.bytes, self.synchronized_output_supported)
             } else {
                 let mut bytes = Vec::with_capacity(render.byte_len);
                 if self.synchronized_output_supported {
@@ -944,10 +1010,11 @@ impl OutputScheduler {
                 if self.synchronized_output_supported {
                     bytes.extend_from_slice(SYNCHRONIZED_OUTPUT_END);
                 }
-                bytes
+                (bytes, false)
             };
             self.active.push_back(ActiveTransaction {
                 kind: ActiveTransactionKind::Render,
+                synchronized_wrapper,
                 bytes,
                 offset: 0,
                 completed_render: Some(TrackedRender {
@@ -963,6 +1030,7 @@ impl OutputScheduler {
             let completed_bells = self.pending_bells;
             self.active.push_back(ActiveTransaction {
                 kind: ActiveTransactionKind::Bell,
+                synchronized_wrapper: false,
                 bytes: vec![b'\x07'; self.pending_bells],
                 offset: 0,
                 completed_render: None,
@@ -1022,6 +1090,9 @@ impl OutputScheduler {
         if !self.awaiting_flush_renders.is_empty() {
             report.effects_before_last_render =
                 report.completed_effects.len() + self.awaiting_flush_effects_before_last_render;
+            report
+                .completed_renders
+                .reserve_exact(self.awaiting_flush_renders.len());
         }
         self.awaiting_flush_effects_before_last_render = 0;
         for render in self.awaiting_flush_renders.drain(..) {
@@ -1042,6 +1113,11 @@ impl OutputScheduler {
                 self.application_synchronization_bypass_generation = None;
                 report.application_synchronization_bypass_completed = Some(render.generation);
             }
+        }
+        if !self.awaiting_flush_effects.is_empty() {
+            report
+                .completed_effects
+                .reserve_exact(self.awaiting_flush_effects.len());
         }
         report
             .completed_effects
@@ -1204,9 +1280,33 @@ fn truncate_string(value: &mut String, maximum: usize) {
 }
 
 fn contains_synchronization_marker(source: &[u8]) -> bool {
-    source
-        .windows(SYNCHRONIZED_OUTPUT_START.len())
-        .any(|bytes| bytes == SYNCHRONIZED_OUTPUT_START || bytes == SYNCHRONIZED_OUTPUT_END)
+    const MARKER_PREFIX: &[u8] = b"\x1b[?2026";
+    let marker_len = SYNCHRONIZED_OUTPUT_START.len();
+    debug_assert_eq!(SYNCHRONIZED_OUTPUT_END.len(), marker_len);
+    debug_assert_eq!(MARKER_PREFIX.len() + 1, marker_len);
+
+    // DEC 2026 markers are rare in scheduled diffs and always carry '?' at
+    // offset +2, so scanning for '?' avoids stopping at every ANSI escape.
+    let mut offset = 2;
+    while offset + (marker_len - 3) < source.len() {
+        let search_end = source.len() - (marker_len - 3);
+        let Some(relative_question) = source[offset..search_end]
+            .iter()
+            .position(|byte| *byte == b'?')
+        else {
+            return false;
+        };
+        let question = offset + relative_question;
+        let start = question - 2;
+        let tail = source[start + MARKER_PREFIX.len()];
+        if &source[start..start + MARKER_PREFIX.len()] == MARKER_PREFIX
+            && (tail == b'h' || tail == b'l')
+        {
+            return true;
+        }
+        offset = question + 1;
+    }
+    false
 }
 
 fn append_without_synchronization_markers(target: &mut Vec<u8>, source: &[u8]) {

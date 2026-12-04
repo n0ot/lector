@@ -396,6 +396,206 @@ fn scheduler_owns_exactly_one_outer_synchronized_output_boundary() {
 }
 
 #[test]
+fn single_transaction_wrapper_streams_clean_batches_across_replacement_and_partial_writes() {
+    let mut scheduler = OutputScheduler::new(
+        OutputSchedulerConfig {
+            write_budget_bytes: 5,
+            ..config()
+        },
+        true,
+    );
+    let first = accessibility_bundle(10);
+    let replacement = accessibility_bundle(20);
+    let second = accessibility_bundle(30);
+    scheduler.enqueue_render_with_accessibility(batch(b"stale", 10), first, 0);
+
+    let mut blocked_writer = ScriptedWriter::new([WriteStep::Error(io::ErrorKind::WouldBlock)]);
+    let blocked = scheduler
+        .drain_ready(4, false, &mut blocked_writer)
+        .expect("block before writing the outer synchronization wrapper");
+    assert!(blocked.blocked);
+    assert!(!scheduler.has_started_render_work());
+    assert_eq!(
+        scheduler.pending_bytes(),
+        b"stale".len() + SYNC_START.len() + SYNC_END.len()
+    );
+
+    assert_eq!(
+        scheduler.enqueue_render_with_accessibility(batch(b"fresh", 20), replacement.clone(), 5),
+        EnqueueOutcome::ReplacedObsoleteRender,
+        "an unstarted active wrapped render must still be replaceable"
+    );
+    assert_eq!(
+        scheduler.pending_bytes(),
+        b"fresh".len() + SYNC_START.len() + SYNC_END.len()
+    );
+
+    let mut partial_writer = ScriptedWriter::new([
+        WriteStep::Count(3),
+        WriteStep::Error(io::ErrorKind::WouldBlock),
+    ]);
+    scheduler.notify_writable();
+    let partial = scheduler
+        .drain_ready(9, false, &mut partial_writer)
+        .expect("partially write the outer synchronization start");
+    assert!(partial.blocked);
+    assert_eq!(partial.bytes_written, 3);
+    assert_eq!(partial_writer.bytes, &SYNC_START[..3]);
+    assert!(scheduler.has_started_render_work());
+    assert_eq!(
+        scheduler.pending_bytes(),
+        b"fresh".len() + SYNC_START.len() + SYNC_END.len() - 3
+    );
+
+    assert_eq!(
+        scheduler.enqueue_render_with_accessibility(batch(b"second", 30), second.clone(), 10),
+        EnqueueOutcome::Queued,
+        "a render whose outer synchronization wrapper started cannot be replaced"
+    );
+
+    scheduler.notify_writable();
+    let mut completed = Vec::new();
+    for step in 0..16 {
+        let report = scheduler
+            .drain_ready(10 + step, true, &mut partial_writer)
+            .expect("finish budgeted wrapped writes");
+        completed.extend(report.completed_renders);
+        if !scheduler.has_render_work() {
+            break;
+        }
+    }
+    assert!(!scheduler.has_render_work());
+    assert_eq!(scheduler.pending_bytes(), 0);
+    assert_eq!(
+        partial_writer.bytes,
+        [
+            SYNC_START, b"fresh", SYNC_END, SYNC_START, b"second", SYNC_END
+        ]
+        .concat()
+    );
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].geometry.cols, 20);
+    assert_eq!(completed[0].accessibility, replacement);
+    assert_eq!(completed[1].geometry.cols, 30);
+    assert_eq!(completed[1].accessibility, second);
+}
+
+#[test]
+fn single_and_multi_transaction_batches_strip_inline_markers_and_preserve_edge_bytes() {
+    for supported in [false, true] {
+        // Near-miss sequences (shorter than 8 bytes, '?' without prefix, wrong
+        // suffix) must pass through untouched without false stripping.
+        let near_miss = b"?2026h?\x1b[?2026x\x1b[?2026";
+        let mut scheduler = OutputScheduler::new(config(), supported);
+        scheduler.enqueue_render(batch(near_miss, 10), 0);
+        let mut output = Vec::new();
+        scheduler
+            .drain_ready(4, false, &mut output)
+            .expect("drain near-miss batch");
+        let expected_near_miss = if supported {
+            [SYNC_START, near_miss.as_slice(), SYNC_END].concat()
+        } else {
+            near_miss.to_vec()
+        };
+        assert_eq!(output, expected_near_miss, "supported={supported}");
+
+        // Single transaction with inline markers strips them for both states.
+        output.clear();
+        scheduler.enqueue_render(
+            batch(&[b"a", SYNC_START, b"b", SYNC_END, b"c"].concat(), 11),
+            10,
+        );
+        scheduler
+            .drain_ready(14, false, &mut output)
+            .expect("drain single transaction with inline markers");
+        let expected_single = if supported {
+            [SYNC_START, b"abc", SYNC_END].concat()
+        } else {
+            b"abc".to_vec()
+        };
+        assert_eq!(output, expected_single, "supported={supported}");
+
+        // Multi-transaction batches strip inline markers and coalesce cleanly.
+        output.clear();
+        let multi = RenderBatch::new(
+            vec![
+                OutputTransaction::new([b"x", SYNC_START].concat()),
+                OutputTransaction::new([SYNC_END, b"y"].concat()),
+            ],
+            PresentedScene::blank(TerminalGeometry::from_cells(3, 12)),
+        );
+        scheduler.enqueue_render(multi, 20);
+        scheduler
+            .drain_ready(24, false, &mut output)
+            .expect("drain multi-transaction batch");
+        let expected_multi = if supported {
+            [SYNC_START, b"xy", SYNC_END].concat()
+        } else {
+            b"xy".to_vec()
+        };
+        assert_eq!(output, expected_multi, "supported={supported}");
+
+        // Empty transaction lists still maintain outer synchronization bounds
+        // when supported and complete cleanly without lingering pending bytes.
+        output.clear();
+        let empty = RenderBatch::new(
+            Vec::new(),
+            PresentedScene::blank(TerminalGeometry::from_cells(3, 13)),
+        );
+        scheduler.enqueue_render(empty, 30);
+        let empty_report = scheduler
+            .drain_ready(34, false, &mut output)
+            .expect("drain empty transaction batch");
+        let expected_empty = if supported {
+            [SYNC_START, SYNC_END].concat()
+        } else {
+            Vec::new()
+        };
+        assert_eq!(output, expected_empty, "supported={supported}");
+        assert_eq!(empty_report.completed_renders.len(), 1);
+        assert_eq!(scheduler.pending_bytes(), 0);
+    }
+}
+
+#[test]
+fn multiple_renders_complete_in_a_single_drain_with_ordered_receipts() {
+    let mut scheduler = OutputScheduler::new(config(), true);
+    let first_bundle = accessibility_bundle(10);
+    let second_bundle = accessibility_bundle(20);
+    scheduler.enqueue_render_with_accessibility(batch(b"first", 10), first_bundle.clone(), 0);
+    let mut writer = FlushScriptedWriter {
+        bytes: Vec::new(),
+        flushes: VecDeque::from([io::ErrorKind::WouldBlock]),
+    };
+
+    let blocked = scheduler
+        .drain_ready(4, false, &mut writer)
+        .expect("write first render before flush blocks");
+    assert!(blocked.blocked);
+    assert!(blocked.completed_renders.is_empty());
+
+    scheduler.enqueue_render_with_accessibility(batch(b"second", 20), second_bundle.clone(), 5);
+    scheduler.notify_writable();
+    let completed = scheduler
+        .drain_ready(9, true, &mut writer)
+        .expect("flush prior render and complete queued render in one drain");
+
+    assert_eq!(
+        writer.bytes,
+        [
+            SYNC_START, b"first", SYNC_END, SYNC_START, b"second", SYNC_END
+        ]
+        .concat()
+    );
+    assert_eq!(completed.completed_renders.len(), 2);
+    assert_eq!(completed.completed_renders[0].geometry.cols, 10);
+    assert_eq!(completed.completed_renders[0].accessibility, first_bundle);
+    assert_eq!(completed.completed_renders[1].geometry.cols, 20);
+    assert_eq!(completed.completed_renders[1].accessibility, second_bundle);
+    assert_eq!(scheduler.pending_bytes(), 0);
+}
+
+#[test]
 fn pending_render_accounting_tracks_a_synchronization_capability_change() {
     let mut scheduler = OutputScheduler::new(config(), false);
     scheduler.enqueue_render(batch(b"frame", 20), 0);
