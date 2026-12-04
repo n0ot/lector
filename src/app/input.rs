@@ -389,20 +389,31 @@ impl App {
         self.view_transition_key_presses.remove(&key_id);
 
         let binding_name = self.key_event_binding_name(key_event);
-        let is_speech_control_command = binding_name
+        let (is_speech_control_command, preempts_tmux_prefix) = binding_name
             .as_deref()
             .and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))
-            .is_some_and(|binding| {
-                matches!(
-                    binding,
-                    Binding::Builtin(
-                        commands::Action::PauseSpeaking
-                            | commands::Action::CancelSpeaking
-                            | commands::Action::ResumeSpeaking
-                            | commands::Action::ToggleSpeaking
-                            | commands::Action::DecreaseSpeechRate
-                            | commands::Action::IncreaseSpeechRate
-                    )
+            .map_or((false, false), |binding| {
+                (
+                    matches!(
+                        binding,
+                        Binding::Builtin(
+                            commands::Action::PauseSpeaking
+                                | commands::Action::CancelSpeaking
+                                | commands::Action::ResumeSpeaking
+                                | commands::Action::ToggleSpeaking
+                                | commands::Action::DecreaseSpeechRate
+                                | commands::Action::IncreaseSpeechRate
+                        )
+                    ),
+                    matches!(
+                        binding,
+                        Binding::Builtin(
+                            commands::Action::OpenTmuxConnectionChooser
+                                | commands::Action::OpenPendingTmuxPanes
+                                | commands::Action::DetachTmuxConnection
+                                | commands::Action::ForceAbandonTmuxGateway
+                        )
+                    ),
                 )
             });
         self.update_last_key(sr, raw, true, !is_speech_control_command)?;
@@ -416,20 +427,6 @@ impl App {
             return self.dispatch_key_to_view(sr, &key, raw, pty_out, term_out);
         }
 
-        let preempts_tmux_prefix = binding_name
-            .as_deref()
-            .and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))
-            .is_some_and(|binding| {
-                matches!(
-                    binding,
-                    Binding::Builtin(
-                        commands::Action::OpenTmuxConnectionChooser
-                            | commands::Action::OpenPendingTmuxPanes
-                            | commands::Action::DetachTmuxConnection
-                            | commands::Action::ForceAbandonTmuxGateway
-                    )
-                )
-            });
         if !preempts_tmux_prefix && self.handle_tmux_prefix_key(sr, &key, term_out)? {
             self.consumed_key_presses.insert(key_id);
             return Ok(());
@@ -674,18 +671,11 @@ impl App {
             sr.speak("this key is unmapped", false)?;
             self.consumed_key_presses.insert(key_id);
         } else {
-            if matches!(
+            let table_mode = matches!(
                 sr.input_mode(),
                 crate::keymap::InputMode::Table | crate::keymap::InputMode::TableSetup
-            ) {
-                if sr.hook_on_key_unhandled(binding_name.as_deref(), sr.input_mode())? {
-                    self.consumed_key_presses.insert(key_id);
-                    return Ok(());
-                }
-                self.consumed_key_presses.insert(key_id);
-                return Ok(());
-            }
-            if sr.hook_on_key_unhandled(binding_name.as_deref(), sr.input_mode())? {
+            );
+            if sr.hook_on_key_unhandled(binding_name.as_deref(), sr.input_mode())? || table_mode {
                 self.consumed_key_presses.insert(key_id);
                 return Ok(());
             }

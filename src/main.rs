@@ -895,6 +895,1065 @@ fn default_config_path() -> Result<PathBuf> {
     .ok_or_else(|| anyhow!("cannot get config directory"))
 }
 
+#[derive(Parser)]
+#[clap(author, version, about)]
+struct Cli {
+    /// Lector will spawn this shell when it starts
+    #[clap(long, short = 's', env)]
+    shell: Option<std::path::PathBuf>,
+    /// Load Lua configuration from this file
+    #[clap(long, conflicts_with = "no_config")]
+    config: Option<PathBuf>,
+    /// Start with defaults instead of loading Lua configuration
+    #[clap(long, conflicts_with = "config")]
+    no_config: bool,
+    /// Enable debug logging
+    #[clap(long, env)]
+    log: bool,
+    /// Write structured debug logging to this file (also enables --log)
+    #[clap(long, env = "LECTOR_LOG_FILE")]
+    log_file: Option<std::path::PathBuf>,
+    /// Run Lector's internal native speech host
+    #[clap(long, hide = true)]
+    native_speech_server: bool,
+    /// Expected parent process for the internal native speech host
+    #[clap(long, hide = true, requires = "native_speech_server")]
+    native_speech_parent_pid: Option<u32>,
+    #[command(subcommand)]
+    command: Option<CliCommand>,
+}
+
+#[derive(Subcommand)]
+enum CliCommand {
+    /// Run the cross-platform Lector speech host over stdin/stdout.
+    Tts(tts::host::Options),
+}
+
+struct DiagnosticsShutdownGuard;
+
+impl Drop for DiagnosticsShutdownGuard {
+    fn drop(&mut self) {
+        diagnostics::shutdown(time::Duration::from_millis(250));
+    }
+}
+
+struct HardExitWatchdog {
+    cancel: std::sync::mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl HardExitWatchdog {
+    fn arm(deadline: time::Instant, signal: Option<i32>) -> Option<Self> {
+        let (cancel, receiver) = std::sync::mpsc::channel();
+        let exit_status = signal.map_or(1, |signal| 128_i32.saturating_add(signal));
+        let worker = thread::Builder::new()
+            .name("lector-shutdown-watchdog".to_owned())
+            .spawn(move || {
+                let remaining = deadline.saturating_duration_since(time::Instant::now());
+                if matches!(
+                    receiver.recv_timeout(remaining),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    // The deadline covers cleanup outside the event reactor as
+                    // well: terminal restoration, speech, diagnostics, and
+                    // child reaping. At this point graceful work has already
+                    // exhausted its budget, so avoid running any more drops.
+                    unsafe { nix::libc::_exit(exit_status) };
+                }
+            })
+            .ok()?;
+        Some(Self {
+            cancel,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for HardExitWatchdog {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn arm_hard_exit_watchdog(
+    watchdog: &mut Option<HardExitWatchdog>,
+    deadline: time::Instant,
+    signal: Option<i32>,
+) {
+    if watchdog.is_none() {
+        *watchdog = HardExitWatchdog::arm(deadline, signal);
+    }
+}
+
+fn install_second_termination_signal_exit() -> Result<Arc<AtomicBool>> {
+    let armed = Arc::new(AtomicBool::new(false));
+    for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
+        // Registration order is significant. The first signal observes false,
+        // then arms the flag and enters Lector's graceful path. Any subsequent
+        // termination signal exits directly from signal-hook, including while
+        // cleanup is outside the event reactor.
+        signal_hook::flag::register_conditional_shutdown(
+            signal,
+            128_i32.saturating_add(signal),
+            Arc::clone(&armed),
+        )
+        .with_context(|| format!("install forced shutdown handler for signal {signal}"))?;
+        signal_hook::flag::register(signal, Arc::clone(&armed))
+            .with_context(|| format!("install shutdown arming handler for signal {signal}"))?;
+    }
+    Ok(armed)
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Some(CliCommand::Tts(options)) = cli.command.as_ref() {
+        return tts::host::run_with_options(options);
+    }
+    if cli.native_speech_server {
+        return lector::native_tts_server::run(cli.native_speech_parent_pid);
+    }
+    let shell = cli
+        .shell
+        .as_ref()
+        .ok_or_else(|| anyhow!("--shell is required"))?;
+    // Resolve the environment fallback ourselves so an explicit --no-config
+    // can recover even when LECTOR_CONFIG points at a broken file. Clap would
+    // otherwise treat an env-provided value as conflicting CLI input.
+    let configured_path = requested_config_path(
+        cli.config.clone(),
+        cli.no_config,
+        std::env::var_os("LECTOR_CONFIG"),
+    );
+    let required_config = configured_path.is_some();
+    let conf_file = match configured_path {
+        Some(path) => path,
+        None if cli.no_config => PathBuf::new(),
+        None => default_config_path()?,
+    };
+    if required_config && !conf_file.is_file() {
+        anyhow::bail!("configuration file does not exist: {}", conf_file.display());
+    }
+    let load_config = !cli.no_config;
+    let logging_enabled = cli.log || cli.log_file.is_some();
+    let terminal_geometry =
+        pty::terminal_geometry(std::io::stdin().as_fd()).context("cannot get terminal size")?;
+
+    // Keep PTY creation ahead of the speech host and anything else that may
+    // start threads. Unix PTY launchers still require a small post-fork setup
+    // window.
+    let init_term_attrs =
+        termios::tcgetattr(std::io::stdin().as_fd()).context("read terminal settings")?;
+    let virtual_environment = pty::compatible_terminal_environment();
+    let mut process = pty::Process::spawn_with_geometry_and_environment(
+        shell,
+        std::iter::empty::<&str>(),
+        terminal_geometry,
+        &init_term_attrs,
+        Some(&virtual_environment),
+    )
+    .context("spawn child process")?;
+
+    // portable-pty performs Unix child setup after fork. Do not start even a
+    // diagnostics worker until that fork boundary has completed.
+    if logging_enabled {
+        diagnostics::initialize(cli.log_file.as_deref())?;
+        diagnostics::event("main", "startup", &format!("shell={}", shell.display()));
+    }
+    // Declared before the ordinary cleanup guards so it is canceled only
+    // after their drops have completed.
+    let mut hard_exit_watchdog = None;
+    let diagnostics_shutdown = DiagnosticsShutdownGuard;
+    let _second_signal_exit_armed = install_second_termination_signal_exit()?;
+
+    let mut physical_profile = PhysicalTerminalProfile::conservative(terminal_geometry);
+    if let Some(term) = std::env::var_os("TERM")
+        && let Some(terminfo) = TerminfoCapabilities::detect(&term)
+    {
+        physical_profile.apply_terminfo(&terminfo);
+    }
+    if std::env::var("COLORTERM")
+        .ok()
+        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "truecolor" | "24bit"))
+    {
+        physical_profile.true_color = true;
+    }
+    let overrides = CapabilityOverrides::from_environment().map_err(anyhow::Error::msg)?;
+    physical_profile.apply_overrides(&overrides);
+
+    let supervisor = speech::supervisor::Supervisor::default();
+    let speech_supervisor = supervisor.handle();
+    let shutdown_supervisor = speech_supervisor.clone();
+    let speech_driver: Box<dyn speech::Driver> = Box::new(
+        speech::worker::BoundedAsyncDriver::new_with_shutdown(supervisor, move || {
+            shutdown_supervisor.terminate();
+        })
+        .context("start bounded speech worker")?,
+    );
+    let speech = speech::Speech::new(speech_driver);
+    let mut screen_reader = ScreenReader::new(speech);
+    let view_stack = views::ViewStack::new(Box::new(views::PtyView::new_with_geometry(
+        terminal_geometry,
+    )));
+    let mut app = app::App::new(view_stack)?;
+    app.set_physical_profile(physical_profile);
+    app.set_logging(logging_enabled);
+    app.enable_output_scheduler(Default::default());
+
+    let mut event_loop_started = false;
+    let mut termination_signal = None;
+    let mut shutdown_deadline = None;
+    let setup_result = lua::setup(
+        conf_file.clone(),
+        load_config,
+        &mut screen_reader,
+        |screen_reader| {
+            let spec = screen_reader.speech_server_spec().clone();
+            match start_configured_speech(screen_reader, spec, &speech_supervisor)? {
+                StartupSpeechOutcome::Ready(signals) => {
+                    event_loop_started = true;
+                    let exit = do_events(
+                        screen_reader,
+                        &mut app,
+                        &mut process,
+                        EventStartup {
+                            initial_message: None,
+                            config_path: Some(&conf_file),
+                            signals,
+                        },
+                        &speech_supervisor,
+                        &init_term_attrs,
+                        &mut hard_exit_watchdog,
+                    )?;
+                    termination_signal = exit.termination_signal;
+                    shutdown_deadline = Some(exit.shutdown_deadline);
+                }
+                StartupSpeechOutcome::Terminated(signal) => {
+                    termination_signal = Some(signal);
+                    shutdown_deadline = Some(time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
+                }
+            }
+            Ok(())
+        },
+    );
+    let result = match setup_result {
+        Ok(()) => Ok(()),
+        Err(err)
+            if setup_failure_action(event_loop_started)
+                == SetupFailureAction::ShowConfigurationError =>
+        {
+            let configuration_error = format!(
+                "Error loading config file: {}\n\n{}",
+                conf_file.display(),
+                err
+            );
+            diagnostics::event("configuration", "load-error", &configuration_error);
+            // A broken init.lua must still leave the error UI accessible. Drop
+            // any partially queued startup announcements, then retain every
+            // successfully applied setting while retrying the configured
+            // speech host. If that host itself was the invalid setting, fall
+            // back to native speech so the overlay still has a chance to talk.
+            screen_reader.cancel_speaking()?;
+            match start_speech_for_configuration_error(&mut screen_reader, &speech_supervisor)? {
+                StartupSpeechOutcome::Ready(signals) => {
+                    event_loop_started = true;
+                    let exit = do_events(
+                        &mut screen_reader,
+                        &mut app,
+                        &mut process,
+                        EventStartup {
+                            initial_message: Some(configuration_error),
+                            config_path: None,
+                            signals,
+                        },
+                        &speech_supervisor,
+                        &init_term_attrs,
+                        &mut hard_exit_watchdog,
+                    )?;
+                    termination_signal = exit.termination_signal;
+                    shutdown_deadline = Some(exit.shutdown_deadline);
+                }
+                StartupSpeechOutcome::Terminated(signal) => {
+                    termination_signal = Some(signal);
+                    shutdown_deadline = Some(time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
+                }
+            }
+            Ok(())
+        }
+        Err(err) => Err(runtime_setup_error(err)),
+    };
+    // Clean up before returning the above result.
+    if let Err(err) = termios::tcsetattr(
+        std::io::stdin().as_fd(),
+        termios::SetArg::TCSADRAIN,
+        &init_term_attrs,
+    ) {
+        eprintln!("failed to restore terminal settings: {err}");
+    }
+    screen_reader.shutdown_speech();
+    if event_loop_started && shutdown_deadline.is_none() {
+        shutdown_deadline = Some(time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
+    }
+    if let Some(deadline) = shutdown_deadline {
+        arm_hard_exit_watchdog(&mut hard_exit_watchdog, deadline, termination_signal);
+    }
+    if let Some(deadline) = shutdown_deadline {
+        process.terminate_with_timeout(deadline.saturating_duration_since(time::Instant::now()));
+    } else {
+        process.terminate();
+    }
+    if let Some(signal) = termination_signal {
+        // Signal handlers deliberately return here first so owned subprocesses
+        // and diagnostics are shut down before restoring the signal's default
+        // disposition. A hard SIGKILL cannot run cleanup, which is why the
+        // built-in speech helper also has an independent parent watchdog.
+        drop(screen_reader);
+        drop(process);
+        drop(diagnostics_shutdown);
+        signal_hook::low_level::emulate_default_handler(signal)
+            .with_context(|| format!("terminate lector with signal {signal}"))?;
+    }
+    result
+}
+
+struct EventStartup<'a> {
+    initial_message: Option<String>,
+    config_path: Option<&'a std::path::Path>,
+    signals: Signals,
+}
+
+struct EventExit {
+    termination_signal: Option<i32>,
+    shutdown_deadline: time::Instant,
+}
+
+fn do_events(
+    sr: &mut ScreenReader,
+    app: &mut app::App,
+    process: &mut pty::Process,
+    startup: EventStartup<'_>,
+    speech_supervisor: &speech::supervisor::SupervisorHandle,
+    initial_term_attrs: &termios::Termios,
+    hard_exit_watchdog: &mut Option<HardExitWatchdog>,
+) -> Result<EventExit> {
+    let EventStartup {
+        initial_message,
+        config_path: startup_config_path,
+        mut signals,
+    } = startup;
+    // This fallback is deliberately declared before the nonblocking
+    // descriptor guards below. Rust drops locals in reverse order, so an
+    // unwind restores the descriptor flags before this writes its final reset.
+    let mut emergency_terminal = EmergencyTerminalGuard::new(initial_term_attrs);
+    let mut pty_stream = process.stream().context("get PTY stream")?;
+    let _nonblocking_pty =
+        NonblockingFdGuard::enable(pty_stream.as_fd()).context("make child PTY nonblocking")?;
+    // Set stdin to raw, so that input is read character by character,
+    // and so that signals like SIGINT aren't sent when pressing keys like ^C.
+    pty::set_raw(std::io::stdin().as_fd()).context("set STDIN to raw")?;
+    emergency_terminal.arm();
+
+    // Set up a mio poll, to select between reading from stdin, and the PTY.
+    const STDIN_TOKEN: mio::Token = mio::Token(0);
+    const PTY_TOKEN: mio::Token = mio::Token(1);
+    const SIGNALS_TOKEN: mio::Token = mio::Token(2);
+    const STDOUT_TOKEN: mio::Token = mio::Token(3);
+    const SPEECH_TOKEN: mio::Token = mio::Token(4);
+    let mut startup_hook_path = if sr.has_on_startup_hook() {
+        startup_config_path
+            .map(|path| {
+                path.to_str()
+                    .ok_or_else(|| anyhow!("configuration path is not valid UTF-8"))
+                    .map(str::to_owned)
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let mut poll = mio::Poll::new()?;
+    let speech_waker = Arc::new(mio::Waker::new(poll.registry(), SPEECH_TOKEN)?);
+    speech_supervisor.set_waker(Arc::clone(&speech_waker));
+    let stdin_fd = std::io::stdin().as_raw_fd();
+    let mut stdin_source = mio::unix::SourceFd(&stdin_fd);
+    let mut stdin_registered = startup_hook_path.is_none();
+    if stdin_registered {
+        poll.registry()
+            .register(&mut stdin_source, STDIN_TOKEN, mio::Interest::READABLE)?;
+    }
+    let pty_fd = pty_stream.as_raw_fd();
+    let mut pty_source = mio::unix::SourceFd(&pty_fd);
+    poll.registry()
+        .register(&mut pty_source, PTY_TOKEN, mio::Interest::READABLE)?;
+    poll.registry()
+        .register(&mut signals, SIGNALS_TOKEN, mio::Interest::READABLE)?;
+
+    // Main event loop
+    let mut stdin = std::io::stdin().lock();
+    let mut stdout = std::io::stdout().lock();
+    let FocusModeQueryResult {
+        was_enabled: focus_was_enabled,
+        pending_input: mut startup_buffered_input,
+    } = query_focus_mode(&mut stdin, &mut stdout);
+    emergency_terminal.set_prior_focus_mode(focus_was_enabled);
+    let mut nonblocking_input =
+        NonblockingFdGuard::enable(stdin.as_fd()).context("make terminal input nonblocking")?;
+    let stdout_fd = stdout.as_raw_fd();
+    let mut nonblocking_output =
+        NonblockingFdGuard::enable(stdout.as_fd()).context("make terminal output nonblocking")?;
+    let mut stdout_source = mio::unix::SourceFd(&stdout_fd);
+    let mut stdout_registered = false;
+    let mut pty_writable_registered = false;
+    let mut events = mio::Events::with_capacity(1024);
+    app.configure_physical_terminal(focus_was_enabled);
+    app.activate_physical_terminal(&mut stdout)?;
+    app.flush_pending_clipboard_writes(sr, &mut stdout)?;
+    let mut termination_signal = None;
+    let mut shutdown_deadline = None;
+    let mut force_shutdown = false;
+
+    let event_result = (|| -> Result<()> {
+        app.start_capability_probes(&mut stdout)?;
+        let startup_output = app.drain_scheduled_output(&mut stdout, true)?;
+        if startup_output.blocked {
+            poll.registry()
+                .register(&mut stdout_source, STDOUT_TOKEN, mio::Interest::WRITABLE)?;
+            stdout_registered = true;
+        }
+        if let Some(message) = initial_message {
+            app.show_message(sr, "Lector Error", &message, &mut stdout)?;
+        }
+        // Capture the child output which is already available when Lector
+        // takes ownership of the physical terminal. Each drain is bounded on
+        // its own, and this outer gate prevents a continuously-writing child
+        // from postponing the ready hook forever.
+        let startup_drain_started = time::Instant::now();
+        let mut startup_drain_turns = 1_usize;
+        let mut startup_pty = drain_application_pty(app, sr, &mut pty_stream, &mut stdout)?;
+        let mut startup_received_pty_output = startup_pty.received_output();
+        while startup_pty.drain_again()
+            && startup_drain_turns < STARTUP_PTY_DRAIN_MAX_TURNS
+            && startup_drain_started.elapsed() < STARTUP_PTY_DRAIN_MAX_TIME
+        {
+            startup_pty = drain_application_pty(app, sr, &mut pty_stream, &mut stdout)?;
+            startup_received_pty_output |= startup_pty.received_output();
+            startup_drain_turns = startup_drain_turns.saturating_add(1);
+        }
+        if startup_pty.is_eof() {
+            let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
+            shutdown_deadline = Some(deadline);
+            arm_hard_exit_watchdog(hard_exit_watchdog, deadline, None);
+            app.handle_pty_eof(sr, &mut stdout)?;
+            let _ = drain_scheduled_output_until(
+                app,
+                &mut stdout,
+                shutdown_deadline.expect("startup EOF armed a shutdown deadline"),
+            )?;
+            return Ok(());
+        }
+        let mut pty_drain_pending = startup_pty.drain_again();
+        let mut stdin_drain_pending = !startup_buffered_input.is_empty();
+        // A nonblocking read immediately after the terminal handoff commonly
+        // races the child's first write. Start the full grace window only
+        // after focus negotiation, activation, and that first empty drain have
+        // completed. This is a one-shot startup deadline, not a poll cadence.
+        let mut startup_silent_child_deadline = startup_hook_path
+            .as_ref()
+            .filter(|_| !startup_received_pty_output)
+            .map(|_| time::Instant::now() + STARTUP_SILENT_CHILD_TIMEOUT);
+
+        // A blocked lifecycle write remains owned by the registered stdout
+        // readiness path. Otherwise, attempt the initial compositor flush
+        // now. Never force this drain: force would pierce an application's
+        // open DEC 2026 transaction and expose a working Neovim frame.
+        let startup_frame_output = if stdout_registered {
+            None
+        } else {
+            let report = app.drain_scheduled_output(&mut stdout, false)?;
+            if report.blocked {
+                poll.registry().register(
+                    &mut stdout_source,
+                    STDOUT_TOKEN,
+                    mio::Interest::WRITABLE,
+                )?;
+                stdout_registered = true;
+            }
+            Some(report)
+        };
+        let startup_child_ready = startup_received_pty_output
+            || startup_silent_child_deadline
+                .is_none_or(|deadline| time::Instant::now() >= deadline);
+        if startup_child_ready && !startup_received_pty_output {
+            startup_silent_child_deadline = None;
+        }
+        if startup_hook_path.is_some()
+            && startup_child_ready
+            && startup_frame_output.as_ref().is_some_and(|report| {
+                !report.blocked
+                    && !report.write_budget_exhausted
+                    && !app.application_synchronization_holds_output()
+            })
+        {
+            run_pending_startup_hook(
+                sr,
+                &mut startup_hook_path,
+                &poll,
+                &mut stdin_source,
+                STDIN_TOKEN,
+                &mut stdin_registered,
+                &mut stdin_drain_pending,
+                speech_supervisor,
+            )?;
+        }
+        service_speech_supervisor(sr, speech_supervisor)?;
+        loop {
+            if shutdown_deadline.is_none() {
+                service_speech_supervisor(sr, speech_supervisor)?;
+                app.present_pending_runtime_error(sr, &mut stdout)?;
+            }
+            let mut effective_poll_timeout: Option<time::Duration> = None;
+            if let Some(deadline) = shutdown_deadline {
+                if force_shutdown || !app.tmux_shutdown_pending() {
+                    return Ok(());
+                }
+                if time::Instant::now() >= deadline {
+                    diagnostics::event(
+                        "event-loop",
+                        "shutdown-timeout",
+                        "global cleanup exceeded 2 seconds",
+                    );
+                    return Ok(());
+                }
+                let remaining = deadline.saturating_duration_since(time::Instant::now());
+                effective_poll_timeout = Some(
+                    app.tmux_shutdown_timeout()
+                        .map_or(remaining, |attempt| attempt.min(remaining)),
+                );
+            } else if let Some(output_timeout) = app.scheduled_output_timeout() {
+                effective_poll_timeout = Some(
+                    effective_poll_timeout
+                        .map_or(output_timeout, |current| current.min(output_timeout)),
+                );
+            }
+            if shutdown_deadline.is_none()
+                && startup_hook_path.is_some()
+                && !startup_received_pty_output
+                && startup_silent_child_deadline.is_some()
+            {
+                effective_poll_timeout = startup_deadline_poll_timeout(
+                    effective_poll_timeout,
+                    &mut startup_silent_child_deadline,
+                    time::Instant::now(),
+                    stdout_registered,
+                );
+            }
+            if pty_drain_pending
+                || (shutdown_deadline.is_none()
+                    && startup_hook_path.is_none()
+                    && stdin_drain_pending)
+            {
+                effective_poll_timeout = Some(time::Duration::from_millis(0));
+            }
+            if shutdown_deadline.is_none() {
+                effective_poll_timeout =
+                    stdout_retry_poll_timeout(effective_poll_timeout, stdout_registered);
+            }
+            poll.poll(&mut events, effective_poll_timeout)
+                .or_else(|e| {
+                    if e.kind() == ErrorKind::Interrupted {
+                        events.clear();
+                        Ok(())
+                    } else {
+                        Err(e)
+                    }
+                })?;
+
+            let mut pty_ready = pty_drain_pending;
+            pty_drain_pending = false;
+            let mut stdin_ready = stdin_drain_pending;
+            stdin_drain_pending = false;
+            let mut speech_ready = false;
+            for event in events.iter() {
+                match event.token() {
+                    STDIN_TOKEN => stdin_ready = true,
+                    PTY_TOKEN => {
+                        if event.is_readable() {
+                            pty_ready = true;
+                        }
+                        if event.is_writable() {
+                            let report = pty_stream
+                                .drain_pending_writes()
+                                .context("drain buffered child PTY input")?;
+                            diagnostics::event(
+                                "event-loop",
+                                "pty-write-ready",
+                                &format!(
+                                    "written={} blocked={} pending={}",
+                                    report.bytes_written,
+                                    report.blocked,
+                                    pty_stream.pending_write_bytes()
+                                ),
+                            );
+                        }
+                    }
+                    SIGNALS_TOKEN => {
+                        for signal in signals.pending() {
+                            if shutdown_deadline.is_some() {
+                                if matches!(
+                                    terminal_signal_action(signal),
+                                    Some(TerminalSignalAction::Shutdown(_))
+                                ) {
+                                    diagnostics::event(
+                                        "event-loop",
+                                        "forced-shutdown-signal",
+                                        &signal.to_string(),
+                                    );
+                                    force_shutdown = true;
+                                    shutdown_deadline = Some(time::Instant::now());
+                                }
+                                continue;
+                            }
+                            match terminal_signal_action(signal) {
+                                Some(TerminalSignalAction::Resize) => {
+                                    let geometry =
+                                        pty::terminal_geometry(std::io::stdin().as_fd())?;
+                                    process.resize_with_geometry(geometry)?;
+                                    app.on_resize_with_geometry(geometry, &mut stdout)?;
+                                }
+                                Some(TerminalSignalAction::Suspend) => {
+                                    app.suspend_physical_terminal(&mut stdout)?;
+                                    nonblocking_output.restore()?;
+                                    nonblocking_input.restore()?;
+                                    drain_scheduled_output_to_boundary(app, &mut stdout)?;
+                                    termios::tcsetattr(
+                                        std::io::stdin().as_fd(),
+                                        termios::SetArg::TCSADRAIN,
+                                        initial_term_attrs,
+                                    )
+                                    .context("restore terminal settings before suspend")?;
+                                    signal_hook::low_level::emulate_default_handler(SIGTSTP)
+                                        .context("suspend lector")?;
+
+                                    // SIGCONT is necessarily what lets execution return here.
+                                    // Reclaim immediately so no input or output is processed
+                                    // while the terminal remains in its restored state. The
+                                    // queued SIGCONT action below is deliberately idempotent.
+                                    pty::set_raw(std::io::stdin().as_fd())
+                                        .context("set STDIN to raw after resume")?;
+                                    nonblocking_input.enable_again()?;
+                                    nonblocking_output.enable_again()?;
+                                    app.resume_physical_terminal(&mut stdout)?;
+                                }
+                                Some(TerminalSignalAction::Resume) => {
+                                    pty::set_raw(std::io::stdin().as_fd())
+                                        .context("set STDIN to raw after SIGCONT")?;
+                                    nonblocking_input.enable_again()?;
+                                    nonblocking_output.enable_again()?;
+                                    app.resume_physical_terminal(&mut stdout)?;
+                                }
+                                Some(TerminalSignalAction::Shutdown(signal)) => {
+                                    diagnostics::event(
+                                        "event-loop",
+                                        "shutdown-signal",
+                                        &signal.to_string(),
+                                    );
+                                    termination_signal = Some(signal);
+                                    let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
+                                    shutdown_deadline = Some(deadline);
+                                    arm_hard_exit_watchdog(
+                                        hard_exit_watchdog,
+                                        deadline,
+                                        Some(signal),
+                                    );
+                                    app.begin_tmux_shutdown(sr, &mut stdout)?;
+                                    if stdin_registered {
+                                        poll.registry().deregister(&mut stdin_source)?;
+                                        stdin_registered = false;
+                                    }
+                                    stdin_drain_pending = false;
+                                    startup_buffered_input.clear();
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    STDOUT_TOKEN => app.notify_scheduled_output_writable(),
+                    SPEECH_TOKEN => speech_ready = true,
+                    _ => unreachable!("encountered unknown event"),
+                }
+            }
+
+            if speech_ready && shutdown_deadline.is_none() {
+                service_speech_supervisor(sr, speech_supervisor)?;
+            }
+
+            if pty_ready {
+                let pty = drain_application_pty(app, sr, &mut pty_stream, &mut stdout)?;
+                startup_received_pty_output |= pty.received_output();
+                pty_drain_pending = pty.drain_again();
+                if pty.is_eof() {
+                    if shutdown_deadline.is_none() {
+                        let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
+                        shutdown_deadline = Some(deadline);
+                        arm_hard_exit_watchdog(hard_exit_watchdog, deadline, termination_signal);
+                    }
+                    app.handle_pty_eof(sr, &mut stdout)?;
+                    // Present the last complete child frame before lifecycle cleanup
+                    // discards obsolete queued work. This keeps a BEL in that work
+                    // associated with the child frame instead of shutdown.
+                    let _ = drain_scheduled_output_until(
+                        app,
+                        &mut stdout,
+                        shutdown_deadline.expect("PTY EOF armed a shutdown deadline"),
+                    )?;
+                    return Ok(());
+                }
+            }
+
+            // Apply ready child output before screen-derived input commands.
+            // A poll turn may report both descriptors; reviewing the screen
+            // first would otherwise observe the state just before that output.
+            if shutdown_deadline.is_some() {
+                // No ordinary input, view timers, or speech work is serviced
+                // once graceful process shutdown has begun. PTY traffic above
+                // remains live so each tmux `%exit` can advance the cascade.
+            } else if stdin_ready && startup_hook_path.is_some() {
+                // Physical input remains in the kernel until the initial
+                // child frame has crossed its compositor flush boundary. A
+                // remembered readiness is serviced immediately after the hook
+                // rather than being lost to edge-trigger details.
+                stdin_drain_pending = true;
+            } else if stdin_ready {
+                if !startup_buffered_input.is_empty() {
+                    let buffered_input = std::mem::take(&mut startup_buffered_input);
+                    app.handle_stdin(sr, &buffered_input, &mut pty_stream, &mut stdout)?;
+                }
+                let input = drain_available_input(&mut stdin, |bytes| {
+                    app.handle_stdin(sr, bytes, &mut pty_stream, &mut stdout)
+                })?;
+                stdin_drain_pending = input.drain_again();
+                if input.is_eof() {
+                    let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
+                    shutdown_deadline = Some(deadline);
+                    arm_hard_exit_watchdog(hard_exit_watchdog, deadline, None);
+                    app.begin_tmux_shutdown(sr, &mut stdout)?;
+                    if stdin_registered {
+                        poll.registry().deregister(&mut stdin_source)?;
+                        stdin_registered = false;
+                    }
+                    stdin_drain_pending = false;
+                }
+                // Lua input handlers may request a transactional server swap.
+                // Enqueue it now; spawning and handshaking remain entirely on
+                // the bounded speech worker.
+                if shutdown_deadline.is_none() {
+                    service_speech_supervisor(sr, speech_supervisor)?;
+                }
+            }
+
+            if shutdown_deadline.is_some() {
+                if force_shutdown
+                    || shutdown_deadline.is_some_and(|deadline| time::Instant::now() >= deadline)
+                {
+                    return Ok(());
+                }
+                app.handle_tmux_shutdown_tick(sr, &mut pty_stream, &mut stdout)?;
+                let dropped_pty_bytes = pty_stream.take_dropped_write_bytes();
+                if dropped_pty_bytes != 0 {
+                    diagnostics::event(
+                        "event-loop",
+                        "tmux-shutdown-write-overflow",
+                        &format!("dropped={dropped_pty_bytes}"),
+                    );
+                    force_shutdown = true;
+                }
+                let wants_pty_writable = pty_stream.has_pending_writes();
+                if wants_pty_writable != pty_writable_registered {
+                    let interest = if wants_pty_writable {
+                        mio::Interest::READABLE.add(mio::Interest::WRITABLE)
+                    } else {
+                        mio::Interest::READABLE
+                    };
+                    poll.registry()
+                        .reregister(&mut pty_source, PTY_TOKEN, interest)?;
+                    pty_writable_registered = wants_pty_writable;
+                }
+                continue;
+            }
+
+            if stdout_registered {
+                // A nested macOS PTY can accept a partial write, return EAGAIN,
+                // and then omit a later kqueue writable edge as its master is
+                // drained. Retrying only while writable interest is registered
+                // prevents that partial transaction from permanently blocking
+                // every newer frame behind it.
+                app.notify_scheduled_output_writable();
+            }
+            app.handle_tick(sr, &mut pty_stream, &mut stdout)?;
+            let dropped_pty_bytes = pty_stream.take_dropped_write_bytes();
+            if dropped_pty_bytes != 0 {
+                diagnostics::event(
+                    "event-loop",
+                    "pty-write-overflow",
+                    &format!(
+                        "dropped={dropped_pty_bytes} pending={}",
+                        pty_stream.pending_write_bytes()
+                    ),
+                );
+                process.terminate();
+            }
+            let wants_pty_writable = pty_stream.has_pending_writes();
+            if wants_pty_writable != pty_writable_registered {
+                let interest = if wants_pty_writable {
+                    mio::Interest::READABLE.add(mio::Interest::WRITABLE)
+                } else {
+                    mio::Interest::READABLE
+                };
+                poll.registry()
+                    .reregister(&mut pty_source, PTY_TOKEN, interest)?;
+                pty_writable_registered = wants_pty_writable;
+            }
+            let output = app.drain_scheduled_output(&mut stdout, false)?;
+            if output.blocked || output.write_budget_exhausted {
+                diagnostics::event(
+                    "event-loop",
+                    "physical-output-backpressure",
+                    &format!(
+                        "written={} blocked={} budget_exhausted={}",
+                        output.bytes_written, output.blocked, output.write_budget_exhausted
+                    ),
+                );
+            }
+            if output.blocked && !stdout_registered {
+                poll.registry().register(
+                    &mut stdout_source,
+                    STDOUT_TOKEN,
+                    mio::Interest::WRITABLE,
+                )?;
+                stdout_registered = true;
+            } else if !output.blocked && stdout_registered {
+                poll.registry().deregister(&mut stdout_source)?;
+                stdout_registered = false;
+            }
+
+            let startup_child_ready = startup_received_pty_output
+                || startup_silent_child_deadline
+                    .is_none_or(|deadline| time::Instant::now() >= deadline);
+            if startup_child_ready && !startup_received_pty_output {
+                startup_silent_child_deadline = None;
+            }
+            if startup_hook_path.is_some()
+                && startup_child_ready
+                && !output.blocked
+                && !output.write_budget_exhausted
+                && !app.application_synchronization_holds_output()
+            {
+                run_pending_startup_hook(
+                    sr,
+                    &mut startup_hook_path,
+                    &poll,
+                    &mut stdin_source,
+                    STDIN_TOKEN,
+                    &mut stdin_registered,
+                    &mut stdin_drain_pending,
+                    speech_supervisor,
+                )?;
+            }
+
+            // The App owns stabilization and maximum-delay deadlines. Keeping
+            // them with the exact presented revision avoids both a lost wakeup
+            // behind a newer parser frame and a permanent 30 ms poll loop
+            // after receiving output for a hidden tmux pane.
+            app.maybe_finalize_changes(sr)?;
+        }
+    })();
+
+    let shutdown_deadline =
+        *shutdown_deadline.get_or_insert_with(|| time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
+    arm_hard_exit_watchdog(hard_exit_watchdog, shutdown_deadline, termination_signal);
+
+    let cleanup_result = (|| -> Result<()> {
+        let stale_da1_replies = app.outstanding_startup_primary_device_attributes_replies();
+        app.begin_physical_terminal_shutdown_fence(&mut stdout)?;
+        let began_fence = drain_scheduled_output_until(app, &mut stdout, shutdown_deadline)?;
+        let fence_result = if began_fence && time::Instant::now() < shutdown_deadline {
+            wait_for_shutdown_fence(
+                &mut stdin,
+                stale_da1_replies,
+                SHUTDOWN_FENCE_TIMEOUT
+                    .min(shutdown_deadline.saturating_duration_since(time::Instant::now())),
+            )
+        } else {
+            Ok(ShutdownFenceOutcome::TimedOut)
+        };
+        app.finish_physical_terminal_shutdown_fence(&mut stdout)?;
+        let finished_lifecycle = drain_scheduled_output_until(app, &mut stdout, shutdown_deadline)?;
+        if !began_fence || !finished_lifecycle {
+            // The normal compositor path was backpressured at the hard
+            // deadline. Make one nonblocking best-effort reset and move on.
+            let _ = stdout.write(&emergency_terminal_cleanup_bytes(focus_was_enabled));
+            let _ = stdout.flush();
+        }
+        termios::tcsetattr(
+            std::io::stdin().as_fd(),
+            // Input generated while Lector still owned Kitty key-release
+            // reporting belongs to Lector, even if it raced the final DA1
+            // fence. Do not hand that encoded release to the resumed shell.
+            termios::SetArg::TCSAFLUSH,
+            initial_term_attrs,
+        )
+        .context("restore terminal settings after event loop")?;
+        // A polling or input error must be reported only after the terminal is
+        // out of the alternate screen and its termios settings are restored.
+        let _ = fence_result?;
+        Ok(())
+    })();
+    let output_restore_result = nonblocking_output.restore();
+    let input_restore_result = nonblocking_input.restore();
+
+    if let Err(error) = event_result {
+        if let Err(restore_error) = &output_restore_result {
+            eprintln!("failed to restore terminal output flags: {restore_error:#}");
+        }
+        if let Err(restore_error) = &input_restore_result {
+            eprintln!("failed to restore terminal input flags: {restore_error:#}");
+        }
+        if let Err(cleanup_error) = &cleanup_result {
+            eprintln!("failed to clean up physical terminal: {cleanup_error:#}");
+        }
+        if output_restore_result.is_ok() && input_restore_result.is_ok() && cleanup_result.is_ok() {
+            emergency_terminal.disarm();
+        }
+        return Err(error);
+    }
+    if termination_signal.is_some() {
+        // Cleanup failures must not turn a handled termination signal into an
+        // ordinary error return. Report them, retain the emergency fallback
+        // when needed, and let main tear down owned children before re-raising
+        // the original signal.
+        if let Err(restore_error) = &output_restore_result {
+            eprintln!("failed to restore terminal output flags: {restore_error:#}");
+        }
+        if let Err(restore_error) = &input_restore_result {
+            eprintln!("failed to restore terminal input flags: {restore_error:#}");
+        }
+        if let Err(cleanup_error) = &cleanup_result {
+            eprintln!("failed to clean up physical terminal: {cleanup_error:#}");
+        }
+        if output_restore_result.is_ok() && input_restore_result.is_ok() && cleanup_result.is_ok() {
+            emergency_terminal.disarm();
+        }
+        return Ok(EventExit {
+            termination_signal,
+            shutdown_deadline,
+        });
+    }
+    output_restore_result?;
+    input_restore_result?;
+    cleanup_result?;
+    emergency_terminal.disarm();
+    Ok(EventExit {
+        termination_signal,
+        shutdown_deadline,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_pending_startup_hook(
+    sr: &mut ScreenReader,
+    startup_hook_path: &mut Option<String>,
+    poll: &mio::Poll,
+    stdin_source: &mut mio::unix::SourceFd<'_>,
+    stdin_token: mio::Token,
+    stdin_registered: &mut bool,
+    stdin_drain_pending: &mut bool,
+    speech_supervisor: &speech::supervisor::SupervisorHandle,
+) -> Result<()> {
+    let Some(config_path) = startup_hook_path.take() else {
+        return Ok(());
+    };
+    sr.hook_on_startup(&config_path)?;
+    service_speech_supervisor(sr, speech_supervisor)?;
+
+    // Do not let physical input race the ready hook. Registering a readable
+    // descriptor after bytes have arrived is level-safe on mio's supported
+    // pollers, and the explicit pending turn also covers an implementation
+    // which does not synthesize an immediate edge at registration.
+    if !*stdin_registered {
+        poll.registry()
+            .register(stdin_source, stdin_token, mio::Interest::READABLE)?;
+        *stdin_registered = true;
+        *stdin_drain_pending = true;
+    }
+    Ok(())
+}
+
+fn service_speech_supervisor(
+    sr: &mut ScreenReader,
+    supervisor: &speech::supervisor::SupervisorHandle,
+) -> Result<()> {
+    sr.set_reader_support(supervisor.reader_support());
+    sr.push_reader_speech_events(supervisor.take_reader_events());
+    for event in supervisor.take_events() {
+        match event {
+            speech::supervisor::SupervisorEvent::Fatal(message) => {
+                anyhow::bail!("speech server failed: {message}");
+            }
+            speech::supervisor::SupervisorEvent::Reconfigured(spec) => {
+                sr.commit_speech_reconfiguration(spec);
+            }
+            speech::supervisor::SupervisorEvent::ReconfigureFailed(message) => {
+                sr.report_runtime_error(
+                    "Speech configuration failed",
+                    "speech-reconfigure",
+                    message,
+                );
+            }
+        }
+    }
+
+    if let Some(spec) = sr.take_speech_reconfiguration() {
+        sr.configure_speech_server(spec)?;
+    }
+    Ok(())
+}
+
+fn drain_scheduled_output_to_boundary(app: &mut app::App, term_out: &mut dyn Write) -> Result<()> {
+    loop {
+        let report = app.drain_scheduled_output(term_out, true)?;
+        if !report.blocked && !report.write_budget_exhausted {
+            return Ok(());
+        }
+        app.notify_scheduled_output_writable();
+    }
+}
+
+fn drain_scheduled_output_until(
+    app: &mut app::App,
+    term_out: &mut dyn Write,
+    deadline: time::Instant,
+) -> Result<bool> {
+    loop {
+        if time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let report = app.drain_scheduled_output(term_out, true)?;
+        if !report.blocked && !report.write_budget_exhausted {
+            return Ok(true);
+        }
+        if report.blocked {
+            // The ordinary event loop waits for a writable readiness edge,
+            // but EOF and shutdown paths call this helper after leaving that
+            // loop. Give the physical reader a bounded chance to drain so the
+            // child's final accepted frame is not discarded just because the
+            // first nonblocking write filled the terminal queue.
+            thread::sleep(STDOUT_WRITABLE_RETRY_INTERVAL);
+        }
+        app.notify_scheduled_output_writable();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1631,1065 +2690,5 @@ mod tests {
         assert!(rendered.contains("start configured speech server"));
         assert!(rendered.contains("speech server startup failed twice"));
         assert!(rendered.contains("speech server rejected initialize"));
-    }
-}
-
-#[derive(Parser)]
-#[clap(author, version, about)]
-struct Cli {
-    /// Lector will spawn this shell when it starts
-    #[clap(long, short = 's', env)]
-    shell: Option<std::path::PathBuf>,
-    /// Load Lua configuration from this file
-    #[clap(long, conflicts_with = "no_config")]
-    config: Option<PathBuf>,
-    /// Start with defaults instead of loading Lua configuration
-    #[clap(long, conflicts_with = "config")]
-    no_config: bool,
-    /// Enable debug logging
-    #[clap(long, env)]
-    log: bool,
-    /// Write structured debug logging to this file (also enables --log)
-    #[clap(long, env = "LECTOR_LOG_FILE")]
-    log_file: Option<std::path::PathBuf>,
-    /// Run Lector's internal native speech host
-    #[clap(long, hide = true)]
-    native_speech_server: bool,
-    /// Expected parent process for the internal native speech host
-    #[clap(long, hide = true, requires = "native_speech_server")]
-    native_speech_parent_pid: Option<u32>,
-    #[command(subcommand)]
-    command: Option<CliCommand>,
-}
-
-#[derive(Subcommand)]
-enum CliCommand {
-    /// Run the cross-platform Lector speech host over stdin/stdout.
-    Tts(tts::host::Options),
-}
-
-struct DiagnosticsShutdownGuard;
-
-impl Drop for DiagnosticsShutdownGuard {
-    fn drop(&mut self) {
-        diagnostics::shutdown(time::Duration::from_millis(250));
-    }
-}
-
-struct HardExitWatchdog {
-    cancel: std::sync::mpsc::Sender<()>,
-    worker: Option<thread::JoinHandle<()>>,
-}
-
-impl HardExitWatchdog {
-    fn arm(deadline: time::Instant, signal: Option<i32>) -> Option<Self> {
-        let (cancel, receiver) = std::sync::mpsc::channel();
-        let exit_status = signal.map_or(1, |signal| 128_i32.saturating_add(signal));
-        let worker = thread::Builder::new()
-            .name("lector-shutdown-watchdog".to_owned())
-            .spawn(move || {
-                let remaining = deadline.saturating_duration_since(time::Instant::now());
-                if matches!(
-                    receiver.recv_timeout(remaining),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    // The deadline covers cleanup outside the event reactor as
-                    // well: terminal restoration, speech, diagnostics, and
-                    // child reaping. At this point graceful work has already
-                    // exhausted its budget, so avoid running any more drops.
-                    unsafe { nix::libc::_exit(exit_status) };
-                }
-            })
-            .ok()?;
-        Some(Self {
-            cancel,
-            worker: Some(worker),
-        })
-    }
-}
-
-impl Drop for HardExitWatchdog {
-    fn drop(&mut self) {
-        let _ = self.cancel.send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-    }
-}
-
-fn arm_hard_exit_watchdog(
-    watchdog: &mut Option<HardExitWatchdog>,
-    deadline: time::Instant,
-    signal: Option<i32>,
-) {
-    if watchdog.is_none() {
-        *watchdog = HardExitWatchdog::arm(deadline, signal);
-    }
-}
-
-fn install_second_termination_signal_exit() -> Result<Arc<AtomicBool>> {
-    let armed = Arc::new(AtomicBool::new(false));
-    for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
-        // Registration order is significant. The first signal observes false,
-        // then arms the flag and enters Lector's graceful path. Any subsequent
-        // termination signal exits directly from signal-hook, including while
-        // cleanup is outside the event reactor.
-        signal_hook::flag::register_conditional_shutdown(
-            signal,
-            128_i32.saturating_add(signal),
-            Arc::clone(&armed),
-        )
-        .with_context(|| format!("install forced shutdown handler for signal {signal}"))?;
-        signal_hook::flag::register(signal, Arc::clone(&armed))
-            .with_context(|| format!("install shutdown arming handler for signal {signal}"))?;
-    }
-    Ok(armed)
-}
-
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-    if let Some(CliCommand::Tts(options)) = cli.command.as_ref() {
-        return tts::host::run_with_options(options);
-    }
-    if cli.native_speech_server {
-        return lector::native_tts_server::run(cli.native_speech_parent_pid);
-    }
-    let shell = cli
-        .shell
-        .as_ref()
-        .ok_or_else(|| anyhow!("--shell is required"))?;
-    // Resolve the environment fallback ourselves so an explicit --no-config
-    // can recover even when LECTOR_CONFIG points at a broken file. Clap would
-    // otherwise treat an env-provided value as conflicting CLI input.
-    let configured_path = requested_config_path(
-        cli.config.clone(),
-        cli.no_config,
-        std::env::var_os("LECTOR_CONFIG"),
-    );
-    let required_config = configured_path.is_some();
-    let conf_file = match configured_path {
-        Some(path) => path,
-        None if cli.no_config => PathBuf::new(),
-        None => default_config_path()?,
-    };
-    if required_config && !conf_file.is_file() {
-        anyhow::bail!("configuration file does not exist: {}", conf_file.display());
-    }
-    let load_config = !cli.no_config;
-    let logging_enabled = cli.log || cli.log_file.is_some();
-    let terminal_geometry =
-        pty::terminal_geometry(std::io::stdin().as_fd()).context("cannot get terminal size")?;
-
-    // Keep PTY creation ahead of the speech host and anything else that may
-    // start threads. Unix PTY launchers still require a small post-fork setup
-    // window.
-    let init_term_attrs =
-        termios::tcgetattr(std::io::stdin().as_fd()).context("read terminal settings")?;
-    let virtual_environment = pty::compatible_terminal_environment();
-    let mut process = pty::Process::spawn_with_geometry_and_environment(
-        shell,
-        std::iter::empty::<&str>(),
-        terminal_geometry,
-        &init_term_attrs,
-        Some(&virtual_environment),
-    )
-    .context("spawn child process")?;
-
-    // portable-pty performs Unix child setup after fork. Do not start even a
-    // diagnostics worker until that fork boundary has completed.
-    if logging_enabled {
-        diagnostics::initialize(cli.log_file.as_deref())?;
-        diagnostics::event("main", "startup", &format!("shell={}", shell.display()));
-    }
-    // Declared before the ordinary cleanup guards so it is canceled only
-    // after their drops have completed.
-    let mut hard_exit_watchdog = None;
-    let diagnostics_shutdown = DiagnosticsShutdownGuard;
-    let _second_signal_exit_armed = install_second_termination_signal_exit()?;
-
-    let mut physical_profile = PhysicalTerminalProfile::conservative(terminal_geometry);
-    if let Some(term) = std::env::var_os("TERM")
-        && let Some(terminfo) = TerminfoCapabilities::detect(&term)
-    {
-        physical_profile.apply_terminfo(&terminfo);
-    }
-    if std::env::var("COLORTERM")
-        .ok()
-        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "truecolor" | "24bit"))
-    {
-        physical_profile.true_color = true;
-    }
-    let overrides = CapabilityOverrides::from_environment().map_err(anyhow::Error::msg)?;
-    physical_profile.apply_overrides(&overrides);
-
-    let supervisor = speech::supervisor::Supervisor::default();
-    let speech_supervisor = supervisor.handle();
-    let shutdown_supervisor = speech_supervisor.clone();
-    let speech_driver: Box<dyn speech::Driver> = Box::new(
-        speech::worker::BoundedAsyncDriver::new_with_shutdown(supervisor, move || {
-            shutdown_supervisor.terminate();
-        })
-        .context("start bounded speech worker")?,
-    );
-    let speech = speech::Speech::new(speech_driver);
-    let mut screen_reader = ScreenReader::new(speech);
-    let view_stack = views::ViewStack::new(Box::new(views::PtyView::new_with_geometry(
-        terminal_geometry,
-    )));
-    let mut app = app::App::new(view_stack)?;
-    app.set_physical_profile(physical_profile);
-    app.set_logging(logging_enabled);
-    app.enable_output_scheduler(Default::default());
-
-    let mut event_loop_started = false;
-    let mut termination_signal = None;
-    let mut shutdown_deadline = None;
-    let setup_result = lua::setup(
-        conf_file.clone(),
-        load_config,
-        &mut screen_reader,
-        |screen_reader| {
-            let spec = screen_reader.speech_server_spec().clone();
-            match start_configured_speech(screen_reader, spec, &speech_supervisor)? {
-                StartupSpeechOutcome::Ready(signals) => {
-                    event_loop_started = true;
-                    let exit = do_events(
-                        screen_reader,
-                        &mut app,
-                        &mut process,
-                        EventStartup {
-                            initial_message: None,
-                            config_path: Some(&conf_file),
-                            signals,
-                        },
-                        &speech_supervisor,
-                        &init_term_attrs,
-                        &mut hard_exit_watchdog,
-                    )?;
-                    termination_signal = exit.termination_signal;
-                    shutdown_deadline = Some(exit.shutdown_deadline);
-                }
-                StartupSpeechOutcome::Terminated(signal) => {
-                    termination_signal = Some(signal);
-                    shutdown_deadline = Some(time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
-                }
-            }
-            Ok(())
-        },
-    );
-    let result = match setup_result {
-        Ok(()) => Ok(()),
-        Err(err)
-            if setup_failure_action(event_loop_started)
-                == SetupFailureAction::ShowConfigurationError =>
-        {
-            let configuration_error = format!(
-                "Error loading config file: {}\n\n{}",
-                conf_file.display(),
-                err
-            );
-            diagnostics::event("configuration", "load-error", &configuration_error);
-            // A broken init.lua must still leave the error UI accessible. Drop
-            // any partially queued startup announcements, then retain every
-            // successfully applied setting while retrying the configured
-            // speech host. If that host itself was the invalid setting, fall
-            // back to native speech so the overlay still has a chance to talk.
-            screen_reader.cancel_speaking()?;
-            match start_speech_for_configuration_error(&mut screen_reader, &speech_supervisor)? {
-                StartupSpeechOutcome::Ready(signals) => {
-                    event_loop_started = true;
-                    let exit = do_events(
-                        &mut screen_reader,
-                        &mut app,
-                        &mut process,
-                        EventStartup {
-                            initial_message: Some(configuration_error),
-                            config_path: None,
-                            signals,
-                        },
-                        &speech_supervisor,
-                        &init_term_attrs,
-                        &mut hard_exit_watchdog,
-                    )?;
-                    termination_signal = exit.termination_signal;
-                    shutdown_deadline = Some(exit.shutdown_deadline);
-                }
-                StartupSpeechOutcome::Terminated(signal) => {
-                    termination_signal = Some(signal);
-                    shutdown_deadline = Some(time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
-                }
-            }
-            Ok(())
-        }
-        Err(err) => Err(runtime_setup_error(err)),
-    };
-    // Clean up before returning the above result.
-    if let Err(err) = termios::tcsetattr(
-        std::io::stdin().as_fd(),
-        termios::SetArg::TCSADRAIN,
-        &init_term_attrs,
-    ) {
-        eprintln!("failed to restore terminal settings: {err}");
-    }
-    screen_reader.shutdown_speech();
-    if event_loop_started && shutdown_deadline.is_none() {
-        shutdown_deadline = Some(time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
-    }
-    if let Some(deadline) = shutdown_deadline {
-        arm_hard_exit_watchdog(&mut hard_exit_watchdog, deadline, termination_signal);
-    }
-    if let Some(deadline) = shutdown_deadline {
-        process.terminate_with_timeout(deadline.saturating_duration_since(time::Instant::now()));
-    } else {
-        process.terminate();
-    }
-    if let Some(signal) = termination_signal {
-        // Signal handlers deliberately return here first so owned subprocesses
-        // and diagnostics are shut down before restoring the signal's default
-        // disposition. A hard SIGKILL cannot run cleanup, which is why the
-        // built-in speech helper also has an independent parent watchdog.
-        drop(screen_reader);
-        drop(process);
-        drop(diagnostics_shutdown);
-        signal_hook::low_level::emulate_default_handler(signal)
-            .with_context(|| format!("terminate lector with signal {signal}"))?;
-    }
-    result
-}
-
-struct EventStartup<'a> {
-    initial_message: Option<String>,
-    config_path: Option<&'a std::path::Path>,
-    signals: Signals,
-}
-
-struct EventExit {
-    termination_signal: Option<i32>,
-    shutdown_deadline: time::Instant,
-}
-
-fn do_events(
-    sr: &mut ScreenReader,
-    app: &mut app::App,
-    process: &mut pty::Process,
-    startup: EventStartup<'_>,
-    speech_supervisor: &speech::supervisor::SupervisorHandle,
-    initial_term_attrs: &termios::Termios,
-    hard_exit_watchdog: &mut Option<HardExitWatchdog>,
-) -> Result<EventExit> {
-    let EventStartup {
-        initial_message,
-        config_path: startup_config_path,
-        mut signals,
-    } = startup;
-    // This fallback is deliberately declared before the nonblocking
-    // descriptor guards below. Rust drops locals in reverse order, so an
-    // unwind restores the descriptor flags before this writes its final reset.
-    let mut emergency_terminal = EmergencyTerminalGuard::new(initial_term_attrs);
-    let mut pty_stream = process.stream().context("get PTY stream")?;
-    let _nonblocking_pty =
-        NonblockingFdGuard::enable(pty_stream.as_fd()).context("make child PTY nonblocking")?;
-    // Set stdin to raw, so that input is read character by character,
-    // and so that signals like SIGINT aren't sent when pressing keys like ^C.
-    pty::set_raw(std::io::stdin().as_fd()).context("set STDIN to raw")?;
-    emergency_terminal.arm();
-
-    // Set up a mio poll, to select between reading from stdin, and the PTY.
-    const STDIN_TOKEN: mio::Token = mio::Token(0);
-    const PTY_TOKEN: mio::Token = mio::Token(1);
-    const SIGNALS_TOKEN: mio::Token = mio::Token(2);
-    const STDOUT_TOKEN: mio::Token = mio::Token(3);
-    const SPEECH_TOKEN: mio::Token = mio::Token(4);
-    let mut startup_hook_path = if sr.has_on_startup_hook() {
-        startup_config_path
-            .map(|path| {
-                path.to_str()
-                    .ok_or_else(|| anyhow!("configuration path is not valid UTF-8"))
-                    .map(str::to_owned)
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let mut poll = mio::Poll::new()?;
-    let speech_waker = Arc::new(mio::Waker::new(poll.registry(), SPEECH_TOKEN)?);
-    speech_supervisor.set_waker(Arc::clone(&speech_waker));
-    let stdin_fd = std::io::stdin().as_raw_fd();
-    let mut stdin_source = mio::unix::SourceFd(&stdin_fd);
-    let mut stdin_registered = startup_hook_path.is_none();
-    if stdin_registered {
-        poll.registry()
-            .register(&mut stdin_source, STDIN_TOKEN, mio::Interest::READABLE)?;
-    }
-    let pty_fd = pty_stream.as_raw_fd();
-    let mut pty_source = mio::unix::SourceFd(&pty_fd);
-    poll.registry()
-        .register(&mut pty_source, PTY_TOKEN, mio::Interest::READABLE)?;
-    poll.registry()
-        .register(&mut signals, SIGNALS_TOKEN, mio::Interest::READABLE)?;
-
-    // Main event loop
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
-    let FocusModeQueryResult {
-        was_enabled: focus_was_enabled,
-        pending_input: mut startup_buffered_input,
-    } = query_focus_mode(&mut stdin, &mut stdout);
-    emergency_terminal.set_prior_focus_mode(focus_was_enabled);
-    let mut nonblocking_input =
-        NonblockingFdGuard::enable(stdin.as_fd()).context("make terminal input nonblocking")?;
-    let stdout_fd = stdout.as_raw_fd();
-    let mut nonblocking_output =
-        NonblockingFdGuard::enable(stdout.as_fd()).context("make terminal output nonblocking")?;
-    let mut stdout_source = mio::unix::SourceFd(&stdout_fd);
-    let mut stdout_registered = false;
-    let mut pty_writable_registered = false;
-    let mut events = mio::Events::with_capacity(1024);
-    app.configure_physical_terminal(focus_was_enabled);
-    app.activate_physical_terminal(&mut stdout)?;
-    app.flush_pending_clipboard_writes(sr, &mut stdout)?;
-    let mut termination_signal = None;
-    let mut shutdown_deadline = None;
-    let mut force_shutdown = false;
-
-    let event_result = (|| -> Result<()> {
-        app.start_capability_probes(&mut stdout)?;
-        let startup_output = app.drain_scheduled_output(&mut stdout, true)?;
-        if startup_output.blocked {
-            poll.registry()
-                .register(&mut stdout_source, STDOUT_TOKEN, mio::Interest::WRITABLE)?;
-            stdout_registered = true;
-        }
-        if let Some(message) = initial_message {
-            app.show_message(sr, "Lector Error", &message, &mut stdout)?;
-        }
-        // Capture the child output which is already available when Lector
-        // takes ownership of the physical terminal. Each drain is bounded on
-        // its own, and this outer gate prevents a continuously-writing child
-        // from postponing the ready hook forever.
-        let startup_drain_started = time::Instant::now();
-        let mut startup_drain_turns = 1_usize;
-        let mut startup_pty = drain_application_pty(app, sr, &mut pty_stream, &mut stdout)?;
-        let mut startup_received_pty_output = startup_pty.received_output();
-        while startup_pty.drain_again()
-            && startup_drain_turns < STARTUP_PTY_DRAIN_MAX_TURNS
-            && startup_drain_started.elapsed() < STARTUP_PTY_DRAIN_MAX_TIME
-        {
-            startup_pty = drain_application_pty(app, sr, &mut pty_stream, &mut stdout)?;
-            startup_received_pty_output |= startup_pty.received_output();
-            startup_drain_turns = startup_drain_turns.saturating_add(1);
-        }
-        if startup_pty.is_eof() {
-            let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
-            shutdown_deadline = Some(deadline);
-            arm_hard_exit_watchdog(hard_exit_watchdog, deadline, None);
-            app.handle_pty_eof(sr, &mut stdout)?;
-            let _ = drain_scheduled_output_until(
-                app,
-                &mut stdout,
-                shutdown_deadline.expect("startup EOF armed a shutdown deadline"),
-            )?;
-            return Ok(());
-        }
-        let mut pty_drain_pending = startup_pty.drain_again();
-        let mut stdin_drain_pending = !startup_buffered_input.is_empty();
-        // A nonblocking read immediately after the terminal handoff commonly
-        // races the child's first write. Start the full grace window only
-        // after focus negotiation, activation, and that first empty drain have
-        // completed. This is a one-shot startup deadline, not a poll cadence.
-        let mut startup_silent_child_deadline = startup_hook_path
-            .as_ref()
-            .filter(|_| !startup_received_pty_output)
-            .map(|_| time::Instant::now() + STARTUP_SILENT_CHILD_TIMEOUT);
-
-        // A blocked lifecycle write remains owned by the registered stdout
-        // readiness path. Otherwise, attempt the initial compositor flush
-        // now. Never force this drain: force would pierce an application's
-        // open DEC 2026 transaction and expose a working Neovim frame.
-        let startup_frame_output = if stdout_registered {
-            None
-        } else {
-            let report = app.drain_scheduled_output(&mut stdout, false)?;
-            if report.blocked {
-                poll.registry().register(
-                    &mut stdout_source,
-                    STDOUT_TOKEN,
-                    mio::Interest::WRITABLE,
-                )?;
-                stdout_registered = true;
-            }
-            Some(report)
-        };
-        let startup_child_ready = startup_received_pty_output
-            || startup_silent_child_deadline
-                .is_none_or(|deadline| time::Instant::now() >= deadline);
-        if startup_child_ready && !startup_received_pty_output {
-            startup_silent_child_deadline = None;
-        }
-        if startup_hook_path.is_some()
-            && startup_child_ready
-            && startup_frame_output.as_ref().is_some_and(|report| {
-                !report.blocked
-                    && !report.write_budget_exhausted
-                    && !app.application_synchronization_holds_output()
-            })
-        {
-            run_pending_startup_hook(
-                sr,
-                &mut startup_hook_path,
-                &poll,
-                &mut stdin_source,
-                STDIN_TOKEN,
-                &mut stdin_registered,
-                &mut stdin_drain_pending,
-                speech_supervisor,
-            )?;
-        }
-        service_speech_supervisor(sr, speech_supervisor)?;
-        loop {
-            if shutdown_deadline.is_none() {
-                service_speech_supervisor(sr, speech_supervisor)?;
-                app.present_pending_runtime_error(sr, &mut stdout)?;
-            }
-            let mut effective_poll_timeout: Option<time::Duration> = None;
-            if let Some(deadline) = shutdown_deadline {
-                if force_shutdown || !app.tmux_shutdown_pending() {
-                    return Ok(());
-                }
-                if time::Instant::now() >= deadline {
-                    diagnostics::event(
-                        "event-loop",
-                        "shutdown-timeout",
-                        "global cleanup exceeded 2 seconds",
-                    );
-                    return Ok(());
-                }
-                let remaining = deadline.saturating_duration_since(time::Instant::now());
-                effective_poll_timeout = Some(
-                    app.tmux_shutdown_timeout()
-                        .map_or(remaining, |attempt| attempt.min(remaining)),
-                );
-            } else if let Some(output_timeout) = app.scheduled_output_timeout() {
-                effective_poll_timeout = Some(
-                    effective_poll_timeout
-                        .map_or(output_timeout, |current| current.min(output_timeout)),
-                );
-            }
-            if shutdown_deadline.is_none()
-                && startup_hook_path.is_some()
-                && !startup_received_pty_output
-                && startup_silent_child_deadline.is_some()
-            {
-                effective_poll_timeout = startup_deadline_poll_timeout(
-                    effective_poll_timeout,
-                    &mut startup_silent_child_deadline,
-                    time::Instant::now(),
-                    stdout_registered,
-                );
-            }
-            if (shutdown_deadline.is_none() && app.wants_tick())
-                || pty_drain_pending
-                || (shutdown_deadline.is_none()
-                    && startup_hook_path.is_none()
-                    && stdin_drain_pending)
-            {
-                effective_poll_timeout = Some(time::Duration::from_millis(0));
-            }
-            if shutdown_deadline.is_none() {
-                effective_poll_timeout =
-                    stdout_retry_poll_timeout(effective_poll_timeout, stdout_registered);
-            }
-            poll.poll(&mut events, effective_poll_timeout)
-                .or_else(|e| {
-                    if e.kind() == ErrorKind::Interrupted {
-                        events.clear();
-                        Ok(())
-                    } else {
-                        Err(e)
-                    }
-                })?;
-
-            let mut pty_ready = pty_drain_pending;
-            pty_drain_pending = false;
-            let mut stdin_ready = stdin_drain_pending;
-            stdin_drain_pending = false;
-            let mut speech_ready = false;
-            for event in events.iter() {
-                match event.token() {
-                    STDIN_TOKEN => stdin_ready = true,
-                    PTY_TOKEN => {
-                        if event.is_readable() {
-                            pty_ready = true;
-                        }
-                        if event.is_writable() {
-                            let report = pty_stream
-                                .drain_pending_writes()
-                                .context("drain buffered child PTY input")?;
-                            diagnostics::event(
-                                "event-loop",
-                                "pty-write-ready",
-                                &format!(
-                                    "written={} blocked={} pending={}",
-                                    report.bytes_written,
-                                    report.blocked,
-                                    pty_stream.pending_write_bytes()
-                                ),
-                            );
-                        }
-                    }
-                    SIGNALS_TOKEN => {
-                        for signal in signals.pending() {
-                            if shutdown_deadline.is_some() {
-                                if matches!(
-                                    terminal_signal_action(signal),
-                                    Some(TerminalSignalAction::Shutdown(_))
-                                ) {
-                                    diagnostics::event(
-                                        "event-loop",
-                                        "forced-shutdown-signal",
-                                        &signal.to_string(),
-                                    );
-                                    force_shutdown = true;
-                                    shutdown_deadline = Some(time::Instant::now());
-                                }
-                                continue;
-                            }
-                            match terminal_signal_action(signal) {
-                                Some(TerminalSignalAction::Resize) => {
-                                    let geometry =
-                                        pty::terminal_geometry(std::io::stdin().as_fd())?;
-                                    process.resize_with_geometry(geometry)?;
-                                    app.on_resize_with_geometry(geometry, &mut stdout)?;
-                                }
-                                Some(TerminalSignalAction::Suspend) => {
-                                    app.suspend_physical_terminal(&mut stdout)?;
-                                    nonblocking_output.restore()?;
-                                    nonblocking_input.restore()?;
-                                    drain_scheduled_output_to_boundary(app, &mut stdout)?;
-                                    termios::tcsetattr(
-                                        std::io::stdin().as_fd(),
-                                        termios::SetArg::TCSADRAIN,
-                                        initial_term_attrs,
-                                    )
-                                    .context("restore terminal settings before suspend")?;
-                                    signal_hook::low_level::emulate_default_handler(SIGTSTP)
-                                        .context("suspend lector")?;
-
-                                    // SIGCONT is necessarily what lets execution return here.
-                                    // Reclaim immediately so no input or output is processed
-                                    // while the terminal remains in its restored state. The
-                                    // queued SIGCONT action below is deliberately idempotent.
-                                    pty::set_raw(std::io::stdin().as_fd())
-                                        .context("set STDIN to raw after resume")?;
-                                    nonblocking_input.enable_again()?;
-                                    nonblocking_output.enable_again()?;
-                                    app.resume_physical_terminal(&mut stdout)?;
-                                }
-                                Some(TerminalSignalAction::Resume) => {
-                                    pty::set_raw(std::io::stdin().as_fd())
-                                        .context("set STDIN to raw after SIGCONT")?;
-                                    nonblocking_input.enable_again()?;
-                                    nonblocking_output.enable_again()?;
-                                    app.resume_physical_terminal(&mut stdout)?;
-                                }
-                                Some(TerminalSignalAction::Shutdown(signal)) => {
-                                    diagnostics::event(
-                                        "event-loop",
-                                        "shutdown-signal",
-                                        &signal.to_string(),
-                                    );
-                                    termination_signal = Some(signal);
-                                    let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
-                                    shutdown_deadline = Some(deadline);
-                                    arm_hard_exit_watchdog(
-                                        hard_exit_watchdog,
-                                        deadline,
-                                        Some(signal),
-                                    );
-                                    app.begin_tmux_shutdown(sr, &mut stdout)?;
-                                    if stdin_registered {
-                                        poll.registry().deregister(&mut stdin_source)?;
-                                        stdin_registered = false;
-                                    }
-                                    stdin_drain_pending = false;
-                                    startup_buffered_input.clear();
-                                }
-                                None => {}
-                            }
-                        }
-                    }
-                    STDOUT_TOKEN => app.notify_scheduled_output_writable(),
-                    SPEECH_TOKEN => speech_ready = true,
-                    _ => unreachable!("encountered unknown event"),
-                }
-            }
-
-            if speech_ready && shutdown_deadline.is_none() {
-                service_speech_supervisor(sr, speech_supervisor)?;
-            }
-
-            if pty_ready {
-                let pty = drain_application_pty(app, sr, &mut pty_stream, &mut stdout)?;
-                startup_received_pty_output |= pty.received_output();
-                pty_drain_pending = pty.drain_again();
-                if pty.is_eof() {
-                    if shutdown_deadline.is_none() {
-                        let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
-                        shutdown_deadline = Some(deadline);
-                        arm_hard_exit_watchdog(hard_exit_watchdog, deadline, termination_signal);
-                    }
-                    app.handle_pty_eof(sr, &mut stdout)?;
-                    // Present the last complete child frame before lifecycle cleanup
-                    // discards obsolete queued work. This keeps a BEL in that work
-                    // associated with the child frame instead of shutdown.
-                    let _ = drain_scheduled_output_until(
-                        app,
-                        &mut stdout,
-                        shutdown_deadline.expect("PTY EOF armed a shutdown deadline"),
-                    )?;
-                    return Ok(());
-                }
-            }
-
-            // Apply ready child output before screen-derived input commands.
-            // A poll turn may report both descriptors; reviewing the screen
-            // first would otherwise observe the state just before that output.
-            if shutdown_deadline.is_some() {
-                // No ordinary input, view timers, or speech work is serviced
-                // once graceful process shutdown has begun. PTY traffic above
-                // remains live so each tmux `%exit` can advance the cascade.
-            } else if stdin_ready && startup_hook_path.is_some() {
-                // Physical input remains in the kernel until the initial
-                // child frame has crossed its compositor flush boundary. A
-                // remembered readiness is serviced immediately after the hook
-                // rather than being lost to edge-trigger details.
-                stdin_drain_pending = true;
-            } else if stdin_ready {
-                if !startup_buffered_input.is_empty() {
-                    let buffered_input = std::mem::take(&mut startup_buffered_input);
-                    app.handle_stdin(sr, &buffered_input, &mut pty_stream, &mut stdout)?;
-                }
-                let input = drain_available_input(&mut stdin, |bytes| {
-                    app.handle_stdin(sr, bytes, &mut pty_stream, &mut stdout)
-                })?;
-                stdin_drain_pending = input.drain_again();
-                if input.is_eof() {
-                    let deadline = time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT;
-                    shutdown_deadline = Some(deadline);
-                    arm_hard_exit_watchdog(hard_exit_watchdog, deadline, None);
-                    app.begin_tmux_shutdown(sr, &mut stdout)?;
-                    if stdin_registered {
-                        poll.registry().deregister(&mut stdin_source)?;
-                        stdin_registered = false;
-                    }
-                    stdin_drain_pending = false;
-                }
-                // Lua input handlers may request a transactional server swap.
-                // Enqueue it now; spawning and handshaking remain entirely on
-                // the bounded speech worker.
-                if shutdown_deadline.is_none() {
-                    service_speech_supervisor(sr, speech_supervisor)?;
-                }
-            }
-
-            if shutdown_deadline.is_some() {
-                if force_shutdown
-                    || shutdown_deadline.is_some_and(|deadline| time::Instant::now() >= deadline)
-                {
-                    return Ok(());
-                }
-                app.handle_tmux_shutdown_tick(sr, &mut pty_stream, &mut stdout)?;
-                let dropped_pty_bytes = pty_stream.take_dropped_write_bytes();
-                if dropped_pty_bytes != 0 {
-                    diagnostics::event(
-                        "event-loop",
-                        "tmux-shutdown-write-overflow",
-                        &format!("dropped={dropped_pty_bytes}"),
-                    );
-                    force_shutdown = true;
-                }
-                let wants_pty_writable = pty_stream.has_pending_writes();
-                if wants_pty_writable != pty_writable_registered {
-                    let interest = if wants_pty_writable {
-                        mio::Interest::READABLE.add(mio::Interest::WRITABLE)
-                    } else {
-                        mio::Interest::READABLE
-                    };
-                    poll.registry()
-                        .reregister(&mut pty_source, PTY_TOKEN, interest)?;
-                    pty_writable_registered = wants_pty_writable;
-                }
-                continue;
-            }
-
-            if stdout_registered {
-                // A nested macOS PTY can accept a partial write, return EAGAIN,
-                // and then omit a later kqueue writable edge as its master is
-                // drained. Retrying only while writable interest is registered
-                // prevents that partial transaction from permanently blocking
-                // every newer frame behind it.
-                app.notify_scheduled_output_writable();
-            }
-            app.handle_tick(sr, &mut pty_stream, &mut stdout)?;
-            let dropped_pty_bytes = pty_stream.take_dropped_write_bytes();
-            if dropped_pty_bytes != 0 {
-                diagnostics::event(
-                    "event-loop",
-                    "pty-write-overflow",
-                    &format!(
-                        "dropped={dropped_pty_bytes} pending={}",
-                        pty_stream.pending_write_bytes()
-                    ),
-                );
-                process.terminate();
-            }
-            let wants_pty_writable = pty_stream.has_pending_writes();
-            if wants_pty_writable != pty_writable_registered {
-                let interest = if wants_pty_writable {
-                    mio::Interest::READABLE.add(mio::Interest::WRITABLE)
-                } else {
-                    mio::Interest::READABLE
-                };
-                poll.registry()
-                    .reregister(&mut pty_source, PTY_TOKEN, interest)?;
-                pty_writable_registered = wants_pty_writable;
-            }
-            let output = app.drain_scheduled_output(&mut stdout, false)?;
-            if output.blocked || output.write_budget_exhausted {
-                diagnostics::event(
-                    "event-loop",
-                    "physical-output-backpressure",
-                    &format!(
-                        "written={} blocked={} budget_exhausted={}",
-                        output.bytes_written, output.blocked, output.write_budget_exhausted
-                    ),
-                );
-            }
-            if output.blocked && !stdout_registered {
-                poll.registry().register(
-                    &mut stdout_source,
-                    STDOUT_TOKEN,
-                    mio::Interest::WRITABLE,
-                )?;
-                stdout_registered = true;
-            } else if !output.blocked && stdout_registered {
-                poll.registry().deregister(&mut stdout_source)?;
-                stdout_registered = false;
-            }
-
-            let startup_child_ready = startup_received_pty_output
-                || startup_silent_child_deadline
-                    .is_none_or(|deadline| time::Instant::now() >= deadline);
-            if startup_child_ready && !startup_received_pty_output {
-                startup_silent_child_deadline = None;
-            }
-            if startup_hook_path.is_some()
-                && startup_child_ready
-                && !output.blocked
-                && !output.write_budget_exhausted
-                && !app.application_synchronization_holds_output()
-            {
-                run_pending_startup_hook(
-                    sr,
-                    &mut startup_hook_path,
-                    &poll,
-                    &mut stdin_source,
-                    STDIN_TOKEN,
-                    &mut stdin_registered,
-                    &mut stdin_drain_pending,
-                    speech_supervisor,
-                )?;
-            }
-
-            // The App owns stabilization and maximum-delay deadlines. Keeping
-            // them with the exact presented revision avoids both a lost wakeup
-            // behind a newer parser frame and a permanent 30 ms poll loop
-            // after receiving output for a hidden tmux pane.
-            app.maybe_finalize_changes(sr)?;
-        }
-    })();
-
-    let shutdown_deadline =
-        *shutdown_deadline.get_or_insert_with(|| time::Instant::now() + TMUX_SHUTDOWN_TIMEOUT);
-    arm_hard_exit_watchdog(hard_exit_watchdog, shutdown_deadline, termination_signal);
-
-    let cleanup_result = (|| -> Result<()> {
-        let stale_da1_replies = app.outstanding_startup_primary_device_attributes_replies();
-        app.begin_physical_terminal_shutdown_fence(&mut stdout)?;
-        let began_fence = drain_scheduled_output_until(app, &mut stdout, shutdown_deadline)?;
-        let fence_result = if began_fence && time::Instant::now() < shutdown_deadline {
-            wait_for_shutdown_fence(
-                &mut stdin,
-                stale_da1_replies,
-                SHUTDOWN_FENCE_TIMEOUT
-                    .min(shutdown_deadline.saturating_duration_since(time::Instant::now())),
-            )
-        } else {
-            Ok(ShutdownFenceOutcome::TimedOut)
-        };
-        app.finish_physical_terminal_shutdown_fence(&mut stdout)?;
-        let finished_lifecycle = drain_scheduled_output_until(app, &mut stdout, shutdown_deadline)?;
-        if !began_fence || !finished_lifecycle {
-            // The normal compositor path was backpressured at the hard
-            // deadline. Make one nonblocking best-effort reset and move on.
-            let _ = stdout.write(&emergency_terminal_cleanup_bytes(focus_was_enabled));
-            let _ = stdout.flush();
-        }
-        termios::tcsetattr(
-            std::io::stdin().as_fd(),
-            // Input generated while Lector still owned Kitty key-release
-            // reporting belongs to Lector, even if it raced the final DA1
-            // fence. Do not hand that encoded release to the resumed shell.
-            termios::SetArg::TCSAFLUSH,
-            initial_term_attrs,
-        )
-        .context("restore terminal settings after event loop")?;
-        // A polling or input error must be reported only after the terminal is
-        // out of the alternate screen and its termios settings are restored.
-        let _ = fence_result?;
-        Ok(())
-    })();
-    let output_restore_result = nonblocking_output.restore();
-    let input_restore_result = nonblocking_input.restore();
-
-    if let Err(error) = event_result {
-        if let Err(restore_error) = &output_restore_result {
-            eprintln!("failed to restore terminal output flags: {restore_error:#}");
-        }
-        if let Err(restore_error) = &input_restore_result {
-            eprintln!("failed to restore terminal input flags: {restore_error:#}");
-        }
-        if let Err(cleanup_error) = &cleanup_result {
-            eprintln!("failed to clean up physical terminal: {cleanup_error:#}");
-        }
-        if output_restore_result.is_ok() && input_restore_result.is_ok() && cleanup_result.is_ok() {
-            emergency_terminal.disarm();
-        }
-        return Err(error);
-    }
-    if termination_signal.is_some() {
-        // Cleanup failures must not turn a handled termination signal into an
-        // ordinary error return. Report them, retain the emergency fallback
-        // when needed, and let main tear down owned children before re-raising
-        // the original signal.
-        if let Err(restore_error) = &output_restore_result {
-            eprintln!("failed to restore terminal output flags: {restore_error:#}");
-        }
-        if let Err(restore_error) = &input_restore_result {
-            eprintln!("failed to restore terminal input flags: {restore_error:#}");
-        }
-        if let Err(cleanup_error) = &cleanup_result {
-            eprintln!("failed to clean up physical terminal: {cleanup_error:#}");
-        }
-        if output_restore_result.is_ok() && input_restore_result.is_ok() && cleanup_result.is_ok() {
-            emergency_terminal.disarm();
-        }
-        return Ok(EventExit {
-            termination_signal,
-            shutdown_deadline,
-        });
-    }
-    output_restore_result?;
-    input_restore_result?;
-    cleanup_result?;
-    emergency_terminal.disarm();
-    Ok(EventExit {
-        termination_signal,
-        shutdown_deadline,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_pending_startup_hook(
-    sr: &mut ScreenReader,
-    startup_hook_path: &mut Option<String>,
-    poll: &mio::Poll,
-    stdin_source: &mut mio::unix::SourceFd<'_>,
-    stdin_token: mio::Token,
-    stdin_registered: &mut bool,
-    stdin_drain_pending: &mut bool,
-    speech_supervisor: &speech::supervisor::SupervisorHandle,
-) -> Result<()> {
-    let Some(config_path) = startup_hook_path.take() else {
-        return Ok(());
-    };
-    sr.hook_on_startup(&config_path)?;
-    service_speech_supervisor(sr, speech_supervisor)?;
-
-    // Do not let physical input race the ready hook. Registering a readable
-    // descriptor after bytes have arrived is level-safe on mio's supported
-    // pollers, and the explicit pending turn also covers an implementation
-    // which does not synthesize an immediate edge at registration.
-    if !*stdin_registered {
-        poll.registry()
-            .register(stdin_source, stdin_token, mio::Interest::READABLE)?;
-        *stdin_registered = true;
-        *stdin_drain_pending = true;
-    }
-    Ok(())
-}
-
-fn service_speech_supervisor(
-    sr: &mut ScreenReader,
-    supervisor: &speech::supervisor::SupervisorHandle,
-) -> Result<()> {
-    sr.set_reader_support(supervisor.reader_support());
-    sr.push_reader_speech_events(supervisor.take_reader_events());
-    for event in supervisor.take_events() {
-        match event {
-            speech::supervisor::SupervisorEvent::Fatal(message) => {
-                anyhow::bail!("speech server failed: {message}");
-            }
-            speech::supervisor::SupervisorEvent::Reconfigured(spec) => {
-                sr.commit_speech_reconfiguration(spec);
-            }
-            speech::supervisor::SupervisorEvent::ReconfigureFailed(message) => {
-                sr.report_runtime_error(
-                    "Speech configuration failed",
-                    "speech-reconfigure",
-                    message,
-                );
-            }
-        }
-    }
-
-    if let Some(spec) = sr.take_speech_reconfiguration() {
-        sr.configure_speech_server(spec)?;
-    }
-    Ok(())
-}
-
-fn drain_scheduled_output_to_boundary(app: &mut app::App, term_out: &mut dyn Write) -> Result<()> {
-    loop {
-        let report = app.drain_scheduled_output(term_out, true)?;
-        if !report.blocked && !report.write_budget_exhausted {
-            return Ok(());
-        }
-        app.notify_scheduled_output_writable();
-    }
-}
-
-fn drain_scheduled_output_until(
-    app: &mut app::App,
-    term_out: &mut dyn Write,
-    deadline: time::Instant,
-) -> Result<bool> {
-    loop {
-        if time::Instant::now() >= deadline {
-            return Ok(false);
-        }
-        let report = app.drain_scheduled_output(term_out, true)?;
-        if !report.blocked && !report.write_budget_exhausted {
-            return Ok(true);
-        }
-        if report.blocked {
-            // The ordinary event loop waits for a writable readiness edge,
-            // but EOF and shutdown paths call this helper after leaving that
-            // loop. Give the physical reader a bounded chance to drain so the
-            // child's final accepted frame is not discarded just because the
-            // first nonblocking write filled the terminal queue.
-            thread::sleep(STDOUT_WRITABLE_RETRY_INTERVAL);
-        }
-        app.notify_scheduled_output_writable();
     }
 }
