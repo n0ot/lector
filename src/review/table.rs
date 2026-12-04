@@ -1,7 +1,11 @@
 // This is an original Lector implementation over ReviewDocument. Keep this
 // module free of copied or translated GPL-licensed table-plugin code.
 use super::document::ReviewDocument;
-use crate::{speech::protocol::SoundCue, terminal::HistoryPosition};
+use crate::{
+    speech::protocol::SoundCue,
+    table::{DetectedTableKind, TabstopChange, Tabstops, detect_for_source, is_separator_text},
+    terminal::HistoryPosition,
+};
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -40,7 +44,7 @@ pub(crate) struct TableSetup {
     bottom_row: Option<usize>,
     right_edge: Option<u16>,
     header_mode: HeaderMode,
-    tabstops: Vec<u16>,
+    tabstops: Tabstops,
     names: BTreeMap<u16, String>,
 }
 
@@ -57,7 +61,7 @@ impl TableSetup {
             bottom_row: None,
             right_edge: None,
             header_mode: HeaderMode::FirstRow,
-            tabstops: Vec::new(),
+            tabstops: Tabstops::default(),
             names: BTreeMap::new(),
         }
     }
@@ -80,27 +84,18 @@ impl TableSetup {
     }
 
     pub(crate) fn tabstops(&self) -> &[u16] {
-        &self.tabstops
+        self.tabstops.as_slice()
     }
 
     pub(crate) fn toggle_tabstop(&mut self, col: u16) -> MarkerChange {
-        match self.tabstops.binary_search(&col) {
-            Ok(index) => {
-                self.tabstops.remove(index);
-                MarkerChange::Cleared
-            }
-            Err(index) => {
-                self.tabstops.insert(index, col);
-                MarkerChange::Set
-            }
+        match self.tabstops.toggle(col) {
+            TabstopChange::Added => MarkerChange::Set,
+            TabstopChange::Removed => MarkerChange::Cleared,
         }
     }
 
     pub(crate) fn tabstop_at_or_before(&self, col: u16) -> Option<(usize, u16)> {
-        let index = self.tabstops.partition_point(|candidate| *candidate <= col);
-        index
-            .checked_sub(1)
-            .map(|index| (index, self.tabstops[index]))
+        self.tabstops.at_or_before(col)
     }
 
     pub(crate) fn name(&self, tabstop: u16) -> Option<&str> {
@@ -195,19 +190,109 @@ impl ReviewTable {
     }
 
     pub(crate) fn detect(document: &ReviewDocument, anchor: HistoryPosition) -> Option<Self> {
-        detect_pipe(document, anchor).or_else(|| detect_fixed_width(document, anchor))
+        let detected = detect_for_source(document, anchor.row)?;
+        let mut data_number = 0usize;
+        let mut rows = Vec::new();
+        let mut header_cells = None;
+
+        let mut push_row = |document_row: usize, left: u16, right: u16, cells: Vec<CellSpan>| {
+            let kind = if Some(document_row) == detected.header_row {
+                header_cells = Some(cells.clone());
+                RowKind::Header
+            } else {
+                data_number += 1;
+                RowKind::Data(data_number)
+            };
+            rows.push(TableRow {
+                document_row,
+                left,
+                right,
+                kind,
+                cells,
+            });
+        };
+
+        let column_count = match &detected.kind {
+            DetectedTableKind::Pipe {
+                rows: pipe_rows,
+                columns,
+                ..
+            } => {
+                for pipe_row in pipe_rows {
+                    let cells = pipe_row
+                        .cell_spans
+                        .iter()
+                        .map(|span| {
+                            let (text, links) =
+                                document.read_trimmed_range(pipe_row.row, span.start, span.end);
+                            CellSpan {
+                                start: span.start,
+                                end: span.end,
+                                text,
+                                links,
+                            }
+                        })
+                        .collect();
+                    push_row(pipe_row.row, pipe_row.left, pipe_row.right, cells);
+                }
+                columns.len()
+            }
+            DetectedTableKind::FixedWidth {
+                left,
+                columns,
+                rows: fixed_rows,
+            } => {
+                let right = document.capture_cols();
+                for &row in fixed_rows {
+                    let cells = columns
+                        .iter()
+                        .map(|col| {
+                            let end = col.end().saturating_add(1).min(right);
+                            let (text, links) = document.read_trimmed_range(row, col.start(), end);
+                            CellSpan {
+                                start: col.start(),
+                                end,
+                                text,
+                                links,
+                            }
+                        })
+                        .collect();
+                    push_row(row, *left, right, cells);
+                }
+                columns.len()
+            }
+        };
+
+        let labels = (0..column_count)
+            .map(|column| {
+                header_cells
+                    .as_ref()
+                    .and_then(|cells| cells.get(column))
+                    .map(|cell| cell.text.trim())
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| fallback_label(column))
+            })
+            .collect();
+        Some(ReviewTable::new(
+            detected.top,
+            detected.bottom,
+            rows,
+            labels,
+        ))
     }
 
     pub(crate) fn from_setup(
         document: &ReviewDocument,
         setup: &TableSetup,
     ) -> Result<Self, &'static str> {
-        if setup.tabstops.len() < 2 {
+        let tabstops = setup.tabstops();
+        if tabstops.len() < 2 {
             return Err("set at least two tabstops");
         }
         if setup
             .right_edge
-            .is_some_and(|right| setup.tabstops.last().is_some_and(|last| right < *last))
+            .is_some_and(|right| tabstops.last().is_some_and(|last| right < *last))
         {
             return Err("right edge cannot be before the last tabstop");
         }
@@ -229,12 +314,12 @@ impl ReviewTable {
         let mut header_cells = None;
         let mut data_number = 0usize;
         for row in setup.top_row..=bottom {
-            let cells = fixed_cells(document, row, &setup.tabstops, right);
+            let cells = fixed_cells(document, row, tabstops, right);
             if row == setup.top_row && setup.header_mode == HeaderMode::FirstRow {
                 header_cells = Some(cells.clone());
                 rows.push(TableRow {
                     document_row: row,
-                    left: setup.tabstops[0],
+                    left: tabstops[0],
                     right,
                     kind: RowKind::Header,
                     cells,
@@ -245,7 +330,7 @@ impl ReviewTable {
                 data_number += 1;
                 rows.push(TableRow {
                     document_row: row,
-                    left: setup.tabstops[0],
+                    left: tabstops[0],
                     right,
                     kind: RowKind::Data(data_number),
                     cells,
@@ -255,7 +340,7 @@ impl ReviewTable {
         if !rows.iter().any(|row| matches!(row.kind, RowKind::Data(_))) {
             return Err("table must contain at least one data row");
         }
-        let labels = (0..setup.tabstops.len())
+        let labels = (0..tabstops.len())
             .map(|column| match setup.header_mode {
                 HeaderMode::FirstRow => header_cells
                     .as_ref()
@@ -265,7 +350,7 @@ impl ReviewTable {
                     .map(str::to_owned)
                     .unwrap_or_else(|| fallback_label(column)),
                 HeaderMode::NoHeader => setup
-                    .name(setup.tabstops[column])
+                    .name(tabstops[column])
                     .map(str::to_owned)
                     .unwrap_or_else(|| fallback_label(column)),
             })
@@ -589,333 +674,11 @@ fn fixed_cells(document: &ReviewDocument, row: usize, starts: &[u16], right: u16
         .collect()
 }
 
-fn detect_pipe(document: &ReviewDocument, anchor: HistoryPosition) -> Option<ReviewTable> {
-    let delimiters = ['|', '│'];
-    for delimiter in delimiters {
-        let Some(anchor_row) = nearest_row(document, anchor.row, 2, |row| {
-            !row_is_soft_wrapped_part(document, row)
-                && pipe_cells(document, row, delimiter).is_some_and(|cells| cells.len() >= 2)
-        }) else {
-            continue;
-        };
-        let expected = pipe_cells(document, anchor_row, delimiter)?.len();
-        let compatible = |row| {
-            !row_is_soft_wrapped_part(document, row)
-                && pipe_cells(document, row, delimiter).is_some_and(|cells| cells.len() == expected)
-        };
-        let mut top = anchor_row;
-        while top > 0 && compatible(top - 1) {
-            top -= 1;
-        }
-        let mut bottom = anchor_row;
-        while bottom + 1 < document.row_count() && compatible(bottom + 1) {
-            bottom += 1;
-        }
-        let separator = (top..=bottom).find(|row| {
-            pipe_cells(document, *row, delimiter)
-                .is_some_and(|cells| cells.iter().all(|cell| is_separator_text(&cell.text)))
-        });
-        let header = separator.and_then(|row| (row > top).then_some(row - 1));
-        let mut data_number = 0usize;
-        let mut rows = Vec::new();
-        let mut header_cells = None;
-        for row in top..=bottom {
-            let cells = pipe_cells(document, row, delimiter)?;
-            if Some(row) == separator || cells.iter().all(|cell| is_separator_text(&cell.text)) {
-                continue;
-            }
-            let left = cells.first()?.start.saturating_sub(1);
-            let right = document.line_end(row).max(cells.last()?.end);
-            let kind = if Some(row) == header {
-                header_cells = Some(cells.clone());
-                RowKind::Header
-            } else {
-                data_number += 1;
-                RowKind::Data(data_number)
-            };
-            rows.push(TableRow {
-                document_row: row,
-                left,
-                right,
-                kind,
-                cells,
-            });
-        }
-        let data_rows = rows
-            .iter()
-            .filter(|row| matches!(row.kind, RowKind::Data(_)))
-            .count();
-        if data_rows == 0 || (header.is_none() && data_rows < 2) {
-            continue;
-        }
-        let labels = (0..expected)
-            .map(|column| {
-                header_cells
-                    .as_ref()
-                    .and_then(|cells| cells.get(column))
-                    .map(|cell| cell.text.trim())
-                    .filter(|text| !text.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| fallback_label(column))
-            })
-            .collect();
-        return Some(ReviewTable::new(top, bottom, rows, labels));
-    }
-    None
-}
-
-fn pipe_cells(document: &ReviewDocument, row: usize, delimiter: char) -> Option<Vec<CellSpan>> {
-    let end = document.line_end(row);
-    let mut positions = Vec::new();
-    for col in 0..end {
-        if document
-            .cell_text(HistoryPosition { row, col })
-            .starts_with(delimiter)
-            && !is_escaped_delimiter(document, row, col)
-        {
-            positions.push(col);
-        }
-    }
-    if positions.is_empty() {
-        return None;
-    }
-    let mut cells = Vec::new();
-    let mut start = 0u16;
-    for delimiter_col in positions {
-        if delimiter_col > start {
-            let (text, links) = document.read_trimmed_range(row, start, delimiter_col);
-            cells.push(CellSpan {
-                start,
-                end: delimiter_col,
-                text,
-                links,
-            });
-        }
-        start = delimiter_col.saturating_add(1);
-    }
-    if start < end {
-        let (text, links) = document.read_trimmed_range(row, start, end);
-        cells.push(CellSpan {
-            start,
-            end,
-            text,
-            links,
-        });
-    }
-    (cells.len() >= 2).then_some(cells)
-}
-
-fn is_escaped_delimiter(document: &ReviewDocument, row: usize, col: u16) -> bool {
-    let mut preceding = 0usize;
-    let mut cursor = col;
-    while cursor > 0 {
-        cursor -= 1;
-        if document.cell_text(HistoryPosition { row, col: cursor }) == "\\" {
-            preceding += 1;
-        } else {
-            break;
-        }
-    }
-    preceding % 2 == 1
-}
-
-fn detect_fixed_width(document: &ReviewDocument, anchor: HistoryPosition) -> Option<ReviewTable> {
-    let anchor_row = nearest_row(document, anchor.row, 2, |row| {
-        !row_is_soft_wrapped_part(document, row) && fixed_width_starts(document, row).len() >= 2
-    })?;
-    let mut region_top = anchor_row;
-    while region_top > 0 && !document.line_text(region_top - 1).trim().is_empty() {
-        region_top -= 1;
-    }
-    let mut region_bottom = anchor_row;
-    while region_bottom + 1 < document.row_count()
-        && !document.line_text(region_bottom + 1).trim().is_empty()
-    {
-        region_bottom += 1;
-    }
-    let candidate_rows = region_top..=region_bottom.min(region_top.saturating_add(4));
-    let starts = candidate_rows
-        .map(|row| fixed_width_starts(document, row))
-        .max_by_key(Vec::len)?;
-    if starts.len() < 2 {
-        return None;
-    }
-    let right = document.capture_cols();
-    let compatible = |row| {
-        if row_is_soft_wrapped_part(document, row) {
-            return false;
-        }
-        if is_separator_text(&document.line_text(row)) {
-            return true;
-        }
-        let cells = fixed_cells(document, row, &starts, right);
-        cells.iter().filter(|cell| !cell.text.is_empty()).count() >= 2
-    };
-    let mut top = anchor_row;
-    while top > region_top && compatible(top - 1) {
-        top -= 1;
-    }
-    let mut bottom = anchor_row;
-    while bottom < region_bottom && compatible(bottom + 1) {
-        bottom += 1;
-    }
-    let first_cells = fixed_cells(document, top, &starts, right);
-    let separator_after = top < bottom && is_separator_text(&document.line_text(top + 1));
-    let uppercase_header = first_cells.iter().all(|cell| {
-        let letters = cell.text.chars().filter(|ch| ch.is_alphabetic());
-        let mut saw_letter = false;
-        for ch in letters {
-            saw_letter = true;
-            if ch.is_lowercase() {
-                return false;
-            }
-        }
-        saw_letter
-    });
-    let header = (separator_after || uppercase_header).then_some(top);
-    let mut data_number = 0usize;
-    let mut rows = Vec::new();
-    let mut header_cells = None;
-    for row in top..=bottom {
-        if is_separator_text(&document.line_text(row)) {
-            continue;
-        }
-        let cells = fixed_cells(document, row, &starts, right);
-        let kind = if Some(row) == header {
-            header_cells = Some(cells.clone());
-            RowKind::Header
-        } else {
-            data_number += 1;
-            RowKind::Data(data_number)
-        };
-        rows.push(TableRow {
-            document_row: row,
-            left: starts[0],
-            right,
-            kind,
-            cells,
-        });
-    }
-    if data_number == 0 || (header.is_none() && data_number < 2) {
-        return None;
-    }
-    let labels = (0..starts.len())
-        .map(|column| {
-            header_cells
-                .as_ref()
-                .and_then(|cells| cells.get(column))
-                .map(|cell| cell.text.trim())
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| fallback_label(column))
-        })
-        .collect();
-    Some(ReviewTable::new(top, bottom, rows, labels))
-}
-
-fn fixed_width_starts(document: &ReviewDocument, row: usize) -> Vec<u16> {
-    let end = document.line_end(row);
-    let mut starts = Vec::new();
-    let mut col = 0u16;
-    while col < end
-        && document
-            .cell_text(HistoryPosition { row, col })
-            .trim()
-            .is_empty()
-    {
-        col += 1;
-    }
-    if col >= end {
-        return starts;
-    }
-    starts.push(col);
-    while col < end {
-        if !document
-            .cell_text(HistoryPosition { row, col })
-            .trim()
-            .is_empty()
-        {
-            col += 1;
-            continue;
-        }
-        let gap_start = col;
-        while col < end
-            && document
-                .cell_text(HistoryPosition { row, col })
-                .trim()
-                .is_empty()
-        {
-            col += 1;
-        }
-        if col < end && col.saturating_sub(gap_start) >= 2 {
-            starts.push(col);
-        }
-    }
-    starts
-}
-
-fn nearest_row(
-    document: &ReviewDocument,
-    anchor: usize,
-    radius: usize,
-    predicate: impl Fn(usize) -> bool,
-) -> Option<usize> {
-    if anchor < document.row_count() && predicate(anchor) {
-        return Some(anchor);
-    }
-    for offset in 1..=radius {
-        if let Some(up) = anchor.checked_sub(offset)
-            && predicate(up)
-        {
-            return Some(up);
-        }
-        let down = anchor.saturating_add(offset);
-        if down < document.row_count() && predicate(down) {
-            return Some(down);
-        }
-    }
-    None
-}
-
 fn row_is_soft_wrapped_part(document: &ReviewDocument, row: usize) -> bool {
     document.is_wrapped_row(row)
         || row
             .checked_sub(1)
             .is_some_and(|previous| document.is_wrapped_row(previous))
-}
-
-fn is_separator_text(text: &str) -> bool {
-    let mut structural = 0usize;
-    for ch in text.trim().chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if matches!(
-            ch,
-            '-' | '='
-                | '+'
-                | ':'
-                | '|'
-                | '│'
-                | '─'
-                | '━'
-                | '┼'
-                | '╋'
-                | '┬'
-                | '┴'
-                | '├'
-                | '┤'
-                | '┌'
-                | '┐'
-                | '└'
-                | '┘'
-        ) {
-            structural += 1;
-        } else {
-            return false;
-        }
-    }
-    structural >= 3
 }
 
 #[cfg(test)]
@@ -1048,5 +811,210 @@ mod tests {
             .reentry_cell(HistoryPosition { row: 1, col: 2 }, CellMove::Down)
             .unwrap();
         assert_eq!(table.text(down), "B");
+    }
+
+    #[test]
+    fn unicode_pipe_table_with_box_drawing_borders_maps_headers_and_structural_rows() {
+        let document = document(
+            "┌───────┬─────┐\r\n│ Label │ Qty │\r\n├───────┼─────┤\r\n│ alpha │ 10  │\r\n│ beta  │ 25  │\r\n└───────┴─────┘"
+                .as_bytes(),
+        );
+        let table = ReviewTable::detect(&document, HistoryPosition { row: 3, col: 3 })
+            .expect("unicode box pipe table");
+        assert_eq!(table.dimensions(), (2, 2));
+        assert!(table.is_structural_row(0));
+        assert!(table.is_structural_row(2));
+        assert!(table.is_structural_row(5));
+
+        let first = table
+            .cell_at(HistoryPosition { row: 3, col: 3 })
+            .expect("alpha cell");
+        assert_eq!(table.row_number(first), Some(1));
+        assert_eq!(table.label(first), "Label");
+        assert_eq!(table.text(first), "alpha");
+
+        let qty = table.move_cell(first, CellMove::Next, 1).expect("qty");
+        assert_eq!(table.label(qty), "Qty");
+        assert_eq!(table.text(qty), "10");
+
+        let second_row = table.move_cell(qty, CellMove::Next, 1).expect("beta");
+        assert_eq!(table.row_number(second_row), Some(2));
+        assert_eq!(table.text(second_row), "beta");
+    }
+
+    #[test]
+    fn escaped_pipes_stay_within_review_cells() {
+        let document = document_crlf(&[
+            r"| Key | Pattern |",
+            r"| --- | ------- |",
+            r"| k1  | x \| y  |",
+            r"| k2  | z       |",
+        ]);
+        let table =
+            ReviewTable::detect(&document, HistoryPosition { row: 2, col: 2 }).expect("pipe table");
+        assert_eq!(table.dimensions(), (2, 2));
+        let k1 = table
+            .cell_at(HistoryPosition { row: 2, col: 2 })
+            .expect("k1 cell");
+        let pattern = table.move_cell(k1, CellMove::Next, 1).expect("pattern");
+        assert_eq!(table.label(pattern), "Pattern");
+        assert_eq!(table.text(pattern), r"x \| y");
+    }
+
+    #[test]
+    fn real_world_fixed_width_cli_tables_detect_headers_and_multiword_cells_in_review() {
+        let df_doc = document_crlf(&[
+            "Mount      Blocks    Used  Avail  Use%  Target",
+            "/dev/a     102400    4096  98304    4%  /",
+            "/dev/b      51200    2048  49152    4%  /var",
+        ]);
+        let df_table = ReviewTable::detect(&df_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("df-style table");
+        assert_eq!(df_table.dimensions(), (2, 6));
+        let first = df_table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("first cell");
+        assert_eq!(df_table.label(first), "Mount");
+        assert_eq!(df_table.text(first), "/dev/a");
+        let use_pct = df_table.move_cell(first, CellMove::Next, 4).expect("Use%");
+        assert_eq!(df_table.label(use_pct), "Use%");
+        assert_eq!(df_table.text(use_pct), "4%");
+
+        let docker_doc = document_crlf(&[
+            "ITEM ID   SOURCE              AGE           STATE",
+            "111111    registry/app:1      3 hours ago   Up 10 seconds",
+            "222222    registry/worker:2   2 days ago    Up 5 minutes",
+        ]);
+        let docker_table = ReviewTable::detect(&docker_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("docker-style table");
+        assert_eq!(docker_table.dimensions(), (2, 4));
+        let item = docker_table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("item cell");
+        let age = docker_table
+            .move_cell(item, CellMove::Next, 2)
+            .expect("AGE");
+        assert_eq!(docker_table.label(age), "AGE");
+        assert_eq!(docker_table.text(age), "3 hours ago");
+        let state = docker_table
+            .move_cell(age, CellMove::Next, 1)
+            .expect("STATE");
+        assert_eq!(docker_table.label(state), "STATE");
+        assert_eq!(docker_table.text(state), "Up 10 seconds");
+    }
+
+    #[test]
+    fn wrapped_lines_stop_review_table_detection_and_preserve_history_positions() {
+        let doc = ReviewDocument::from_text(
+            4,
+            24,
+            b"scrollback intro\r\nID    STATE\r\na1    ready\r\nb2    idle\r\nthis-line-is-longer-than-twenty-four-columns",
+        );
+        let table = ReviewTable::detect(&doc, HistoryPosition { row: 2, col: 0 })
+            .expect("scrollback fixed-width table");
+        assert_eq!(table.dimensions(), (2, 2));
+        let a1 = table
+            .cell_at(HistoryPosition { row: 2, col: 0 })
+            .expect("a1 cell");
+        assert_eq!(table.label(a1), "ID");
+        assert_eq!(table.text(a1), "a1");
+        let state = table.move_cell(a1, CellMove::Next, 1).expect("state");
+        assert_eq!(table.label(state), "STATE");
+        assert_eq!(table.text(state), "ready");
+        assert_eq!(
+            table.position_for_cell(&doc, state),
+            HistoryPosition { row: 2, col: 6 }
+        );
+        // Wrapped line at row 4..=5 is excluded.
+        assert!(!table.contains_row(4));
+    }
+
+    #[test]
+    fn headerless_boxed_pipe_and_bottom_bordered_fixed_width_preserve_data_rows() {
+        let pipe_doc = document_crlf(&["┌──┬──┐", "│a │1 │", "│b │2 │", "└──┴──┘"]);
+        let pipe_table = ReviewTable::detect(&pipe_doc, HistoryPosition { row: 1, col: 1 })
+            .expect("headerless boxed pipe table");
+        assert_eq!(pipe_table.dimensions(), (2, 2));
+        assert!(pipe_table.is_structural_row(0));
+        assert!(pipe_table.is_structural_row(3));
+        let first = pipe_table
+            .cell_at(HistoryPosition { row: 1, col: 1 })
+            .expect("row 1 col 0");
+        assert_eq!(pipe_table.row_number(first), Some(1));
+        assert_eq!(pipe_table.label(first), "column 1");
+        assert_eq!(pipe_table.text(first), "a");
+        let second = pipe_table
+            .cell_at(HistoryPosition { row: 2, col: 4 })
+            .expect("row 2 col 1");
+        assert_eq!(pipe_table.row_number(second), Some(2));
+        assert_eq!(pipe_table.text(second), "2");
+
+        let fixed_doc = document_crlf(&["1  2  3", "4  5  6", "-------"]);
+        let fixed_table = ReviewTable::detect(&fixed_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("bottom-bordered fixed-width table");
+        assert_eq!(fixed_table.dimensions(), (2, 3));
+        assert!(fixed_table.is_structural_row(2));
+        let f_first = fixed_table
+            .cell_at(HistoryPosition { row: 0, col: 0 })
+            .expect("first cell");
+        assert_eq!(fixed_table.row_number(f_first), Some(1));
+        assert_eq!(fixed_table.label(f_first), "column 1");
+        assert_eq!(fixed_table.text(f_first), "1");
+    }
+
+    #[test]
+    fn banner_rows_are_excluded_from_review_data_rows() {
+        let fixed_doc = document_crlf(&["ID   VAL", "a    1", "Section", "b    2"]);
+        let fixed_table = ReviewTable::detect(&fixed_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("fixed-width table with banner");
+        assert_eq!(fixed_table.dimensions(), (2, 2));
+        assert!(fixed_table.is_structural_row(2));
+        let b = fixed_table
+            .cell_at(HistoryPosition { row: 3, col: 0 })
+            .expect("b cell");
+        assert_eq!(fixed_table.row_number(b), Some(2));
+        assert_eq!(fixed_table.text(b), "b");
+
+        let pipe_doc = document_crlf(&[
+            "| Name | Qty |",
+            "| ---- | --- |",
+            "| a    | 1   |",
+            "| Sec  |     |",
+            "| b    | 2   |",
+        ]);
+        let pipe_table = ReviewTable::detect(&pipe_doc, HistoryPosition { row: 2, col: 2 })
+            .expect("pipe table with banner");
+        assert_eq!(pipe_table.dimensions(), (2, 2));
+        assert!(pipe_table.is_structural_row(3));
+        let p_b = pipe_table
+            .cell_at(HistoryPosition { row: 4, col: 2 })
+            .expect("b cell");
+        assert_eq!(pipe_table.row_number(p_b), Some(2));
+        assert_eq!(pipe_table.text(p_b), "b");
+    }
+
+    #[test]
+    fn combining_mark_on_pipe_keeps_cell_intact_in_review() {
+        let doc = document_crlf(&[
+            "| A | B | C |",
+            "|---|---|---|",
+            "| a |\u{0301} b | c | d |",
+        ]);
+        let table = ReviewTable::detect(&doc, HistoryPosition { row: 2, col: 2 })
+            .expect("pipe table with combining mark");
+        assert_eq!(table.dimensions(), (1, 3));
+        let c0 = table
+            .cell_at(HistoryPosition { row: 2, col: 2 })
+            .expect("col 0");
+        assert_eq!(table.text(c0), "a |\u{0301} b");
+        let c1 = table.move_cell(c0, CellMove::Next, 1).expect("col 1");
+        assert_eq!(table.text(c1), "c");
+        let c2 = table.move_cell(c1, CellMove::Next, 1).expect("col 2");
+        assert_eq!(table.text(c2), "d");
+    }
+
+    fn document_crlf(lines: &[&str]) -> ReviewDocument {
+        let joined = lines.join("\r\n");
+        ReviewDocument::from_text(12, 120, joined.as_bytes())
     }
 }

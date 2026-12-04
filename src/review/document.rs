@@ -362,6 +362,25 @@ impl ReviewDocument {
         self.rows.get(row).is_some_and(|row| row.wrapped)
     }
 
+    pub(crate) fn visit_row_cells(
+        &self,
+        row: usize,
+        mut visit: impl FnMut(u16, &str, bool),
+    ) -> u16 {
+        let Some(source) = self.rows.get(row) else {
+            return 0;
+        };
+        for (col, cell) in source
+            .cells
+            .iter()
+            .take(usize::from(source.end))
+            .enumerate()
+        {
+            visit(col as u16, cell.text.as_ref(), cell.wide_continuation);
+        }
+        source.end
+    }
+
     pub(crate) fn read_trimmed_range(
         &self,
         row: usize,
