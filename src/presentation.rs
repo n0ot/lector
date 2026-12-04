@@ -3931,6 +3931,33 @@ mod tests {
         let mut renderer = IncrementalVtRenderer::new(capabilities);
         let mut full_renderer = FullSceneVtRenderer::new(capabilities);
         let blank = PresentedScene::blank(geometry);
+        let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+
+        let assert_single_compose_fallback =
+            |renderer: &mut IncrementalVtRenderer,
+             oracle: &mut RenderOracle,
+             label: &str,
+             scene: &Scene,
+             damage: &SceneDamage,
+             presented: &PresentedScene| {
+                let _ = reset_compose_calls();
+                let batch = renderer
+                    .render(scene, damage, presented)
+                    .expect("render fallback batch");
+                assert_eq!(take_compose_calls(), 1);
+                assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+                let expected = PresentedScene::compose(scene).expect("compose expected scene");
+                assert_ne!(
+                    &expected, presented,
+                    "{label} should exercise a visible change"
+                );
+                assert_eq!(batch.predicted, expected);
+                oracle
+                    .verify(label, &expected, &batch)
+                    .expect("verify fallback batch against independent expected scene");
+                renderer.confirm(&batch.predicted);
+                batch.predicted
+            };
 
         // 1) Initial unconfirmed FullFallback composes once and matches FullSceneVtRenderer.
         let _ = reset_compose_calls();
@@ -3939,14 +3966,15 @@ mod tests {
             .expect("render initial full fallback");
         assert_eq!(take_compose_calls(), 1);
         assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
+        let initial_expected =
+            PresentedScene::compose(&wrapped_scene).expect("compose initial expected");
         let expected_full = full_renderer
             .render(&wrapped_scene, &SceneDamage::Full, &blank)
             .expect("render full reference");
         assert_eq!(initial.transactions, expected_full.transactions);
-        assert_eq!(initial.predicted, expected_full.predicted);
-        let mut oracle = RenderOracle::new(geometry).expect("render oracle");
+        assert_eq!(initial.predicted, initial_expected);
         oracle
-            .verify("fallback-initial", &initial.predicted, &initial)
+            .verify("fallback-initial", &initial_expected, &initial)
             .expect("verify initial fallback");
         renderer.confirm(&initial.predicted);
         let mut presented = initial.predicted;
@@ -3955,21 +3983,14 @@ mod tests {
         source.advance(b"\x1b[1;1HZ").expect("edit wrapped row");
         let edited_scene = single_pane_scene(&source);
         let row0_damage = SceneDamage::regions([GridRect::new(GridPoint::new(0, 0), 1, 1)]);
-        let _ = reset_compose_calls();
-        let region_fallback = renderer
-            .render(&edited_scene, &row0_damage, &presented)
-            .expect("render region fallback on wrapped row");
-        assert_eq!(take_compose_calls(), 1);
-        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
-        oracle
-            .verify(
-                "fallback-wrapped-region",
-                &region_fallback.predicted,
-                &region_fallback,
-            )
-            .expect("verify wrapped region fallback");
-        renderer.confirm(&region_fallback.predicted);
-        presented = region_fallback.predicted;
+        presented = assert_single_compose_fallback(
+            &mut renderer,
+            &mut oracle,
+            "fallback-wrapped-region",
+            &edited_scene,
+            &row0_damage,
+            &presented,
+        );
 
         // 3) Operations WriteRun hitting a wrapped row falls back with one compose.
         source
@@ -3984,23 +4005,20 @@ mod tests {
                 text: "Y".to_string(),
             }],
         };
-        let _ = reset_compose_calls();
-        let write_fallback = renderer
-            .render(&write_scene, &write_damage, &presented)
-            .expect("render writerun fallback on wrapped row");
-        assert_eq!(take_compose_calls(), 1);
-        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
-        oracle
-            .verify(
-                "fallback-wrapped-writerun",
-                &write_fallback.predicted,
-                &write_fallback,
-            )
-            .expect("verify writerun fallback");
-        renderer.confirm(&write_fallback.predicted);
-        presented = write_fallback.predicted;
+        presented = assert_single_compose_fallback(
+            &mut renderer,
+            &mut oracle,
+            "fallback-wrapped-writerun",
+            &write_scene,
+            &write_damage,
+            &presented,
+        );
 
         // 4) Operations NotApplicable (partial-width scroll) -> incremental fallback on wrapped row.
+        source
+            .advance(b"\x1b[1;3HX")
+            .expect("edit wrapped row for not-applicable fallback");
+        let na_scene = single_pane_scene(&source);
         let not_applicable_damage = SceneDamage::Operations {
             owner: SurfaceId(1),
             regions: vec![GridRect::new(GridPoint::new(0, 0), 1, 4)],
@@ -4009,23 +4027,20 @@ mod tests {
                 count: 1,
             }],
         };
-        let _ = reset_compose_calls();
-        let na_fallback = renderer
-            .render(&write_scene, &not_applicable_damage, &presented)
-            .expect("render not-applicable fallback");
-        assert_eq!(take_compose_calls(), 1);
-        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
-        oracle
-            .verify(
-                "fallback-not-applicable",
-                &na_fallback.predicted,
-                &na_fallback,
-            )
-            .expect("verify not-applicable fallback");
-        renderer.confirm(&na_fallback.predicted);
-        presented = na_fallback.predicted;
+        presented = assert_single_compose_fallback(
+            &mut renderer,
+            &mut oracle,
+            "fallback-not-applicable",
+            &na_scene,
+            &not_applicable_damage,
+            &presented,
+        );
 
         // 5) Operations Inconsistent (scroll op does not match intended) -> one compose fallback.
+        source
+            .advance(b"\x1b[1;4HW")
+            .expect("edit wrapped row for inconsistent fallback");
+        let inc_scene = single_pane_scene(&source);
         let inconsistent_damage = SceneDamage::Operations {
             owner: SurfaceId(1),
             regions: vec![GridRect::new(GridPoint::new(0, 0), 4, 8)],
@@ -4034,20 +4049,14 @@ mod tests {
                 count: 1,
             }],
         };
-        let _ = reset_compose_calls();
-        let inc_fallback = renderer
-            .render(&write_scene, &inconsistent_damage, &presented)
-            .expect("render inconsistent fallback");
-        assert_eq!(take_compose_calls(), 1);
-        assert_eq!(renderer.last_strategy(), RenderStrategy::FullFallback);
-        oracle
-            .verify(
-                "fallback-inconsistent",
-                &inc_fallback.predicted,
-                &inc_fallback,
-            )
-            .expect("verify inconsistent fallback");
-        renderer.confirm(&inc_fallback.predicted);
+        let _ = assert_single_compose_fallback(
+            &mut renderer,
+            &mut oracle,
+            "fallback-inconsistent",
+            &inc_scene,
+            &inconsistent_damage,
+            &presented,
+        );
     }
 
     #[test]
