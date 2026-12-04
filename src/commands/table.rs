@@ -525,12 +525,15 @@ fn ensure_state(sr: &mut ScreenReader, view: &mut View) -> bool {
             move_to_cell(view, state, target_row);
         }
         let (cursor_row, cursor_col) = view.review_cursor_position();
-        let current_col = state.model().column_for_row_col(cursor_row, cursor_col);
-        state.set_current_col(if current_col < state.model().column_count() {
-            current_col
-        } else {
-            0
-        });
+        if let Some(current_col) = state
+            .model()
+            .matched_column_for_row_col(cursor_row, cursor_col)
+            && current_col < state.model().column_count()
+        {
+            state.set_current_col(current_col);
+        } else if state.current_col() >= state.model().column_count() {
+            state.set_current_col(0);
+        }
     }
     true
 }
@@ -788,7 +791,7 @@ mod tests {
 
     #[test]
     fn pipe_row_redraw_with_fewer_columns_still_moves_across_rows() {
-        let (mut sr, _output) = screen_reader();
+        let (mut sr, output) = screen_reader();
         let mut view = View::new(5, 20);
         view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a|b|c|\r\n|d|e|f|");
         view.set_review_cursor_position((2, 5));
@@ -798,10 +801,41 @@ mod tests {
 
         // Redraw row 3 in-place with fewer columns (`|d|e|`).
         view.process_changes(b"\x1B[4;1H|d|e|\x1B[K");
+        output.borrow_mut().clear();
         row_move(&mut sr, &mut view, RowMove::Next).unwrap();
         assert_eq!(view.review_cursor_position().0, 3);
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        character_read(&mut sr, &mut view).unwrap();
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
 
         row_move(&mut sr, &mut view, RowMove::Previous).unwrap();
-        assert_eq!(view.review_cursor_position().0, 2);
+        assert_eq!(view.review_cursor_position(), (2, 5));
+        assert_eq!(output.borrow().as_slice(), ["c"]);
+    }
+
+    #[test]
+    fn pipe_row_redraw_with_fewer_columns_and_shifted_widths_reads_exact_cell() {
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(4, 20);
+        view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a|b|c|");
+        view.set_review_cursor_position((2, 1));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 0);
+
+        // Redraw row 2 with fewer columns and wider col 0 (`|long|e|`).
+        view.process_changes(b"\x1B[3;1H|long|e|\x1B[K");
+        output.borrow_mut().clear();
+
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
+        assert_eq!(view.review_cursor_position(), (2, 6));
+        assert_eq!(output.borrow().as_slice(), ["B", "e"]);
+
+        output.borrow_mut().clear();
+        character_read(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
+        assert_eq!(output.borrow().as_slice(), ["e"]);
     }
 }

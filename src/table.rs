@@ -265,12 +265,8 @@ impl TableModel {
     }
 
     pub(crate) fn cell_bounds_for_row(&self, row: u16, col_idx: usize) -> Option<Range<u16>> {
-        if let Some(span) = self
-            .row_spans
-            .get(&row)
-            .and_then(|spans| spans.get(col_idx))
-        {
-            return Some(span.clone());
+        if let Some(spans) = self.row_spans.get(&row) {
+            return spans.get(col_idx).cloned();
         }
         self.columns
             .get(col_idx)
@@ -281,32 +277,32 @@ impl TableModel {
         let Some(delim) = self.delimiter else {
             return;
         };
-        if let Some(spans) = pipe_row_cell_spans(view.screen(), row, delim)
-            && spans.len() == self.columns.len()
-        {
+        if let Some(spans) = pipe_row_cell_spans(view.screen(), row, delim) {
             self.row_spans.insert(row, spans);
         } else {
             self.row_spans.remove(&row);
         }
     }
 
-    pub(crate) fn column_for_row_col(&self, row: u16, col: u16) -> usize {
+    pub(crate) fn matched_column_for_row_col(&self, row: u16, col: u16) -> Option<usize> {
         if let Some(spans) = self.row_spans.get(&row) {
             if let Some(idx) = spans
                 .iter()
                 .position(|span| !span.is_empty() && col >= span.start && col < span.end)
             {
-                return idx;
+                return Some(idx);
             }
-            if let Some(idx) = spans
+            return spans
                 .iter()
-                .position(|span| span.is_empty() && col == span.start)
-            {
-                return idx;
-            }
-            return 0;
+                .position(|span| span.is_empty() && col == span.start);
         }
-        column_in_slice(&self.columns, col)
+        self.columns
+            .iter()
+            .position(|column| col >= column.start && col <= column.end)
+    }
+
+    pub(crate) fn column_for_row_col(&self, row: u16, col: u16) -> usize {
+        self.matched_column_for_row_col(row, col).unwrap_or(0)
     }
 
     pub fn clamp_row(&self, row: u16) -> u16 {
@@ -502,15 +498,6 @@ impl TableModel {
             .count()
             <= 1
     }
-}
-
-fn column_in_slice(columns: &[Column], col: u16) -> usize {
-    for (idx, column) in columns.iter().enumerate() {
-        if col >= column.start && col <= column.end {
-            return idx;
-        }
-    }
-    0
 }
 
 fn nearest_matching_column(
