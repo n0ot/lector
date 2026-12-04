@@ -5,7 +5,7 @@ use crate::{
     },
     view::View,
 };
-use regex::RegexBuilder;
+use regex::{Regex, RegexBuilder};
 use std::{borrow::Cow, io::Write, ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -1039,33 +1039,17 @@ impl ReviewDocument {
         // Literal word matches cannot split a displayed grapheme. Whole-word
         // boundaries use the same alphanumeric/underscore classification as
         // Review movement, rather than the regex engine's broader Unicode \w.
-        let candidates: Box<dyn Iterator<Item = regex::Match<'_>> + '_> = match mode {
-            SearchMode::Regex => Box::new(regex.find_iter(&self.flat_text)),
+        let matches: Vec<_> = match mode {
+            SearchMode::Regex => regex
+                .find_iter(&self.flat_text)
+                .filter_map(|found| self.position_for_offset(found.start()))
+                .collect(),
             SearchMode::Word { whole_keyword } => {
-                let mut offset = Some(0);
-                let regex = &regex;
-                Box::new(std::iter::from_fn(move || {
-                    loop {
-                        let found = regex.find_at(&self.flat_text, offset?)?;
-                        let start = inspect_grapheme_boundary(&self.flat_text, found.start());
-                        // A rejected partial-grapheme match must not hide a later
-                        // overlapping match that begins at a complete grapheme.
-                        offset = start.next_boundary;
-                        if !start.at_boundary || (whole_keyword && start.prev_is_keyword) {
-                            continue;
-                        }
-                        let end = inspect_grapheme_boundary(&self.flat_text, found.end());
-                        if !end.at_boundary || (whole_keyword && end.cur_is_keyword) {
-                            continue;
-                        }
-                        return Some(found);
-                    }
-                }))
+                WordMatchIter::new(&self.flat_text, &regex, whole_keyword)
+                    .filter_map(|found| self.position_for_offset(found.start()))
+                    .collect()
             }
         };
-        let matches = candidates
-            .filter_map(|found| self.position_for_offset(found.start()))
-            .collect::<Vec<_>>();
         if matches.is_empty() {
             return Err(SearchFailure::NotFound);
         }
@@ -1393,6 +1377,7 @@ fn build_snapshot_row(
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 struct GraphemeBoundary {
     at_boundary: bool,
     prev_is_keyword: bool,
@@ -1400,65 +1385,199 @@ struct GraphemeBoundary {
     next_boundary: Option<usize>,
 }
 
-fn inspect_grapheme_boundary(text: &str, pos: usize) -> GraphemeBoundary {
-    let prev_line_is_keyword = |end: usize| -> bool {
-        if end == 0 || text.as_bytes()[end - 1] == b'\n' {
-            return false;
-        }
-        let line_start = text[..end].rfind('\n').map_or(0, |index| index + 1);
-        text[line_start..end]
-            .grapheme_indices(true)
-            .next_back()
-            .is_some_and(|(_, g)| g.chars().next().is_some_and(is_keyword_character))
-    };
+struct WordMatchIter<'a> {
+    text: &'a str,
+    regex: &'a Regex,
+    whole_keyword: bool,
+    offset: Option<usize>,
+    boundaries: GraphemeBoundaryCursor<'a>,
+}
 
-    if pos == text.len() {
-        return GraphemeBoundary {
-            at_boundary: true,
-            prev_is_keyword: prev_line_is_keyword(pos),
-            cur_is_keyword: false,
-            next_boundary: None,
-        };
+impl<'a> WordMatchIter<'a> {
+    fn new(text: &'a str, regex: &'a Regex, whole_keyword: bool) -> Self {
+        Self {
+            text,
+            regex,
+            whole_keyword,
+            offset: Some(0),
+            boundaries: GraphemeBoundaryCursor::new(text),
+        }
     }
-    if text.as_bytes()[pos] == b'\n' {
-        return GraphemeBoundary {
+}
+
+impl<'a> Iterator for WordMatchIter<'a> {
+    type Item = regex::Match<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let found = self.regex.find_at(self.text, self.offset?)?;
+            let start = self.boundaries.inspect(found.start());
+            // A rejected partial-grapheme match must not hide a later
+            // overlapping match that begins at a complete grapheme.
+            self.offset = start.next_boundary;
+            if !start.at_boundary || (self.whole_keyword && start.prev_is_keyword) {
+                continue;
+            }
+            let end = self.boundaries.inspect(found.end());
+            if !end.at_boundary || (self.whole_keyword && end.cur_is_keyword) {
+                continue;
+            }
+            return Some(found);
+        }
+    }
+}
+
+struct GraphemeBoundaryCursor<'a> {
+    text: &'a str,
+    cached_line: Option<(usize, usize)>,
+    graphemes: Vec<(usize, bool)>,
+    #[cfg(test)]
+    line_builds: usize,
+}
+
+impl<'a> GraphemeBoundaryCursor<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            cached_line: None,
+            graphemes: Vec::new(),
+            #[cfg(test)]
+            line_builds: 0,
+        }
+    }
+
+    fn inspect(&mut self, pos: usize) -> GraphemeBoundary {
+        if let Some(boundary) = self.inspect_ascii_fast(pos) {
+            return boundary;
+        }
+        self.inspect_cached_line(pos)
+    }
+
+    fn inspect_ascii_fast(&self, pos: usize) -> Option<GraphemeBoundary> {
+        let bytes = self.text.as_bytes();
+        if pos == bytes.len() {
+            return Some(GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: prev_ascii_is_keyword(bytes, pos)?,
+                cur_is_keyword: false,
+                next_boundary: None,
+            });
+        }
+        let cur = bytes[pos];
+        if cur == b'\n' {
+            return Some(GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: prev_ascii_is_keyword(bytes, pos)?,
+                cur_is_keyword: false,
+                next_boundary: Some(pos + 1),
+            });
+        }
+        if !cur.is_ascii() || cur == b'\r' {
+            return None;
+        }
+        if pos + 1 < bytes.len() && !bytes[pos + 1].is_ascii() {
+            return None;
+        }
+        let prev_is_keyword = prev_ascii_is_keyword(bytes, pos)?;
+        Some(GraphemeBoundary {
             at_boundary: true,
-            prev_is_keyword: prev_line_is_keyword(pos),
-            cur_is_keyword: false,
+            prev_is_keyword,
+            cur_is_keyword: is_keyword_character(cur as char),
             next_boundary: Some(pos + 1),
-        };
+        })
     }
-    let line_start = text[..pos].rfind('\n').map_or(0, |index| index + 1);
-    let line_end = text[pos..]
-        .find('\n')
-        .map_or(text.len(), |index| pos + index);
-    let rel = pos - line_start;
-    let mut prev_kw = false;
-    for (g_start, g_text) in text[line_start..line_end].grapheme_indices(true) {
-        if g_start == rel {
+
+    fn inspect_cached_line(&mut self, pos: usize) -> GraphemeBoundary {
+        let (line_start, line_end) = self.ensure_line(pos);
+        if pos == self.text.len() {
             return GraphemeBoundary {
                 at_boundary: true,
-                prev_is_keyword: prev_kw,
-                cur_is_keyword: g_text.chars().next().is_some_and(is_keyword_character),
-                next_boundary: Some(line_start + g_start + g_text.len()),
+                prev_is_keyword: self.prev_cached_line_is_keyword(pos),
+                cur_is_keyword: false,
+                next_boundary: None,
             };
         }
-        if g_start > rel {
+        if self.text.as_bytes()[pos] == b'\n' {
             return GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: self.prev_cached_line_is_keyword(pos),
+                cur_is_keyword: false,
+                next_boundary: Some(pos + 1),
+            };
+        }
+        debug_assert!(line_start <= pos && pos < line_end);
+        match self
+            .graphemes
+            .binary_search_by_key(&pos, |&(start, _)| start)
+        {
+            Ok(index) => GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: index > 0 && self.graphemes[index - 1].1,
+                cur_is_keyword: self.graphemes[index].1,
+                next_boundary: Some(
+                    self.graphemes
+                        .get(index + 1)
+                        .map_or(line_end, |&(next_start, _)| next_start),
+                ),
+            },
+            Err(next_index) => GraphemeBoundary {
                 at_boundary: false,
                 prev_is_keyword: false,
                 cur_is_keyword: false,
-                next_boundary: Some(line_start + g_start),
-            };
+                next_boundary: Some(
+                    self.graphemes
+                        .get(next_index)
+                        .map_or(line_end, |&(next_start, _)| next_start),
+                ),
+            },
         }
-        prev_kw = g_text.chars().next().is_some_and(is_keyword_character);
     }
-    GraphemeBoundary {
-        at_boundary: false,
-        prev_is_keyword: false,
-        cur_is_keyword: false,
-        next_boundary: Some(line_end),
+
+    fn prev_cached_line_is_keyword(&self, pos: usize) -> bool {
+        if pos == 0 || self.text.as_bytes()[pos - 1] == b'\n' {
+            return false;
+        }
+        self.graphemes.last().is_some_and(|&(_, is_kw)| is_kw)
     }
+
+    fn ensure_line(&mut self, pos: usize) -> (usize, usize) {
+        if let Some((line_start, line_end)) = self.cached_line
+            && line_start <= pos
+            && pos <= line_end
+        {
+            return (line_start, line_end);
+        }
+        let line_start = self.text[..pos].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = self.text[pos..]
+            .find('\n')
+            .map_or(self.text.len(), |index| pos + index);
+        self.graphemes.clear();
+        for (g_start, g_text) in self.text[line_start..line_end].grapheme_indices(true) {
+            self.graphemes.push((
+                line_start + g_start,
+                g_text.chars().next().is_some_and(is_keyword_character),
+            ));
+        }
+        self.cached_line = Some((line_start, line_end));
+        #[cfg(test)]
+        {
+            self.line_builds += 1;
+        }
+        (line_start, line_end)
+    }
+}
+
+fn prev_ascii_is_keyword(bytes: &[u8], pos: usize) -> Option<bool> {
+    if pos == 0 || bytes[pos - 1] == b'\n' {
+        return Some(false);
+    }
+    let prev = bytes[pos - 1];
+    // Reject non-ASCII preceding neighbors (including `Prepend` + ASCII),
+    // because the preceding grapheme's leading code point determines keyword class.
+    if prev.is_ascii() && prev != b'\r' && (pos == 1 || bytes[pos - 2].is_ascii()) {
+        return Some(is_keyword_character(prev as char));
+    }
+    None
 }
 
 fn write_color(bytes: &mut Vec<u8>, color: Color, foreground: bool) {
@@ -1689,6 +1808,234 @@ mod tests {
                 .total,
             2
         );
+    }
+
+    fn reference_grapheme_boundary(text: &str, pos: usize) -> super::GraphemeBoundary {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let prev_line_is_keyword = |end: usize| -> bool {
+            if end == 0 || text.as_bytes()[end - 1] == b'\n' {
+                return false;
+            }
+            let line_start = text[..end].rfind('\n').map_or(0, |index| index + 1);
+            text[line_start..end]
+                .grapheme_indices(true)
+                .next_back()
+                .is_some_and(|(_, g)| g.chars().next().is_some_and(super::is_keyword_character))
+        };
+
+        if pos == text.len() {
+            return super::GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: prev_line_is_keyword(pos),
+                cur_is_keyword: false,
+                next_boundary: None,
+            };
+        }
+        if text.as_bytes()[pos] == b'\n' {
+            return super::GraphemeBoundary {
+                at_boundary: true,
+                prev_is_keyword: prev_line_is_keyword(pos),
+                cur_is_keyword: false,
+                next_boundary: Some(pos + 1),
+            };
+        }
+        let line_start = text[..pos].rfind('\n').map_or(0, |index| index + 1);
+        let line_end = text[pos..]
+            .find('\n')
+            .map_or(text.len(), |index| pos + index);
+        let rel = pos - line_start;
+        let mut prev_kw = false;
+        for (g_start, g_text) in text[line_start..line_end].grapheme_indices(true) {
+            if g_start == rel {
+                return super::GraphemeBoundary {
+                    at_boundary: true,
+                    prev_is_keyword: prev_kw,
+                    cur_is_keyword: g_text
+                        .chars()
+                        .next()
+                        .is_some_and(super::is_keyword_character),
+                    next_boundary: Some(line_start + g_start + g_text.len()),
+                };
+            }
+            if g_start > rel {
+                return super::GraphemeBoundary {
+                    at_boundary: false,
+                    prev_is_keyword: false,
+                    cur_is_keyword: false,
+                    next_boundary: Some(line_start + g_start),
+                };
+            }
+            prev_kw = g_text
+                .chars()
+                .next()
+                .is_some_and(super::is_keyword_character);
+        }
+        super::GraphemeBoundary {
+            at_boundary: false,
+            prev_is_keyword: false,
+            cur_is_keyword: false,
+            next_boundary: Some(line_end),
+        }
+    }
+
+    #[test]
+    fn word_search_cursor_matches_reference_across_grapheme_boundaries() {
+        let samples = [
+            "",
+            "\n\n",
+            "alpha beta\ngamma",
+            "a\r\nb\r\nc",
+            "e\u{301} a\u{301}a\u{301}a\nfoo",
+            "\u{0600}a \u{0600}ab tail",
+            "👨\u{200D}👩\u{200D}👧 🇺🇸🇯🇵 #\u{FE0F}\u{20E3}",
+            "界é 界éx 界é",
+        ];
+        for sample in samples {
+            let mut cursor = super::GraphemeBoundaryCursor::new(sample);
+            for pos in sample
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(sample.len()))
+            {
+                assert_eq!(
+                    cursor.inspect(pos),
+                    reference_grapheme_boundary(sample, pos),
+                    "mismatch at byte {pos} in {sample:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn word_search_dense_wrapped_ascii_line_avoids_grapheme_index_builds() {
+        let unrelated = "界e\u{301} 👨\u{200D}👩\u{200D}👧 ".repeat(120);
+        let dense_ascii = format!("{}tok", "tok subtok tok_x ".repeat(400));
+        let (document, spans) =
+            ReviewDocument::from_lines(&[unrelated.clone(), dense_ascii, unrelated], 20);
+        assert!(spans[1].len() > 200);
+
+        let whole = document
+            .search_with_mode(
+                "tok",
+                pos(spans[1].start, 0),
+                SearchDirection::Forward,
+                1,
+                super::SearchMode::Word {
+                    whole_keyword: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(whole.total, 401);
+
+        let partial = document
+            .search_with_mode(
+                "tok",
+                pos(spans[1].start, 0),
+                SearchDirection::Forward,
+                1,
+                super::SearchMode::Word {
+                    whole_keyword: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(partial.total, 1201);
+
+        let regex = regex::RegexBuilder::new("tok")
+            .multi_line(true)
+            .build()
+            .unwrap();
+        for whole_keyword in [true, false] {
+            let mut iter = super::WordMatchIter::new(&document.flat_text, &regex, whole_keyword);
+            let count = iter.by_ref().count();
+            assert_eq!(count, if whole_keyword { 401 } else { 1201 });
+            assert_eq!(iter.boundaries.line_builds, 0);
+        }
+    }
+
+    #[test]
+    fn word_search_dense_wrapped_non_ascii_line_builds_index_once() {
+        let unrelated = "界ä 🇯🇵 ".repeat(150);
+        let dense_unicode = format!(
+            "{}e\u{301}",
+            "e e\u{301} e\u{301}\u{301} a\u{301}a 👨\u{200D}👩\u{200D}👧 🇺🇸x ".repeat(250)
+        );
+        let (document, spans) =
+            ReviewDocument::from_lines(&[unrelated.clone(), dense_unicode, unrelated], 16);
+        assert!(spans[1].len() > 200);
+
+        // Partial-grapheme rejections ("e" inside "e\u{301}"/"e\u{301}\u{301}") must
+        // only match the standalone "e" in each repetition while building the
+        // logical line's grapheme index at most once.
+        let standalone_e = document
+            .search_with_mode(
+                "e",
+                pos(spans[1].start, 0),
+                SearchDirection::Forward,
+                1,
+                super::SearchMode::Word {
+                    whole_keyword: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(standalone_e.total, 250);
+
+        let e_regex = regex::RegexBuilder::new("e")
+            .multi_line(true)
+            .build()
+            .unwrap();
+        let mut e_iter = super::WordMatchIter::new(&document.flat_text, &e_regex, false);
+        assert_eq!(e_iter.by_ref().count(), 250);
+        assert_eq!(e_iter.boundaries.line_builds, 1);
+
+        // Whole-keyword search for "e\u{301}" rejects "e\u{301}\u{301}" (partial grapheme)
+        // and matches the 250 in-line tokens plus the trailing token at newline.
+        let accented = document
+            .search_with_mode(
+                "e\u{301}",
+                pos(spans[1].start, 0),
+                SearchDirection::Forward,
+                1,
+                super::SearchMode::Word {
+                    whole_keyword: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(accented.total, 251);
+
+        let accented_regex = regex::RegexBuilder::new("e\u{301}")
+            .multi_line(true)
+            .build()
+            .unwrap();
+        let mut accented_iter =
+            super::WordMatchIter::new(&document.flat_text, &accented_regex, true);
+        assert_eq!(accented_iter.by_ref().count(), 251);
+        assert_eq!(accented_iter.boundaries.line_builds, 1);
+
+        // Partial ZWJ and regional-indicator candidates are rejected across the
+        // entire wrapped line while scanning the line at most once.
+        for pattern in ["👨\u{200D}👩", "🇸"] {
+            assert_eq!(
+                document.search_with_mode(
+                    pattern,
+                    pos(spans[1].start, 0),
+                    SearchDirection::Forward,
+                    1,
+                    super::SearchMode::Word {
+                        whole_keyword: false,
+                    },
+                ),
+                Err(super::SearchFailure::NotFound)
+            );
+            let partial_regex = regex::RegexBuilder::new(&regex::escape(pattern))
+                .multi_line(true)
+                .build()
+                .unwrap();
+            let mut partial_iter =
+                super::WordMatchIter::new(&document.flat_text, &partial_regex, false);
+            assert_eq!(partial_iter.by_ref().count(), 0);
+            assert_eq!(partial_iter.boundaries.line_builds, 1);
+        }
     }
 
     #[test]
