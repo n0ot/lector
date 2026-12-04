@@ -191,7 +191,7 @@ impl PreparedCues {
                     .iter()
                     .find(|(cue, _)| *cue == direction.cue)
                     .ok_or(Error::OperationFailed("load simultaneous sound cues"))?;
-                let node = self.with_engine(|engine| engine.play(clip, volume))?;
+                let node = self.with_engine(|engine| engine.play_cue(clip, volume))?;
                 return Ok(Playing::new(AudioOutput::Engine(node), Vec::new(), 1));
             }
             _ => return Err(Error::OperationFailed("load standalone sound cue")),
@@ -204,7 +204,7 @@ impl PreparedCues {
                 clips.push((cue, Clip::from_wave(cue.wav())?));
                 clips.len() - 1
             };
-            engine.play(&clips[index].1, volume)
+            engine.play_cue(&clips[index].1, volume)
         });
         if let Ok(node) = engine_play {
             return Ok(Playing::new(AudioOutput::Engine(node), Vec::new(), 1));
