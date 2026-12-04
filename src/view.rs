@@ -293,6 +293,15 @@ enum AccessibilityReadState {
     },
 }
 
+impl AccessibilityReadState {
+    fn screen<'a>(&'a self, engine: &'a GhosttyEngine) -> &'a TerminalSnapshot {
+        match self {
+            AccessibilityReadState::Frozen { screen, .. } => screen,
+            AccessibilityReadState::Live => engine.snapshot(),
+        }
+    }
+}
+
 fn semantic_mark_summary(
     marks: &[Osc133Mark],
     alternate_screen: bool,
@@ -792,11 +801,592 @@ impl ApplicationAccessibilityState {
     }
 }
 
+enum ReviewActivationTransition {
+    FollowApplicationCursor {
+        clear_mark: bool,
+    },
+    RestorePrimarySelection {
+        scrollback: usize,
+        cursor: (u16, u16),
+    },
+    PreserveCurrent,
+}
+
+struct ReviewCursorState {
+    navigation: [crate::review::navigation::SharedNavigation; 2],
+    position: (u16, u16),
+    context_initialized: bool,
+    context_screen: crate::terminal::ScreenIdentity,
+    saved_primary_selection: Option<ReviewSelection>,
+    follow_pending: bool,
+    screen_transition_pending: bool,
+    scrollback: usize,
+    mark: Option<GhosttyReviewMark>,
+    indent_level: u16,
+}
+
+impl ReviewCursorState {
+    fn new(position: (u16, u16), context_screen: crate::terminal::ScreenIdentity) -> Self {
+        Self {
+            navigation: Default::default(),
+            position,
+            context_initialized: false,
+            context_screen,
+            saved_primary_selection: None,
+            follow_pending: false,
+            screen_transition_pending: false,
+            scrollback: 0,
+            mark: None,
+            indent_level: 0,
+        }
+    }
+
+    fn position(&self) -> (u16, u16) {
+        self.position
+    }
+
+    fn set_position(&mut self, position: (u16, u16)) {
+        self.position = position;
+    }
+
+    fn set_row(&mut self, row: u16) {
+        self.position.0 = row;
+    }
+
+    fn set_col(&mut self, col: u16) {
+        self.position.1 = col;
+    }
+
+    fn scrollback(&self) -> usize {
+        self.scrollback
+    }
+
+    fn effective_scrollback(&self, read_state: &AccessibilityReadState) -> usize {
+        match read_state {
+            AccessibilityReadState::Frozen {
+                review_scrollback, ..
+            } => *review_scrollback,
+            AccessibilityReadState::Live => self.scrollback,
+        }
+    }
+
+    fn set_scrollback(&mut self, scrollback: usize) {
+        self.scrollback = scrollback;
+    }
+
+    fn clamp_live_scrollback(&mut self, history_len: usize) {
+        self.scrollback = self.scrollback.min(history_len);
+    }
+
+    fn follow_pending(&self) -> bool {
+        self.follow_pending
+    }
+
+    fn set_follow_pending(&mut self, pending: bool) {
+        self.follow_pending = pending;
+    }
+
+    fn screen_transition_pending(&self) -> bool {
+        self.screen_transition_pending
+    }
+
+    fn note_screen_transition(&mut self) {
+        self.screen_transition_pending = true;
+    }
+
+    fn cancel_pending_screen_transition_follow(&mut self) {
+        self.screen_transition_pending = false;
+        self.follow_pending = false;
+    }
+
+    fn update_follow_pending_for_live_cursor(
+        &mut self,
+        live_cursor: (u16, u16),
+        prev_cursor: (u16, u16),
+    ) {
+        self.follow_pending = live_cursor != prev_cursor || self.screen_transition_pending;
+    }
+
+    fn update_follow_pending_after_finalize(&mut self, frozen: bool) {
+        self.follow_pending = !frozen && self.screen_transition_pending;
+    }
+
+    fn update_follow_pending_after_follow(&mut self, frozen: bool, cursor_line_has_text: bool) {
+        if !frozen && cursor_line_has_text {
+            self.screen_transition_pending = false;
+        }
+        self.follow_pending = !frozen && self.screen_transition_pending;
+    }
+
+    fn clamp_position(position: (u16, u16), size: (u16, u16)) -> (u16, u16) {
+        (
+            min(position.0, size.0.saturating_sub(1)),
+            min(position.1, size.1.saturating_sub(1)),
+        )
+    }
+
+    fn clamp_and_clear_displaced_mark(
+        &mut self,
+        size: (u16, u16),
+        read_state: &mut AccessibilityReadState,
+    ) {
+        let clamped = Self::clamp_position(self.position, size);
+        if clamped != self.position {
+            self.position = clamped;
+            self.clear_mark(read_state);
+        }
+    }
+
+    fn clear_mark(&mut self, read_state: &mut AccessibilityReadState) {
+        self.mark = None;
+        if let AccessibilityReadState::Frozen {
+            review_mark,
+            review_mark_changed,
+            ..
+        } = read_state
+        {
+            *review_mark = None;
+            *review_mark_changed = true;
+        }
+    }
+
+    fn clear_live_mark(&mut self) {
+        self.mark = None;
+    }
+
+    fn set_mark(
+        &mut self,
+        position: HistoryPosition,
+        read_state: &mut AccessibilityReadState,
+        engine: &mut GhosttyEngine,
+    ) {
+        if let AccessibilityReadState::Frozen {
+            review_mark,
+            review_mark_changed,
+            ..
+        } = read_state
+        {
+            *review_mark = Some(position);
+            *review_mark_changed = true;
+            return;
+        }
+        self.mark = Some(
+            engine
+                .track_review_mark(position)
+                .unwrap_or_else(|error| panic!("could not track Ghostty review mark: {error}")),
+        );
+    }
+
+    fn mark_position(
+        &self,
+        read_state: &AccessibilityReadState,
+        engine: &GhosttyEngine,
+    ) -> Option<HistoryPosition> {
+        if let AccessibilityReadState::Frozen { review_mark, .. } = read_state {
+            return *review_mark;
+        }
+        self.mark.as_ref().and_then(|mark| {
+            engine
+                .review_mark_position(mark)
+                .unwrap_or_else(|error| panic!("could not resolve Ghostty review mark: {error}"))
+        })
+    }
+
+    fn history_position(&self, scrollback_len: usize, scrollback: usize) -> HistoryPosition {
+        HistoryPosition {
+            row: scrollback_len
+                .saturating_sub(scrollback)
+                .saturating_add(usize::from(self.position.0)),
+            col: self.position.1,
+        }
+    }
+
+    #[cfg(test)]
+    fn resolve_history_position(
+        position: HistoryPosition,
+        history_len: usize,
+        current_scrollback: usize,
+        size: (u16, u16),
+    ) -> (usize, (u16, u16)) {
+        let last_row = usize::from(size.0.saturating_sub(1));
+        let max_history_row = history_len.saturating_add(last_row);
+        let target_row = position.row.min(max_history_row);
+        let current_start = history_len.saturating_sub(current_scrollback);
+        let current_end = current_start.saturating_add(last_row);
+
+        let visible_start = if target_row < current_start {
+            target_row
+        } else if target_row > current_end {
+            target_row.saturating_sub(last_row)
+        } else {
+            current_start
+        };
+        let scrollback = history_len.saturating_sub(visible_start);
+        let cursor = (
+            target_row.saturating_sub(visible_start) as u16,
+            position.col.min(size.1.saturating_sub(1)),
+        );
+        (scrollback, cursor)
+    }
+
+    fn mark_context_active(&mut self, screen: crate::terminal::ScreenIdentity) {
+        self.context_initialized = true;
+        self.context_screen = screen;
+    }
+
+    fn plan_activation(
+        &mut self,
+        current_screen: crate::terminal::ScreenIdentity,
+        current_scrollback: usize,
+    ) -> ReviewActivationTransition {
+        // Review context remembers the screen which was active when this view
+        // was last visited even if hidden output has since advanced the speech
+        // baseline independently.
+        let previous_screen = self.context_screen;
+        if previous_screen != current_screen {
+            let transition = match (previous_screen, current_screen) {
+                (
+                    crate::terminal::ScreenIdentity::Primary,
+                    crate::terminal::ScreenIdentity::Alternate,
+                ) => {
+                    self.saved_primary_selection = Some(ReviewSelection {
+                        scrollback: current_scrollback,
+                        cursor: self.position,
+                    });
+                    ReviewActivationTransition::FollowApplicationCursor { clear_mark: true }
+                }
+                (
+                    crate::terminal::ScreenIdentity::Alternate,
+                    crate::terminal::ScreenIdentity::Primary,
+                ) => {
+                    if let Some(selection) = self.saved_primary_selection.take() {
+                        ReviewActivationTransition::RestorePrimarySelection {
+                            scrollback: selection.scrollback,
+                            cursor: selection.cursor,
+                        }
+                    } else {
+                        ReviewActivationTransition::FollowApplicationCursor { clear_mark: true }
+                    }
+                }
+                _ => ReviewActivationTransition::FollowApplicationCursor { clear_mark: true },
+            };
+            self.context_initialized = true;
+            self.context_screen = current_screen;
+            transition
+        } else if !self.context_initialized {
+            self.context_initialized = true;
+            ReviewActivationTransition::FollowApplicationCursor { clear_mark: false }
+        } else {
+            // Output received while another view was active may have queued a
+            // follow. Reactivating this already-initialized context restores
+            // its saved review position; later visible output can queue a new
+            // follow in the usual way.
+            self.follow_pending = false;
+            ReviewActivationTransition::PreserveCurrent
+        }
+    }
+
+    fn capture_navigation(
+        &self,
+        snapshot: &TerminalSnapshot,
+        current: bool,
+    ) -> (
+        crate::review::navigation::SharedNavigation,
+        crate::review::navigation::NavigationCapture,
+    ) {
+        let navigation = self.navigation[usize::from(snapshot.alternate_screen())].clone();
+        // The parser may be ahead of the physical receipt. New marks from that
+        // old snapshot remain local to Review, but must not claim live identity.
+        let capture = navigation.borrow_mut().capture(
+            snapshot.history_origin,
+            snapshot.scrollback.len() + snapshot.rows.len(),
+            current,
+        );
+        (navigation, capture)
+    }
+
+    fn invalidate_navigation_for_update(
+        &self,
+        old_screen_index: usize,
+        old_live_start: usize,
+        old_cursor_row: usize,
+        live_end: usize,
+        update: &UpdateSummary,
+    ) {
+        if update.screen_before == update.screen_after && live_end < old_live_start {
+            self.navigation[old_screen_index]
+                .borrow_mut()
+                .invalidate_from(0);
+        } else if update.output_report_structural
+            || update.screen_before != update.screen_after
+            || (live_end == old_live_start
+                && update.operations.iter().any(|operation| {
+                    matches!(
+                        operation,
+                        crate::terminal::TerminalOperation::ScrollUp { .. }
+                            | crate::terminal::TerminalOperation::ScrollDown { .. }
+                    )
+                }))
+        {
+            self.navigation[old_screen_index]
+                .borrow_mut()
+                .invalidate_from(old_live_start);
+            if update.screen_before != update.screen_after {
+                // Alternate screen entry can clear/recreate its grid. Never
+                // infer identity merely because replacement text is equal.
+                self.navigation[1].borrow_mut().invalidate_from(0);
+            }
+        } else {
+            // A run's boundary precedes its text, including when the observer
+            // coalesces a line feed with subsequent printing. Count that
+            // boundary before locating the first row that can be changed.
+            let mut leading_lines = 0;
+            for run in &update.printed_runs {
+                if run.boundary == crate::terminal::PrintBoundary::LineFeed {
+                    leading_lines += 1;
+                }
+                if !run.text.is_empty() {
+                    self.navigation[old_screen_index]
+                        .borrow_mut()
+                        .invalidate_from(old_cursor_row.saturating_add(leading_lines));
+                    break;
+                }
+            }
+        }
+    }
+
+    fn invalidate_all_navigation(&self) {
+        for navigation in &self.navigation {
+            navigation.borrow_mut().invalidate_from(0);
+        }
+    }
+
+    fn translate_live_scrollback(
+        &mut self,
+        old_scrollback: usize,
+        old: Option<&TerminalSnapshot>,
+        new: Option<&TerminalSnapshot>,
+    ) {
+        self.scrollback = if old_scrollback == 0 {
+            0
+        } else {
+            Self::translate_scrollback_offset(
+                old_scrollback,
+                old.expect("review translation captured the old viewport"),
+                new.expect("review translation captured the live viewport"),
+            )
+        };
+    }
+
+    fn translate_live_selection(
+        &mut self,
+        old_scrollback: usize,
+        old: &TerminalSnapshot,
+        new: &TerminalSnapshot,
+    ) {
+        let (scrollback, position) =
+            Self::translate_review_selection(old_scrollback, self.position, old, new);
+        self.scrollback = scrollback;
+        self.position = position;
+    }
+
+    fn history_window_end(snapshot: &TerminalSnapshot) -> usize {
+        snapshot
+            .history_origin
+            .saturating_add(snapshot.scrollback_extent)
+    }
+
+    fn translate_scrollback_offset(
+        scrollback: usize,
+        old: &TerminalSnapshot,
+        new: &TerminalSnapshot,
+    ) -> usize {
+        if scrollback == 0 {
+            return 0;
+        }
+        let old_top =
+            Self::history_window_end(old).saturating_sub(scrollback.min(old.scrollback_extent));
+        let new_start = new.history_origin;
+        let new_end = Self::history_window_end(new);
+        let new_top = old_top.clamp(new_start, new_end);
+        new_end.saturating_sub(new_top).min(new.scrollback_extent)
+    }
+
+    fn translate_review_selection(
+        scrollback: usize,
+        cursor: (u16, u16),
+        old: &TerminalSnapshot,
+        new: &TerminalSnapshot,
+    ) -> (usize, (u16, u16)) {
+        let new_rows = new.size().0;
+        let new_cols = new.size().1;
+        let clamped_cursor = Self::clamp_position(cursor, (new_rows, new_cols));
+        if scrollback == 0 {
+            return (0, clamped_cursor);
+        }
+        if old.screen != new.screen || old.size() != new.size() {
+            return (
+                Self::translate_scrollback_offset(scrollback, old, new),
+                clamped_cursor,
+            );
+        }
+
+        let old_top =
+            Self::history_window_end(old).saturating_sub(scrollback.min(old.scrollback_extent));
+        let selected = old_top.saturating_add(usize::from(cursor.0)).clamp(
+            new.history_origin,
+            Self::history_window_end(new).saturating_add(usize::from(new_rows.saturating_sub(1))),
+        );
+        let new_top = selected
+            .saturating_sub(usize::from(cursor.0))
+            .clamp(new.history_origin, Self::history_window_end(new));
+        let new_scrollback = Self::history_window_end(new)
+            .saturating_sub(new_top)
+            .min(new.scrollback_extent);
+        let new_cursor_row = selected
+            .saturating_sub(new_top)
+            .min(usize::from(new_rows.saturating_sub(1))) as u16;
+        (new_scrollback, (new_cursor_row, clamped_cursor.1))
+    }
+
+    fn translate_history_position(
+        position: HistoryPosition,
+        old: &TerminalSnapshot,
+        new: &TerminalSnapshot,
+    ) -> Option<HistoryPosition> {
+        if old.screen != new.screen || old.size() != new.size() {
+            return None;
+        }
+        let absolute_row = old.history_origin.checked_add(position.row)?;
+        let row = absolute_row.checked_sub(new.history_origin)?;
+        let logical_rows = new
+            .scrollback_extent
+            .checked_add(usize::from(new.size().0))?;
+        (row < logical_rows).then(|| HistoryPosition {
+            row,
+            col: position.col.min(new.size().1.saturating_sub(1)),
+        })
+    }
+
+    fn update_indentation_level(&mut self, found: Option<u16>) -> (u16, bool) {
+        let indent_level = found.unwrap_or(self.indent_level);
+        let changed = indent_level != self.indent_level;
+        self.indent_level = indent_level;
+        (indent_level, changed)
+    }
+
+    fn move_up(&mut self, screen: &TerminalSnapshot, skip_blank_lines: bool) -> bool {
+        if self.position.0 == 0 {
+            return false;
+        }
+        if !skip_blank_lines {
+            self.position.0 -= 1;
+            return true;
+        }
+
+        let row = self.position.0;
+        let last_col = screen.size().1 - 1;
+        self.position.0 = screen
+            .rfind_cell(CellExt::is_in_word, 0, 0, row - 1, last_col)
+            .map_or(row, |(row, _)| row);
+
+        self.position.0 != row
+    }
+
+    fn move_down(&mut self, screen: &TerminalSnapshot, skip_blank_lines: bool) -> bool {
+        let (rows, cols) = screen.size();
+        let last_row = rows - 1;
+        if self.position.0 == last_row {
+            return false;
+        }
+        if !skip_blank_lines {
+            self.position.0 += 1;
+            return true;
+        }
+
+        let row = self.position.0;
+        let last_col = cols - 1;
+        self.position.0 = screen
+            .find_cell(CellExt::is_in_word, row + 1, 0, last_row, last_col)
+            .map_or(row, |(row, _)| row);
+
+        self.position.0 != row
+    }
+
+    fn move_prev_word(&mut self, screen: &TerminalSnapshot) -> bool {
+        let (row, col) = self.position;
+        // First, find the beginning of this word.
+        let col = screen.find_word_start(row, col);
+        if col == 0 {
+            // The current word was the first.
+            // Just move to the beginning of the line.
+            self.position.1 = 0;
+            return false;
+        }
+
+        // Now, find the start of the previous word and move to it.
+        let col = screen.find_word_start(row, col - 1);
+        self.position.1 = col;
+        true
+    }
+
+    fn move_next_word(&mut self, screen: &TerminalSnapshot) -> bool {
+        let last = screen.size().1 - 1;
+        let (row, col) = self.position;
+        // First, find the end of this word.
+        let col = screen.find_word_end(row, col);
+        if col >= last {
+            // The current word was the last.
+            return false;
+        }
+
+        self.position.1 = col + 1;
+        true
+    }
+
+    fn move_left(&mut self, screen: &TerminalSnapshot) -> bool {
+        if self.position.1 == 0 {
+            return false;
+        }
+        if let Some((row, col)) = screen.rfind_cell(
+            |c| !c.is_wide_continuation(),
+            self.position.0,
+            0,
+            self.position.0,
+            self.position.1 - 1,
+        ) {
+            self.position = (row, col);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn move_right(&mut self, screen: &TerminalSnapshot) -> bool {
+        let last_col = screen.size().1 - 1;
+        if self.position.1 >= last_col {
+            return false;
+        }
+
+        if let Some((row, col)) = screen.find_cell(
+            |c| !c.is_wide_continuation(),
+            self.position.0,
+            self.position.1 + 1,
+            self.position.0,
+            last_col,
+        ) {
+            self.position = (row, col);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct View {
     view_id: ViewId,
     program_status: crate::program_status::ProgramStatusTracker,
     presented_location_program: crate::presentation::LocationProgram,
-    review_navigation: [crate::review::navigation::SharedNavigation; 2],
     presentation_tracking: bool,
     live_revision: ViewRevision,
     presented_revision: ViewRevision,
@@ -840,12 +1430,7 @@ pub struct View {
     accessibility_update_generation: u64,
     prev_screen: TerminalSnapshot,
     prev_screen_time: u128,
-    review_cursor_position: (u16, u16),
-    review_context_initialized: bool,
-    review_context_screen: crate::terminal::ScreenIdentity,
-    saved_primary_review_selection: Option<ReviewSelection>,
-    review_cursor_follow_pending: bool,
-    review_cursor_screen_transition_pending: bool,
+    review_cursor: ReviewCursorState,
     accessibility_screen_transition_pending: bool,
     accessible_document_comparison_epoch: u64,
     accessible_primary_checkpoint: Option<AccessibleDocumentCheckpoint>,
@@ -854,10 +1439,7 @@ pub struct View {
     accessible_document_context_active: bool,
     accessible_document_activation_unfinalized: bool,
     accessible_document_reintroduction_pending: bool,
-    review_scrollback: usize,
     retained_history_len: usize,
-    review_mark: Option<GhosttyReviewMark>,
-    review_cursor_indent_level: u16,
     application_cursor_indent_level: u16,
     fallback_semantic_input: Option<FallbackSemanticInput>,
     text_caches: TextCaches,
@@ -880,7 +1462,6 @@ impl View {
         let prev_screen = committed_snapshot.clone();
         let presented_history_basis = PresentedHistoryBasis::from_snapshot(&committed_snapshot);
         View {
-            review_navigation: Default::default(),
             program_status: Default::default(),
             presented_location_program: Default::default(),
             view_id: ViewId(NEXT_VIEW_ID.fetch_add(1, Ordering::Relaxed)),
@@ -925,12 +1506,7 @@ impl View {
             accessibility_update_generation: 1,
             prev_screen,
             prev_screen_time: 0,
-            review_cursor_position: cursor_position,
-            review_context_initialized: false,
-            review_context_screen: committed_screen,
-            saved_primary_review_selection: None,
-            review_cursor_follow_pending: false,
-            review_cursor_screen_transition_pending: false,
+            review_cursor: ReviewCursorState::new(cursor_position, committed_screen),
             accessibility_screen_transition_pending: false,
             accessible_document_comparison_epoch: 1,
             accessible_primary_checkpoint: None,
@@ -939,10 +1515,7 @@ impl View {
             accessible_document_context_active: false,
             accessible_document_activation_unfinalized: false,
             accessible_document_reintroduction_pending: false,
-            review_scrollback: 0,
             retained_history_len: 0,
-            review_mark: None,
-            review_cursor_indent_level: 0,
             application_cursor_indent_level: 0,
             fallback_semantic_input: None,
             text_caches: TextCaches::default(),
@@ -991,7 +1564,7 @@ impl View {
         if self.presentation_tracking {
             self.freeze_current_accessibility();
         }
-        let old_review_scrollback = self.review_scrollback;
+        let old_review_scrollback = self.review_cursor.scrollback();
         let needs_live_snapshot_copy = !self.presentation_tracking || old_review_scrollback != 0;
         let old_history_origin = self.engine.snapshot().history_origin;
         let old_live_start = old_history_origin + self.engine.snapshot().scrollback_extent;
@@ -1017,46 +1590,13 @@ impl View {
         let mut update = GhosttyEngine::advance_update(&mut self.engine, buf);
         let live_end =
             self.engine.snapshot().history_origin + self.engine.snapshot().scrollback_extent;
-        if update.screen_before == update.screen_after && live_end < old_live_start {
-            self.review_navigation[old_screen_index]
-                .borrow_mut()
-                .invalidate_from(0);
-        } else if update.output_report_structural
-            || update.screen_before != update.screen_after
-            || (live_end == old_live_start
-                && update.operations.iter().any(|operation| {
-                    matches!(
-                        operation,
-                        crate::terminal::TerminalOperation::ScrollUp { .. }
-                            | crate::terminal::TerminalOperation::ScrollDown { .. }
-                    )
-                }))
-        {
-            self.review_navigation[old_screen_index]
-                .borrow_mut()
-                .invalidate_from(old_live_start);
-            if update.screen_before != update.screen_after {
-                // Alternate screen entry can clear/recreate its grid. Never
-                // infer identity merely because replacement text is equal.
-                self.review_navigation[1].borrow_mut().invalidate_from(0);
-            }
-        } else {
-            // A run's boundary precedes its text, including when the observer
-            // coalesces a line feed with subsequent printing. Count that
-            // boundary before locating the first row that can be changed.
-            let mut leading_lines = 0;
-            for run in &update.printed_runs {
-                if run.boundary == crate::terminal::PrintBoundary::LineFeed {
-                    leading_lines += 1;
-                }
-                if !run.text.is_empty() {
-                    self.review_navigation[old_screen_index]
-                        .borrow_mut()
-                        .invalidate_from(old_cursor_row.saturating_add(leading_lines));
-                    break;
-                }
-            }
-        }
+        self.review_cursor.invalidate_navigation_for_update(
+            old_screen_index,
+            old_live_start,
+            old_cursor_row,
+            live_end,
+            &update,
+        );
         let synchronized_output_open_snapshot =
             self.engine.take_synchronized_output_open_snapshot();
         let synchronized = update.synchronized_output;
@@ -1090,7 +1630,7 @@ impl View {
                 .expect("view history presentation revision exhausted");
         }
         if screen_transition {
-            self.review_cursor_screen_transition_pending = true;
+            self.review_cursor.note_screen_transition();
         }
         if self.presentation_tracking && application_context_reset {
             // A primary/alternate handoff or terminal reset is a new
@@ -1190,27 +1730,20 @@ impl View {
         // to the application cursor. Compare the final live cursor with the
         // last finalized cursor so fragmented real moves still follow.
         if !synchronized {
-            self.review_cursor_follow_pending = self.engine.snapshot().cursor_position()
-                != self.prev_screen.cursor_position()
-                || self.review_cursor_screen_transition_pending;
+            self.review_cursor.update_follow_pending_for_live_cursor(
+                self.engine.snapshot().cursor_position(),
+                self.prev_screen.cursor_position(),
+            );
         }
         let history_len = self.engine.scrollback_extent();
         self.retained_history_len = history_len;
-        self.review_scrollback = if old_review_scrollback == 0 {
-            0
-        } else {
-            translate_scrollback_offset(
-                old_review_scrollback,
-                old_live_snapshot
-                    .as_ref()
-                    .expect("review translation captured the old viewport"),
-                live_snapshot
-                    .as_ref()
-                    .expect("review translation captured the live viewport"),
-            )
-        };
+        self.review_cursor.translate_live_scrollback(
+            old_review_scrollback,
+            old_live_snapshot.as_ref(),
+            live_snapshot.as_ref(),
+        );
         self.engine
-            .select_viewport(Viewport::Scrollback(self.review_scrollback));
+            .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
 
         if self.presentation_tracking {
             // The scheduler owns the publication boundary. Parsing updates
@@ -1222,21 +1755,26 @@ impl View {
             {
                 *history_changed |= batch_history_changed;
             }
-            self.review_cursor_follow_pending = false;
+            self.review_cursor.set_follow_pending(false);
         } else if synchronized {
             if let Some(snapshot) = synchronized_output_open_snapshot {
                 let snapshot = self.hydrate_open_snapshot(snapshot);
                 let checkpoint_follow_pending = snapshot.cursor_position()
                     != self.prev_screen.cursor_position()
                     || snapshot.screen != self.prev_screen.screen;
-                let (review_scrollback, review_cursor_position) = translate_review_selection(
-                    accessible_scrollback_before,
-                    self.review_cursor_position,
-                    &self.committed_snapshot,
-                    &snapshot,
-                );
+                let (review_scrollback, review_cursor_position) =
+                    ReviewCursorState::translate_review_selection(
+                        accessible_scrollback_before,
+                        self.review_cursor.position(),
+                        &self.committed_snapshot,
+                        &snapshot,
+                    );
                 let review_mark = review_mark_before.and_then(|position| {
-                    translate_history_position(position, &self.committed_snapshot, &snapshot)
+                    ReviewCursorState::translate_history_position(
+                        position,
+                        &self.committed_snapshot,
+                        &snapshot,
+                    )
                 });
                 let replaced_frozen_mark = matches!(
                     self.accessibility_read_state,
@@ -1246,10 +1784,10 @@ impl View {
                     }
                 );
                 if replaced_frozen_mark {
-                    self.review_mark = None;
+                    self.review_cursor.clear_live_mark();
                 }
                 self.committed_snapshot = snapshot;
-                self.review_cursor_position = review_cursor_position;
+                self.review_cursor.set_position(review_cursor_position);
                 let screen = snapshot_at_scrollback(&self.committed_snapshot, review_scrollback);
                 self.accessibility_read_state = AccessibilityReadState::Frozen {
                     screen: Box::new(screen),
@@ -1265,7 +1803,8 @@ impl View {
                 // Only committed movement before the opening marker may pull
                 // the review cursor. Movement after it belongs to the hidden
                 // working frame and is ignored until the real close.
-                self.review_cursor_follow_pending = checkpoint_follow_pending;
+                self.review_cursor
+                    .set_follow_pending(checkpoint_follow_pending);
             } else if !was_synchronized
                 && matches!(self.accessibility_read_state, AccessibilityReadState::Live)
             {
@@ -1286,7 +1825,8 @@ impl View {
                     review_mark_changed: false,
                     history_changed: batch_history_changed,
                 };
-                self.review_cursor_follow_pending = checkpoint_follow_pending;
+                self.review_cursor
+                    .set_follow_pending(checkpoint_follow_pending);
             } else if let AccessibilityReadState::Frozen {
                 history_changed, ..
             } = &mut self.accessibility_read_state
@@ -1300,35 +1840,22 @@ impl View {
             );
         } else {
             let live_snapshot = live_snapshot.expect("standalone view captured its live snapshot");
-            let (review_scrollback, review_cursor_position) = translate_review_selection(
+            self.review_cursor.translate_live_selection(
                 old_review_scrollback,
-                self.review_cursor_position,
                 &self.committed_snapshot,
                 &live_snapshot,
             );
-            self.review_scrollback = review_scrollback;
-            self.review_cursor_position = review_cursor_position;
             self.engine
-                .select_viewport(Viewport::Scrollback(self.review_scrollback));
+                .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
             self.update_committed_snapshot(live_snapshot, batch_history_changed);
         }
         self.invalidate_visible_cache();
         // If the screen's size changed, the cursor may now be out of bounds.
-        let review_cursor_position = self.review_cursor_position;
-        let (rows, cols) = self.size();
-        let max_row = rows.saturating_sub(1);
-        let max_col = cols.saturating_sub(1);
-        self.review_cursor_position = (
-            min(review_cursor_position.0, max_row),
-            min(review_cursor_position.1, max_col),
-        );
-
         // If the review cursor moved,
         // it's because the screen was resized.
         // Clear the mark, because it's probably not where you'd expect it.
-        if review_cursor_position != self.review_cursor_position {
-            self.clear_review_mark();
-        }
+        self.review_cursor
+            .clamp_and_clear_displaced_mark(self.size(), &mut self.accessibility_read_state);
         if !self.presentation_tracking {
             self.refresh_fallback_semantic_input();
         }
@@ -1368,7 +1895,7 @@ impl View {
             // caught-up Live states.
             self.prev_screen = self.committed_snapshot.clone();
         } else {
-            let visible_offset = self.review_scrollback;
+            let visible_offset = self.review_cursor.scrollback();
             self.engine.select_viewport(Viewport::Live);
             self.prev_screen = self.engine.snapshot_with_history();
             self.engine
@@ -1390,16 +1917,14 @@ impl View {
             self.accessibility_journal
                 .discard_through(self.presented_revision);
         }
-        self.review_cursor_follow_pending = !frozen && self.review_cursor_screen_transition_pending;
+        self.review_cursor
+            .update_follow_pending_after_finalize(frozen);
         self.text_caches.finalize();
     }
 
     /// Gets the current screen backing this view
     pub fn screen(&self) -> &TerminalSnapshot {
-        match &self.accessibility_read_state {
-            AccessibilityReadState::Frozen { screen, .. } => screen,
-            AccessibilityReadState::Live => self.engine.snapshot(),
-        }
+        self.accessibility_read_state.screen(&self.engine)
     }
 
     /// Gets the mutable parser's current screen, bypassing the committed
@@ -1719,9 +2244,6 @@ impl View {
         crate::review::navigation::SharedNavigation,
         crate::review::navigation::NavigationCapture,
     ) {
-        let navigation = self.review_navigation[usize::from(snapshot.alternate_screen())].clone();
-        // The parser may be ahead of the physical receipt. New marks from that
-        // old snapshot remain local to Review, but must not claim live identity.
         let current = if self.presentation_tracking {
             self.live_revision == self.presented_revision
         } else {
@@ -1730,12 +2252,7 @@ impl View {
                 AccessibilityReadState::Frozen { .. }
             )
         };
-        let capture = navigation.borrow_mut().capture(
-            snapshot.history_origin,
-            snapshot.scrollback.len() + snapshot.rows.len(),
-            current,
-        );
-        (navigation, capture)
+        self.review_cursor.capture_navigation(snapshot, current)
     }
 
     pub fn snapshot_with_history(&mut self) -> TerminalSnapshot {
@@ -1993,7 +2510,7 @@ impl View {
     }
 
     fn live_snapshot_with_history(&mut self) -> TerminalSnapshot {
-        let visible_offset = self.review_scrollback;
+        let visible_offset = self.review_cursor.scrollback();
         self.engine.select_viewport(Viewport::Live);
         let snapshot = self.engine.snapshot_with_history();
         self.engine
@@ -2133,7 +2650,7 @@ impl View {
         }
 
         let screen = self.engine.snapshot().clone();
-        let review_scrollback = self.review_scrollback;
+        let review_scrollback = self.review_cursor.scrollback();
         let review_mark = self.review_mark_position();
         // `committed_snapshot` was installed by the last render receipt (or
         // when tracking was enabled) and already owns the same full history.
@@ -2169,39 +2686,48 @@ impl View {
                 history_changed,
             ),
             AccessibilityReadState::Live => (
-                self.review_scrollback,
-                self.review_mark_position(),
+                self.review_cursor.scrollback(),
+                self.review_cursor
+                    .mark_position(&AccessibilityReadState::Live, &self.engine),
                 false,
                 false,
             ),
         };
-        let (review_scrollback, review_cursor_position) = translate_review_selection(
-            review_scrollback,
-            self.review_cursor_position,
-            &self.committed_snapshot,
-            &snapshot,
-        );
+        let (review_scrollback, review_cursor_position) =
+            ReviewCursorState::translate_review_selection(
+                review_scrollback,
+                self.review_cursor.position(),
+                &self.committed_snapshot,
+                &snapshot,
+            );
         let review_mark = review_mark.and_then(|position| {
-            translate_history_position(position, &self.committed_snapshot, &snapshot)
+            ReviewCursorState::translate_history_position(
+                position,
+                &self.committed_snapshot,
+                &snapshot,
+            )
         });
         let history_changed = history_changed
             || snapshot.scrollback_extent != self.committed_snapshot.scrollback_extent
             || snapshot.history_origin != self.committed_snapshot.history_origin;
         self.committed_snapshot = snapshot;
-        self.review_cursor_position = review_cursor_position;
+        self.review_cursor.set_position(review_cursor_position);
 
         if review_mark_changed {
-            self.review_mark = None;
+            self.review_cursor.clear_live_mark();
         }
+        let cursor_or_screen_changed = self.committed_snapshot.cursor_position()
+            != old_presented_cursor
+            || self.committed_snapshot.screen != old_presented_screen;
         if caught_up {
-            self.review_scrollback = review_scrollback.min(self.engine.scrollback_extent());
+            self.review_cursor
+                .set_scrollback(review_scrollback.min(self.engine.scrollback_extent()));
             self.engine
-                .select_viewport(Viewport::Scrollback(self.review_scrollback));
+                .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
             self.accessibility_read_state = AccessibilityReadState::Live;
-            self.review_cursor_follow_pending = self.committed_snapshot.cursor_position()
-                != old_presented_cursor
-                || self.committed_snapshot.screen != old_presented_screen
-                || self.review_cursor_screen_transition_pending;
+            self.review_cursor.set_follow_pending(
+                cursor_or_screen_changed || self.review_cursor.screen_transition_pending(),
+            );
         } else {
             let screen = snapshot_at_scrollback(&self.committed_snapshot, review_scrollback);
             self.accessibility_read_state = AccessibilityReadState::Frozen {
@@ -2218,20 +2744,12 @@ impl View {
             // This cursor belongs to the frame which is now physically
             // visible even though the parser has moved on. Follow consecutive
             // presented frames, never cursor hints from the newer live model.
-            self.review_cursor_follow_pending = self.committed_snapshot.cursor_position()
-                != old_presented_cursor
-                || self.committed_snapshot.screen != old_presented_screen;
+            self.review_cursor
+                .set_follow_pending(cursor_or_screen_changed);
         }
 
-        let old_review_cursor = self.review_cursor_position;
-        let (rows, cols) = self.size();
-        self.review_cursor_position = (
-            min(old_review_cursor.0, rows.saturating_sub(1)),
-            min(old_review_cursor.1, cols.saturating_sub(1)),
-        );
-        if old_review_cursor != self.review_cursor_position {
-            self.clear_review_mark();
-        }
+        self.review_cursor
+            .clamp_and_clear_displaced_mark(self.size(), &mut self.accessibility_read_state);
         self.invalidate_visible_cache();
     }
 
@@ -2253,16 +2771,13 @@ impl View {
         };
 
         let live_snapshot = self.engine.snapshot().clone();
-        let (review_scrollback, review_cursor_position) = translate_review_selection(
+        self.review_cursor.translate_live_selection(
             review_scrollback,
-            self.review_cursor_position,
             &self.committed_snapshot,
             &live_snapshot,
         );
-        self.review_scrollback = review_scrollback;
-        self.review_cursor_position = review_cursor_position;
         self.engine
-            .select_viewport(Viewport::Scrollback(self.review_scrollback));
+            .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
 
         if review_mark_changed {
             // A mark created against the frozen transaction snapshot cannot
@@ -2270,7 +2785,7 @@ impl View {
             // Ghostty grid. It remains usable throughout the transaction and
             // is deliberately cleared when the new frame commits.
             let _ = review_mark;
-            self.review_mark = None;
+            self.review_cursor.clear_live_mark();
         }
         history_changed
     }
@@ -2333,9 +2848,10 @@ impl View {
             *review_scrollback = scrollback.min(self.committed_snapshot.scrollback_extent);
             self.refresh_frozen_screen();
         } else {
-            self.review_scrollback = scrollback.min(self.retained_history_len);
+            self.review_cursor
+                .set_scrollback(scrollback.min(self.retained_history_len));
             self.engine
-                .select_viewport(Viewport::Scrollback(self.review_scrollback));
+                .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
         }
         self.invalidate_visible_cache();
     }
@@ -2383,9 +2899,9 @@ impl View {
         let result = f(self);
         let history_len = self.engine.scrollback_extent();
         self.retained_history_len = history_len;
-        self.review_scrollback = self.review_scrollback.min(history_len);
+        self.review_cursor.clamp_live_scrollback(history_len);
         self.engine
-            .select_viewport(Viewport::Scrollback(self.review_scrollback));
+            .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
         if restore_frozen_review {
             self.refresh_frozen_screen();
             self.invalidate_visible_cache();
@@ -2394,12 +2910,8 @@ impl View {
     }
 
     pub fn scrollback(&self) -> usize {
-        match self.accessibility_read_state {
-            AccessibilityReadState::Frozen {
-                review_scrollback, ..
-            } => review_scrollback,
-            AccessibilityReadState::Live => self.review_scrollback,
-        }
+        self.review_cursor
+            .effective_scrollback(&self.accessibility_read_state)
     }
 
     pub fn scrollback_len(&self) -> usize {
@@ -2414,15 +2926,15 @@ impl View {
     }
 
     pub fn review_cursor_position(&self) -> (u16, u16) {
-        self.review_cursor_position
+        self.review_cursor.position()
     }
 
     pub(crate) fn review_cursor_follow_pending(&self) -> bool {
-        self.review_cursor_follow_pending
+        self.review_cursor.follow_pending()
     }
 
     pub(crate) fn set_review_cursor_position(&mut self, position: (u16, u16)) {
-        self.review_cursor_position = position;
+        self.review_cursor.set_position(position);
     }
 
     pub(crate) fn follow_application_cursor(&mut self) {
@@ -2435,18 +2947,20 @@ impl View {
         } = &mut self.accessibility_read_state
         {
             *review_scrollback = 0;
-            self.review_cursor_position = self.committed_snapshot.cursor_position();
+            self.review_cursor
+                .set_position(self.committed_snapshot.cursor_position());
             self.refresh_frozen_screen();
         } else {
-            self.review_scrollback = 0;
+            self.review_cursor.set_scrollback(0);
             self.engine.select_viewport(Viewport::Live);
-            self.review_cursor_position = self.engine.snapshot().cursor_position();
+            self.review_cursor
+                .set_position(self.engine.snapshot().cursor_position());
         }
         self.invalidate_visible_cache();
         let cursor_line_has_text = self
             .screen()
             .rows
-            .get(usize::from(self.review_cursor_position.0))
+            .get(usize::from(self.review_cursor.position().0))
             .is_some_and(|row| {
                 row.cells.iter().any(|cell| {
                     cell.contents()
@@ -2454,10 +2968,8 @@ impl View {
                         .any(|character| !character.is_whitespace())
                 })
             });
-        if !frozen && cursor_line_has_text {
-            self.review_cursor_screen_transition_pending = false;
-        }
-        self.review_cursor_follow_pending = !frozen && self.review_cursor_screen_transition_pending;
+        self.review_cursor
+            .update_follow_pending_after_follow(frozen, cursor_line_has_text);
     }
 
     /// Selects the review position belonging to the context which is becoming
@@ -2466,64 +2978,36 @@ impl View {
     /// independent review position instead of overwriting it during the view
     /// announcement.
     pub(crate) fn prepare_review_cursor_for_activation(&mut self) -> ((u16, u16), (u16, u16)) {
-        let old = self.review_cursor_position;
-        // Review context remembers the screen which was active when this view
-        // was last visited even if hidden output has since advanced the speech
-        // baseline independently.
-        let previous_screen = self.review_context_screen;
+        let old = self.review_cursor.position();
         let current_screen = self.screen().screen;
+        let current_scrollback = self.scrollback();
 
-        if previous_screen != current_screen {
-            match (previous_screen, current_screen) {
-                (
-                    crate::terminal::ScreenIdentity::Primary,
-                    crate::terminal::ScreenIdentity::Alternate,
-                ) => {
-                    self.saved_primary_review_selection = Some(ReviewSelection {
-                        scrollback: self.scrollback(),
-                        cursor: self.review_cursor_position,
-                    });
-                    self.follow_application_cursor();
+        match self
+            .review_cursor
+            .plan_activation(current_screen, current_scrollback)
+        {
+            ReviewActivationTransition::FollowApplicationCursor { clear_mark } => {
+                self.follow_application_cursor();
+                if clear_mark {
+                    self.clear_review_mark();
                 }
-                (
-                    crate::terminal::ScreenIdentity::Alternate,
-                    crate::terminal::ScreenIdentity::Primary,
-                ) => {
-                    if let Some(selection) = self.saved_primary_review_selection.take() {
-                        self.set_accessible_scrollback(selection.scrollback);
-                        let (rows, cols) = self.size();
-                        self.review_cursor_position = (
-                            selection.cursor.0.min(rows.saturating_sub(1)),
-                            selection.cursor.1.min(cols.saturating_sub(1)),
-                        );
-                    } else {
-                        self.follow_application_cursor();
-                    }
-                }
-                _ => self.follow_application_cursor(),
+                self.cancel_pending_screen_transition_follow();
             }
-            self.clear_review_mark();
-            self.review_context_initialized = true;
-            self.review_context_screen = current_screen;
-            self.cancel_pending_screen_transition_follow();
-        } else if !self.review_context_initialized {
-            self.follow_application_cursor();
-            self.review_context_initialized = true;
-            self.cancel_pending_screen_transition_follow();
-        } else {
-            // Output received while another view was active may have queued a
-            // follow. Reactivating this already-initialized context restores
-            // its saved review position; later visible output can queue a new
-            // follow in the usual way.
-            self.review_cursor_follow_pending = false;
+            ReviewActivationTransition::RestorePrimarySelection { scrollback, cursor } => {
+                self.set_accessible_scrollback(scrollback);
+                self.review_cursor
+                    .set_position(ReviewCursorState::clamp_position(cursor, self.size()));
+                self.clear_review_mark();
+                self.cancel_pending_screen_transition_follow();
+            }
+            ReviewActivationTransition::PreserveCurrent => {}
         }
 
-        (old, self.review_cursor_position)
+        (old, self.review_cursor.position())
     }
 
     pub(crate) fn mark_review_context_active(&mut self) {
-        self.review_context_initialized = true;
-        self.review_context_screen = self.screen().screen;
+        self.review_cursor.mark_context_active(self.screen().screen);
     }
 
     /// Marks the document which existed before the compositor was created as
@@ -2672,9 +3156,7 @@ impl View {
     }
 
     fn invalidate_accessible_document_comparison(&mut self) {
-        for navigation in &self.review_navigation {
-            navigation.borrow_mut().invalidate_from(0);
-        }
+        self.review_cursor.invalidate_all_navigation();
         self.accessible_document_comparison_epoch = self
             .accessible_document_comparison_epoch
             .wrapping_add(1)
@@ -2693,8 +3175,7 @@ impl View {
     }
 
     pub(crate) fn cancel_pending_screen_transition_follow(&mut self) {
-        self.review_cursor_screen_transition_pending = false;
-        self.review_cursor_follow_pending = false;
+        self.review_cursor.cancel_pending_screen_transition_follow();
     }
 
     pub(crate) fn accessibility_screen_transition_pending(&self) -> bool {
@@ -2710,21 +3191,16 @@ impl View {
     }
 
     pub(crate) fn set_review_cursor_row(&mut self, row: u16) {
-        self.review_cursor_position.0 = row;
+        self.review_cursor.set_row(row);
     }
 
     pub(crate) fn set_review_cursor_col(&mut self, col: u16) {
-        self.review_cursor_position.1 = col;
+        self.review_cursor.set_col(col);
     }
 
     pub fn review_history_position(&self) -> HistoryPosition {
-        HistoryPosition {
-            row: self
-                .scrollback_len()
-                .saturating_sub(self.scrollback())
-                .saturating_add(usize::from(self.review_cursor_position.0)),
-            col: self.review_cursor_position.1,
-        }
+        self.review_cursor
+            .history_position(self.scrollback_len(), self.scrollback())
     }
 
     fn current_history_position(&self) -> HistoryPosition {
@@ -2734,66 +3210,28 @@ impl View {
     #[cfg(test)]
     pub(crate) fn set_review_history_position(&mut self, position: HistoryPosition) {
         let history_len = self.scrollback_len();
-        let last_row = usize::from(self.size().0.saturating_sub(1));
-        let max_history_row = history_len.saturating_add(last_row);
-        let target_row = position.row.min(max_history_row);
-        let current_start = history_len.saturating_sub(self.scrollback());
-        let current_end = current_start.saturating_add(last_row);
-
-        let visible_start = if target_row < current_start {
-            target_row
-        } else if target_row > current_end {
-            target_row.saturating_sub(last_row)
-        } else {
-            current_start
-        };
-        let scrollback = history_len.saturating_sub(visible_start);
-        if let AccessibilityReadState::Frozen {
-            review_scrollback, ..
-        } = &mut self.accessibility_read_state
-        {
-            *review_scrollback = scrollback;
-            self.refresh_frozen_screen();
-        } else {
-            self.review_scrollback = scrollback;
-            self.engine
-                .select_viewport(Viewport::Scrollback(self.review_scrollback));
-        }
-        self.invalidate_visible_cache();
-        self.review_cursor_position = (
-            target_row.saturating_sub(visible_start) as u16,
-            position.col.min(self.size().1.saturating_sub(1)),
+        let (scrollback, cursor_position) = ReviewCursorState::resolve_history_position(
+            position,
+            history_len,
+            self.scrollback(),
+            self.size(),
         );
+        self.set_accessible_scrollback(scrollback);
+        self.review_cursor.set_position(cursor_position);
     }
 
     pub(crate) fn set_review_mark(&mut self) {
         let position = self.review_history_position();
-        if let AccessibilityReadState::Frozen {
-            review_mark,
-            review_mark_changed,
-            ..
-        } = &mut self.accessibility_read_state
-        {
-            *review_mark = Some(position);
-            *review_mark_changed = true;
-            return;
-        }
-        self.review_mark = Some(
-            self.engine
-                .track_review_mark(position)
-                .unwrap_or_else(|error| panic!("could not track Ghostty review mark: {error}")),
+        self.review_cursor.set_mark(
+            position,
+            &mut self.accessibility_read_state,
+            &mut self.engine,
         );
     }
 
     pub(crate) fn review_mark_position(&self) -> Option<HistoryPosition> {
-        if let AccessibilityReadState::Frozen { review_mark, .. } = &self.accessibility_read_state {
-            return *review_mark;
-        }
-        self.review_mark.as_ref().and_then(|mark| {
-            self.engine
-                .review_mark_position(mark)
-                .unwrap_or_else(|error| panic!("could not resolve Ghostty review mark: {error}"))
-        })
+        self.review_cursor
+            .mark_position(&self.accessibility_read_state, &self.engine)
     }
 
     pub(crate) fn update_summary(&self) -> &UpdateSummary {
@@ -3035,9 +3473,9 @@ impl View {
         }
         let history_len = self.engine.scrollback_extent();
         self.retained_history_len = history_len;
-        self.review_scrollback = self.review_scrollback.min(history_len);
+        self.review_cursor.clamp_live_scrollback(history_len);
         self.engine
-            .select_viewport(Viewport::Scrollback(self.review_scrollback));
+            .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
         if let AccessibilityReadState::Frozen {
             history_changed, ..
         } = &mut self.accessibility_read_state
@@ -3050,7 +3488,7 @@ impl View {
             let live_snapshot = self.engine.snapshot().clone();
             self.update_committed_snapshot(live_snapshot, true);
             self.engine
-                .select_viewport(Viewport::Scrollback(self.review_scrollback));
+                .select_viewport(Viewport::Scrollback(self.review_cursor.scrollback()));
         }
         self.invalidate_visible_cache();
         // When publication is deferred, the old physical geometry remains
@@ -3061,29 +3499,15 @@ impl View {
         }
 
         // If the screen's size changed, the cursor may now be out of bounds.
-        let review_cursor_position = self.review_cursor_position;
-        let max_row = geometry.rows.saturating_sub(1);
-        let max_col = geometry.cols.saturating_sub(1);
-        self.review_cursor_position = (
-            min(self.review_cursor_position.0, max_row),
-            min(self.review_cursor_position.1, max_col),
+        self.review_cursor.clamp_and_clear_displaced_mark(
+            (geometry.rows, geometry.cols),
+            &mut self.accessibility_read_state,
         );
-        if review_cursor_position != self.review_cursor_position {
-            self.clear_review_mark();
-        }
     }
 
     fn clear_review_mark(&mut self) {
-        self.review_mark = None;
-        if let AccessibilityReadState::Frozen {
-            review_mark,
-            review_mark_changed,
-            ..
-        } = &mut self.accessibility_read_state
-        {
-            *review_mark = None;
-            *review_mark_changed = true;
-        }
+        self.review_cursor
+            .clear_mark(&mut self.accessibility_read_state);
     }
 
     fn invalidate_visible_cache(&mut self) {
@@ -3093,20 +3517,20 @@ impl View {
     /// Gets the indentation level of the line under the review cursor,
     /// and whether it's changed since the last time this method was called.
     pub fn review_cursor_indentation_level(&mut self) -> (u16, bool) {
-        let indent_level = self
+        let row = self.review_cursor.position().0;
+        let last_col = self.size().1 - 1;
+        let found = self
             .screen()
             .find_cell(
                 |c| !c.contents().is_empty() && !c.contents().chars().all(char::is_whitespace),
-                self.review_cursor_position.0,
+                row,
                 0,
-                self.review_cursor_position.0,
-                self.size().1 - 1,
+                row,
+                last_col,
             )
-            .map_or(self.review_cursor_indent_level, |(_, col)| col);
+            .map(|(_, col)| col);
 
-        let changed = indent_level != self.review_cursor_indent_level;
-        self.review_cursor_indent_level = indent_level;
-        (indent_level, changed)
+        self.review_cursor.update_indentation_level(found)
     }
 
     /// Gets the indentation level of the line under the application cursor,
@@ -3136,22 +3560,10 @@ impl View {
     /// or remain in place if this is the first non blank line.
     /// This method will return true only if the cursor moved.
     pub fn review_cursor_up(&mut self, skip_blank_lines: bool) -> bool {
-        if self.review_cursor_position.0 == 0 {
-            return false;
-        }
-        if !skip_blank_lines {
-            self.review_cursor_position.0 -= 1;
-            return true;
-        }
-
-        let row = self.review_cursor_position.0;
-        let last_col = self.size().1 - 1;
-        self.review_cursor_position.0 = self
-            .screen()
-            .rfind_cell(CellExt::is_in_word, 0, 0, row - 1, last_col)
-            .map_or(row, |(row, _)| row);
-
-        self.review_cursor_position.0 != row
+        self.review_cursor.move_up(
+            self.accessibility_read_state.screen(&self.engine),
+            skip_blank_lines,
+        )
     }
 
     /// Moves the review cursor down a line within the currently visible viewport.
@@ -3162,23 +3574,10 @@ impl View {
     /// or remain in place if this is the last non blank line.
     /// This method will return true only if the cursor moved.
     pub fn review_cursor_down(&mut self, skip_blank_lines: bool) -> bool {
-        let last_row = self.size().0 - 1;
-        if self.review_cursor_position.0 == last_row {
-            return false;
-        }
-        if !skip_blank_lines {
-            self.review_cursor_position.0 += 1;
-            return true;
-        }
-
-        let row = self.review_cursor_position.0;
-        let last_col = self.size().1 - 1;
-        self.review_cursor_position.0 = self
-            .screen()
-            .find_cell(CellExt::is_in_word, row + 1, 0, last_row, last_col)
-            .map_or(row, |(row, _)| row);
-
-        self.review_cursor_position.0 != row
+        self.review_cursor.move_down(
+            self.accessibility_read_state.screen(&self.engine),
+            skip_blank_lines,
+        )
     }
 
     pub fn osc133_marks(&self) -> &[Osc133Mark] {
@@ -3347,7 +3746,7 @@ impl View {
         ) {
             return contents_between_snapshot_history(&self.committed_snapshot, start, end);
         }
-        let saved_offset = self.review_scrollback;
+        let saved_offset = self.review_cursor.scrollback();
         let cols = self.size().1;
         let mut contents = String::new();
 
@@ -3409,80 +3808,32 @@ impl View {
     /// or the beginning of the line if the cursor is in or before the first word.
     /// This method will return true only if the cursor moved to a different word.
     pub fn review_cursor_prev_word(&mut self) -> bool {
-        let (row, col) = self.review_cursor_position;
-        // First, find the beginning of this word.
-        let col = self.screen().find_word_start(row, col);
-        if col == 0 {
-            // The current word was the first.
-            // Just move to the beginning of the line.
-            self.review_cursor_position.1 = 0;
-            return false;
-        }
-
-        // Now, find the start of the previous word and move to it.
-        let col = self.screen().find_word_start(row, col - 1);
-        self.review_cursor_position.1 = col;
-        true
+        self.review_cursor
+            .move_prev_word(self.accessibility_read_state.screen(&self.engine))
     }
 
     /// Moves the cursor to the start of the next word,
     /// or the end of the line if the cursor is in or past the last word.
     /// This method will return true only if the cursor moved to a different word.
     pub fn review_cursor_next_word(&mut self) -> bool {
-        let last = self.size().1 - 1;
-        let (row, col) = self.review_cursor_position;
-        // First, find the end of this word.
-        let col = self.screen().find_word_end(row, col);
-        if col >= last {
-            // The current word was the last.
-            return false;
-        }
-
-        self.review_cursor_position.1 = col + 1;
-        true
+        self.review_cursor
+            .move_next_word(self.accessibility_read_state.screen(&self.engine))
     }
 
     /// Moves the review cursor left a column.
     /// If the next cell continues a wide character, it will be skipped.
     /// This method will return true only if the cursor moved.
     pub fn review_cursor_left(&mut self) -> bool {
-        if self.review_cursor_position.1 == 0 {
-            return false;
-        }
-        if let Some((row, col)) = self.screen().rfind_cell(
-            |c| !c.is_wide_continuation(),
-            self.review_cursor_position.0,
-            0,
-            self.review_cursor_position.0,
-            self.review_cursor_position.1 - 1,
-        ) {
-            self.review_cursor_position = (row, col);
-            true
-        } else {
-            false
-        }
+        self.review_cursor
+            .move_left(self.accessibility_read_state.screen(&self.engine))
     }
 
     /// Moves the review cursor right a column.
     /// If the next cell continues a wide character, it will be skipped.
     /// This method will return true only if the cursor moved.
     pub fn review_cursor_right(&mut self) -> bool {
-        if self.review_cursor_position.1 >= self.size().1 - 1 {
-            return false;
-        }
-
-        if let Some((row, col)) = self.screen().find_cell(
-            |c| !c.is_wide_continuation(),
-            self.review_cursor_position.0,
-            self.review_cursor_position.1 + 1,
-            self.review_cursor_position.0,
-            self.size().1 - 1,
-        ) {
-            self.review_cursor_position = (row, col);
-            true
-        } else {
-            false
-        }
+        self.review_cursor
+            .move_right(self.accessibility_read_state.screen(&self.engine))
     }
 
     /// Returns the entire line at the specified row.
@@ -3756,85 +4107,6 @@ fn snapshot_diff_provenance(update: &UpdateSummary) -> UpdateSummary {
         batch_count: update.batch_count,
         ..UpdateSummary::default()
     }
-}
-
-fn history_window_end(snapshot: &TerminalSnapshot) -> usize {
-    snapshot
-        .history_origin
-        .saturating_add(snapshot.scrollback_extent)
-}
-
-fn translate_scrollback_offset(
-    scrollback: usize,
-    old: &TerminalSnapshot,
-    new: &TerminalSnapshot,
-) -> usize {
-    if scrollback == 0 {
-        return 0;
-    }
-    let old_top = history_window_end(old).saturating_sub(scrollback.min(old.scrollback_extent));
-    let new_start = new.history_origin;
-    let new_end = history_window_end(new);
-    let new_top = old_top.clamp(new_start, new_end);
-    new_end.saturating_sub(new_top).min(new.scrollback_extent)
-}
-
-fn translate_review_selection(
-    scrollback: usize,
-    cursor: (u16, u16),
-    old: &TerminalSnapshot,
-    new: &TerminalSnapshot,
-) -> (usize, (u16, u16)) {
-    let new_rows = new.size().0;
-    let new_cols = new.size().1;
-    let clamped_cursor = (
-        cursor.0.min(new_rows.saturating_sub(1)),
-        cursor.1.min(new_cols.saturating_sub(1)),
-    );
-    if scrollback == 0 {
-        return (0, clamped_cursor);
-    }
-    if old.screen != new.screen || old.size() != new.size() {
-        return (
-            translate_scrollback_offset(scrollback, old, new),
-            clamped_cursor,
-        );
-    }
-
-    let old_top = history_window_end(old).saturating_sub(scrollback.min(old.scrollback_extent));
-    let selected = old_top.saturating_add(usize::from(cursor.0)).clamp(
-        new.history_origin,
-        history_window_end(new).saturating_add(usize::from(new_rows.saturating_sub(1))),
-    );
-    let new_top = selected
-        .saturating_sub(usize::from(cursor.0))
-        .clamp(new.history_origin, history_window_end(new));
-    let new_scrollback = history_window_end(new)
-        .saturating_sub(new_top)
-        .min(new.scrollback_extent);
-    let new_cursor_row = selected
-        .saturating_sub(new_top)
-        .min(usize::from(new_rows.saturating_sub(1))) as u16;
-    (new_scrollback, (new_cursor_row, clamped_cursor.1))
-}
-
-fn translate_history_position(
-    position: HistoryPosition,
-    old: &TerminalSnapshot,
-    new: &TerminalSnapshot,
-) -> Option<HistoryPosition> {
-    if old.screen != new.screen || old.size() != new.size() {
-        return None;
-    }
-    let absolute_row = old.history_origin.checked_add(position.row)?;
-    let row = absolute_row.checked_sub(new.history_origin)?;
-    let logical_rows = new
-        .scrollback_extent
-        .checked_add(usize::from(new.size().0))?;
-    (row < logical_rows).then(|| HistoryPosition {
-        row,
-        col: position.col.min(new.size().1.saturating_sub(1)),
-    })
 }
 
 fn snapshot_at_scrollback(snapshot: &TerminalSnapshot, scrollback: usize) -> TerminalSnapshot {
@@ -4258,6 +4530,147 @@ mod tests {
 
         state.apply_presented_policy(true, ViewRevision(5), suppressing);
         assert_eq!(state.presented_policy(), suppressing);
+    }
+
+    #[test]
+    fn review_cursor_state_clamps_displaced_cursor_and_clears_frozen_mark() {
+        use super::{AccessibilityReadState, ReviewCursorState};
+        use crate::terminal::{ScreenIdentity, TerminalSnapshot};
+
+        let mut cursor = ReviewCursorState::new((3, 7), ScreenIdentity::Primary);
+        let mut read_state = AccessibilityReadState::Frozen {
+            screen: Box::new(TerminalSnapshot::default()),
+            review_scrollback: 1,
+            review_mark: Some(HistoryPosition { row: 2, col: 4 }),
+            review_mark_changed: false,
+            history_changed: false,
+        };
+
+        cursor.clamp_and_clear_displaced_mark((4, 8), &mut read_state);
+        assert_eq!(cursor.position(), (3, 7));
+        assert!(matches!(
+            read_state,
+            AccessibilityReadState::Frozen {
+                review_mark: Some(HistoryPosition { row: 2, col: 4 }),
+                review_mark_changed: false,
+                ..
+            }
+        ));
+
+        cursor.clamp_and_clear_displaced_mark((2, 5), &mut read_state);
+        assert_eq!(cursor.position(), (1, 4));
+        assert!(matches!(
+            read_state,
+            AccessibilityReadState::Frozen {
+                review_mark: None,
+                review_mark_changed: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn review_cursor_state_translates_selection_and_mark_across_history_transitions() {
+        use super::ReviewCursorState;
+        use crate::terminal::{Cell, Row, ScreenIdentity, TerminalGeometry, TerminalSnapshot};
+
+        let snapshot = |rows: u16,
+                        cols: u16,
+                        screen: ScreenIdentity,
+                        history_origin: usize,
+                        scrollback_extent: usize| TerminalSnapshot {
+            rows: Arc::new(vec![
+                Row {
+                    cells: Arc::new(vec![Cell::default(); usize::from(cols)]),
+                    wrapped: false,
+                };
+                usize::from(rows)
+            ]),
+            geometry: TerminalGeometry::from_cells(rows, cols),
+            screen,
+            history_origin,
+            scrollback_extent,
+            ..TerminalSnapshot::default()
+        };
+
+        let old = snapshot(2, 10, ScreenIdentity::Primary, 0, 2);
+        let advanced = snapshot(2, 10, ScreenIdentity::Primary, 1, 2);
+        assert_eq!(
+            ReviewCursorState::translate_review_selection(2, (1, 4), &old, &advanced),
+            (2, (0, 4))
+        );
+        assert_eq!(
+            ReviewCursorState::translate_history_position(
+                HistoryPosition { row: 1, col: 3 },
+                &old,
+                &advanced,
+            ),
+            Some(HistoryPosition { row: 0, col: 3 })
+        );
+
+        let evicted = snapshot(2, 10, ScreenIdentity::Primary, 2, 2);
+        assert_eq!(
+            ReviewCursorState::translate_review_selection(2, (1, 4), &old, &evicted),
+            (2, (0, 4))
+        );
+        assert_eq!(
+            ReviewCursorState::translate_history_position(
+                HistoryPosition { row: 1, col: 3 },
+                &old,
+                &evicted,
+            ),
+            None
+        );
+
+        let alternate = snapshot(2, 10, ScreenIdentity::Alternate, 0, 0);
+        assert_eq!(
+            ReviewCursorState::translate_history_position(
+                HistoryPosition { row: 0, col: 0 },
+                &old,
+                &alternate,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn review_cursor_state_plans_activation_transitions_across_contexts() {
+        use super::{ReviewActivationTransition, ReviewCursorState};
+        use crate::terminal::ScreenIdentity;
+
+        let mut state = ReviewCursorState::new((0, 0), ScreenIdentity::Primary);
+
+        assert!(matches!(
+            state.plan_activation(ScreenIdentity::Primary, 0),
+            ReviewActivationTransition::FollowApplicationCursor { clear_mark: false }
+        ));
+
+        state.set_position((1, 3));
+        state.set_follow_pending(true);
+        assert!(matches!(
+            state.plan_activation(ScreenIdentity::Primary, 2),
+            ReviewActivationTransition::PreserveCurrent
+        ));
+        assert!(!state.follow_pending());
+
+        assert!(matches!(
+            state.plan_activation(ScreenIdentity::Alternate, 2),
+            ReviewActivationTransition::FollowApplicationCursor { clear_mark: true }
+        ));
+
+        state.set_position((0, 5));
+        assert!(matches!(
+            state.plan_activation(ScreenIdentity::Primary, 0),
+            ReviewActivationTransition::RestorePrimarySelection {
+                scrollback: 2,
+                cursor: (1, 3),
+            }
+        ));
+
+        assert!(matches!(
+            state.plan_activation(ScreenIdentity::Primary, 2),
+            ReviewActivationTransition::PreserveCurrent
+        ));
     }
 
     #[test]
