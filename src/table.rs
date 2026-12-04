@@ -305,6 +305,18 @@ impl TableModel {
         self.matched_column_for_row_col(row, col).unwrap_or(0)
     }
 
+    pub(crate) fn past_row_spans_col(&self, row: u16) -> Option<u16> {
+        self.row_spans.get(&row).and_then(|spans| {
+            spans.last().map(|span| {
+                if span.is_empty() {
+                    span.start.saturating_add(1)
+                } else {
+                    span.end
+                }
+            })
+        })
+    }
+
     pub fn clamp_row(&self, row: u16) -> u16 {
         if row < self.top {
             self.top

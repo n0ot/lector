@@ -543,7 +543,11 @@ fn move_to_cell(view: &mut View, state: &TableState, row: u16) {
     let target_col = match state.cell_bounds_for_row(row) {
         Some(span) if span.is_empty() => span.start,
         Some(span) => first_text_col(view, row, span.start, span.end - 1).unwrap_or(span.start),
-        None => view.review_cursor_position().1,
+        None => state
+            .model()
+            .past_row_spans_col(row)
+            .unwrap_or_else(|| view.review_cursor_position().1)
+            .min(view.size().1.saturating_sub(1)),
     };
     view.set_review_cursor_position((row, target_col));
 }
@@ -837,5 +841,44 @@ mod tests {
         character_read(&mut sr, &mut view).unwrap();
         assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
         assert_eq!(output.borrow().as_slice(), ["e"]);
+    }
+
+    #[test]
+    fn moving_to_narrowed_row_with_wider_first_column_preserves_column_index() {
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(5, 20);
+        view.process_changes(b"|A|B|C|\r\n|-|-|-|\r\n|a|b|c|\r\n|d|e|f|");
+        view.set_review_cursor_position((2, 5));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+
+        // Redraw row 3 so col 0 (`longer`) spans across screen column 5 (`c`).
+        view.process_changes(b"\x1B[4;1H|longer|e|\x1B[K");
+        output.borrow_mut().clear();
+
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 3);
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        character_read(&mut sr, &mut view).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        assert!(output.borrow().is_empty(), "{:?}", output.borrow());
+
+        // Moving left from missing col 2 lands cleanly in col 1 (`e`).
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Previous).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
+        assert_eq!(view.review_cursor_position(), (3, 8));
+        assert_eq!(output.borrow().as_slice(), ["B", "e"]);
+
+        // Return to row 3 col 2, then move back up to row 2 col 2 (`c`).
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        output.borrow_mut().clear();
+        row_move(&mut sr, &mut view, RowMove::Previous).unwrap();
+        assert_eq!(view.review_cursor_position(), (2, 5));
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 2);
+        assert_eq!(output.borrow().as_slice(), ["c"]);
     }
 }
