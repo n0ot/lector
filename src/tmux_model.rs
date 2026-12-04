@@ -105,6 +105,42 @@ pub struct Pane {
     pub history_size: u32,
 }
 
+impl Pane {
+    /// Applies pane-local geometry, cursor, screen mode, and history fields
+    /// sampled around an authoritative capture.
+    pub fn apply_capture_metadata(&mut self, metadata: &PaneCaptureMetadata) {
+        self.left = metadata.left;
+        self.top = metadata.top;
+        self.width = metadata.width;
+        self.height = metadata.height;
+        self.dead = metadata.dead;
+        self.cursor_x = metadata.cursor_x;
+        self.cursor_y = metadata.cursor_y;
+        self.cursor_visible = metadata.cursor_visible;
+        self.cursor_shape.clone_from(&metadata.cursor_shape);
+        self.alternate_on = metadata.alternate_on;
+        self.pane_in_mode = metadata.pane_in_mode;
+        self.history_size = metadata.history_size;
+    }
+
+    /// Returns whether this pane's capture-tracked fields already match `metadata`.
+    #[must_use]
+    pub fn matches_capture_metadata(&self, metadata: &PaneCaptureMetadata) -> bool {
+        self.left == metadata.left
+            && self.top == metadata.top
+            && self.width == metadata.width
+            && self.height == metadata.height
+            && self.dead == metadata.dead
+            && self.cursor_x == metadata.cursor_x
+            && self.cursor_y == metadata.cursor_y
+            && self.cursor_visible == metadata.cursor_visible
+            && self.cursor_shape == metadata.cursor_shape
+            && self.alternate_on == metadata.alternate_on
+            && self.pane_in_mode == metadata.pane_in_mode
+            && self.history_size == metadata.history_size
+    }
+}
+
 /// Pane-local state sampled immediately around an authoritative capture.
 ///
 /// Inventory is intentionally not used for recovery: alternate-screen, tmux
@@ -491,6 +527,12 @@ impl TmuxTopology {
         size.unwrap_or((pane.width, pane.height)) == (metadata.width, metadata.height)
     }
 
+    pub(crate) fn needs_pane_capture_size_update(&self, metadata: &PaneCaptureMetadata) -> bool {
+        self.panes
+            .get(&metadata.pane_id)
+            .is_some_and(|pane| (pane.width, pane.height) != (metadata.width, metadata.height))
+    }
+
     pub(crate) fn update_pane_capture_size(&mut self, metadata: &PaneCaptureMetadata) -> bool {
         let Some(pane) = self.panes.get_mut(&metadata.pane_id) else {
             return false;
@@ -511,22 +553,13 @@ impl TmuxTopology {
                 .ok_or(TopologyError::ContradictoryInventory(
                     "pane capture metadata references a missing pane",
                 ))?;
-        pane.left = metadata.left;
-        pane.top = metadata.top;
-        pane.width = metadata.width;
-        pane.height = metadata.height;
-        pane.dead = metadata.dead;
-        pane.cursor_x = metadata.cursor_x;
-        pane.cursor_y = metadata.cursor_y;
-        pane.cursor_visible = metadata.cursor_visible;
-        pane.cursor_shape.clone_from(&metadata.cursor_shape);
-        pane.alternate_on = metadata.alternate_on;
-        pane.pane_in_mode = metadata.pane_in_mode;
-        pane.history_size = metadata.history_size;
+        pane.apply_capture_metadata(metadata);
         Ok(())
     }
 
-    pub fn replace_inventory(&mut self, lines: &[Vec<u8>]) -> Result<(), TopologyError> {
+    /// Parses and validates a complete inventory snapshot while preserving
+    /// this topology's connection label and surviving internal carrier links.
+    pub fn replaced_inventory(&self, lines: &[Vec<u8>]) -> Result<Self, TopologyError> {
         let mut next = Self::new(self.connection_id);
         next.label.clone_from(&self.label);
         for line in lines {
@@ -543,8 +576,25 @@ impl TmuxTopology {
                     == Some(window_id)
             })
             .collect();
-        *self = next;
+        Ok(next)
+    }
+
+    pub fn replace_inventory(&mut self, lines: &[Vec<u8>]) -> Result<(), TopologyError> {
+        *self = self.replaced_inventory(lines)?;
         Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn notification_noop_outcome(&self, name: &[u8]) -> Option<ReconcileOutcome> {
+        match NotificationKind::parse(name) {
+            None => Some(ReconcileOutcome::Ignored),
+            Some(NotificationKind::SessionsChanged | NotificationKind::PaneModeChanged)
+                if self.needs_resync() =>
+            {
+                Some(ReconcileOutcome::ResyncRequired)
+            }
+            Some(_) => None,
+        }
     }
 
     pub fn apply_notification(
@@ -552,9 +602,12 @@ impl TmuxTopology {
         name: &[u8],
         arguments: &[u8],
     ) -> Result<ReconcileOutcome, TopologyError> {
-        match name {
-            b"sessions-changed" => Ok(self.require_resync()),
-            b"session-changed" => {
+        let Some(kind) = NotificationKind::parse(name) else {
+            return Ok(ReconcileOutcome::Ignored);
+        };
+        match kind {
+            NotificationKind::SessionsChanged => Ok(self.require_resync()),
+            NotificationKind::SessionChanged => {
                 let (id, name) = split_first(arguments)?;
                 let id = parse_session_id(id)?;
                 let name = text(name, "session name")?.to_owned();
@@ -570,7 +623,7 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"session-renamed" => {
+            NotificationKind::SessionRenamed => {
                 let Some(id) = self.attached_session else {
                     return Ok(self.require_resync());
                 };
@@ -581,7 +634,7 @@ impl TmuxTopology {
                 session.name = name;
                 Ok(ReconcileOutcome::Applied)
             }
-            b"session-window-changed" => {
+            NotificationKind::SessionWindowChanged => {
                 let (session, window) = split_first(arguments)?;
                 let session_id = parse_session_id(session)?;
                 let window_id = parse_window_id(single_field(window)?)?;
@@ -600,7 +653,7 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"window-renamed" | b"unlinked-window-renamed" => {
+            NotificationKind::WindowRenamed => {
                 let (window, name) = split_first(arguments)?;
                 let window_id = parse_window_id(window)?;
                 let missing = !self.windows.contains_key(&window_id);
@@ -614,7 +667,7 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"window-pane-changed" => {
+            NotificationKind::WindowPaneChanged => {
                 let (window, pane) = split_first(arguments)?;
                 let window_id = parse_window_id(window)?;
                 let pane_id = parse_pane_id(single_field(pane)?)?;
@@ -633,14 +686,14 @@ impl TmuxTopology {
                     ReconcileOutcome::Applied
                 })
             }
-            b"window-add" | b"unlinked-window-add" => {
+            NotificationKind::WindowAdd => {
                 let window_id = parse_window_id(single_field(arguments)?)?;
                 self.windows
                     .entry(window_id)
                     .or_insert_with(|| empty_window(window_id));
                 Ok(self.require_resync())
             }
-            b"window-close" => {
+            NotificationKind::WindowClose => {
                 // tmux also emits this notification when a winlink is removed
                 // from a session other than the one currently attached to the
                 // control client. The record contains only the stable window
@@ -651,7 +704,7 @@ impl TmuxTopology {
                 parse_window_id(single_field(arguments)?)?;
                 Ok(self.require_resync())
             }
-            b"unlinked-window-close" => {
+            NotificationKind::UnlinkedWindowClose => {
                 let window_id = parse_window_id(single_field(arguments)?)?;
                 if self
                     .windows
@@ -663,17 +716,16 @@ impl TmuxTopology {
                 self.remove_window(window_id);
                 Ok(ReconcileOutcome::Applied)
             }
-            b"layout-change" => {
+            NotificationKind::LayoutChange => {
                 self.apply_layout_change(arguments)?;
                 Ok(self.require_resync())
             }
-            b"pane-mode-changed" => Ok(self.require_resync()),
-            b"pane-exited" => {
+            NotificationKind::PaneModeChanged => Ok(self.require_resync()),
+            NotificationKind::PaneExited => {
                 let pane_id = parse_pane_id(single_field(arguments)?)?;
                 self.remove_pane(pane_id);
                 Ok(ReconcileOutcome::Applied)
             }
-            _ => Ok(ReconcileOutcome::Ignored),
         }
     }
 
@@ -1382,4 +1434,104 @@ fn parse_id(bytes: &[u8], prefix: u8, kind: &'static str) -> Result<u64, Topolog
     text(digits, "id")?
         .parse()
         .map_err(|_| TopologyError::InvalidId { kind })
+}
+
+#[derive(Clone, Copy)]
+enum NotificationKind {
+    SessionsChanged,
+    SessionChanged,
+    SessionRenamed,
+    SessionWindowChanged,
+    WindowRenamed,
+    WindowPaneChanged,
+    WindowAdd,
+    WindowClose,
+    UnlinkedWindowClose,
+    LayoutChange,
+    PaneModeChanged,
+    PaneExited,
+}
+
+impl NotificationKind {
+    fn parse(name: &[u8]) -> Option<Self> {
+        match name {
+            b"sessions-changed" => Some(Self::SessionsChanged),
+            b"session-changed" => Some(Self::SessionChanged),
+            b"session-renamed" => Some(Self::SessionRenamed),
+            b"session-window-changed" => Some(Self::SessionWindowChanged),
+            b"window-renamed" | b"unlinked-window-renamed" => Some(Self::WindowRenamed),
+            b"window-pane-changed" => Some(Self::WindowPaneChanged),
+            b"window-add" | b"unlinked-window-add" => Some(Self::WindowAdd),
+            b"window-close" => Some(Self::WindowClose),
+            b"unlinked-window-close" => Some(Self::UnlinkedWindowClose),
+            b"layout-change" => Some(Self::LayoutChange),
+            b"pane-mode-changed" => Some(Self::PaneModeChanged),
+            b"pane-exited" => Some(Self::PaneExited),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_apply_capture_metadata_updates_capture_fields_and_preserves_identity() {
+        let mut pane = Pane {
+            id: PaneId(20),
+            window_id: WindowId(10),
+            index: 3,
+            title: "original".to_owned(),
+            left: 0,
+            top: 0,
+            width: 80,
+            height: 24,
+            dead: false,
+            cursor_x: 1,
+            cursor_y: 2,
+            cursor_visible: true,
+            cursor_shape: String::new(),
+            alternate_on: false,
+            pane_in_mode: 0,
+            mode: "copy-mode".to_owned(),
+            history_size: 5,
+        };
+        let metadata = PaneCaptureMetadata {
+            pane_id: PaneId(20),
+            left: 10,
+            top: 4,
+            width: 40,
+            height: 12,
+            dead: true,
+            cursor_x: 7,
+            cursor_y: 9,
+            cursor_visible: false,
+            cursor_shape: "bar".to_owned(),
+            alternate_on: true,
+            pane_in_mode: 1,
+            history_size: 200,
+            program_status: None,
+        };
+
+        pane.apply_capture_metadata(&metadata);
+
+        assert_eq!(pane.id, PaneId(20));
+        assert_eq!(pane.window_id, WindowId(10));
+        assert_eq!(pane.index, 3);
+        assert_eq!(pane.title, "original");
+        assert_eq!(pane.mode, "copy-mode");
+        assert_eq!(pane.left, 10);
+        assert_eq!(pane.top, 4);
+        assert_eq!(pane.width, 40);
+        assert_eq!(pane.height, 12);
+        assert!(pane.dead);
+        assert_eq!(pane.cursor_x, 7);
+        assert_eq!(pane.cursor_y, 9);
+        assert!(!pane.cursor_visible);
+        assert_eq!(pane.cursor_shape, "bar");
+        assert!(pane.alternate_on);
+        assert_eq!(pane.pane_in_mode, 1);
+        assert_eq!(pane.history_size, 200);
+    }
 }

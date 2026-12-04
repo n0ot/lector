@@ -79,6 +79,7 @@ fn active_pane_bootstraps_first_and_background_sessions_do_not_delay_readiness()
     ];
     let mut topology = TmuxTopology::new(1);
     topology.replace_inventory(&lines).unwrap();
+    let topology = std::sync::Arc::new(topology);
     let mut view = views::TmuxConnectionView::new(24, 80, 1);
 
     let requests = view.sync_topology(&topology).unwrap();

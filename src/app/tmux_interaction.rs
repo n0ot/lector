@@ -27,11 +27,10 @@ impl App {
         action: crate::tmux_lifecycle::GatewayControlAction,
         term_out: &mut dyn Write,
     ) -> Result<bool> {
-        let Some(connection_id) = self.active_tmux_connection.filter(|connection_id| {
-            self.tmux_connections
-                .iter()
-                .any(|connection| connection.id == *connection_id)
-        }) else {
+        let Some(connection_id) = self
+            .active_tmux_connection
+            .filter(|connection_id| self.tmux_connections.contains_key(connection_id))
+        else {
             return Ok(false);
         };
 
@@ -45,11 +44,7 @@ impl App {
         action: crate::tmux_lifecycle::GatewayControlAction,
         term_out: &mut dyn Write,
     ) -> Result<bool> {
-        if !self
-            .tmux_connections
-            .iter()
-            .any(|connection| connection.id == connection_id)
-        {
+        if !self.tmux_connections.contains_key(&connection_id) {
             return Ok(false);
         }
 
@@ -343,17 +338,15 @@ impl App {
     /// reconstruct bytes lost from a nested tmux control protocol stream.
     pub(super) fn live_tmux_gateway_carriers(&self) -> Vec<(u64, crate::tmux_model::PaneId)> {
         self.tmux_connections
-            .iter()
-            .filter_map(
-                |connection| match self.tmux_hierarchy.origin(connection.id) {
-                    Some(GatewayOrigin::Pane {
-                        parent_connection_id,
-                        pane_id,
-                        ..
-                    }) => Some((parent_connection_id, crate::tmux_model::PaneId(pane_id))),
-                    _ => None,
-                },
-            )
+            .keys()
+            .filter_map(|&id| match self.tmux_hierarchy.origin(id) {
+                Some(GatewayOrigin::Pane {
+                    parent_connection_id,
+                    pane_id,
+                    ..
+                }) => Some((parent_connection_id, crate::tmux_model::PaneId(pane_id))),
+                _ => None,
+            })
             .collect()
     }
 
@@ -362,9 +355,9 @@ impl App {
         parent_connection_id: u64,
         pane_id: crate::tmux_model::PaneId,
     ) -> bool {
-        self.tmux_connections.iter().any(|connection| {
+        self.tmux_connections.keys().any(|&id| {
             matches!(
-                self.tmux_hierarchy.origin(connection.id),
+                self.tmux_hierarchy.origin(id),
                 Some(GatewayOrigin::Pane {
                     parent_connection_id: candidate_parent,
                     pane_id: candidate_pane,
@@ -379,19 +372,17 @@ impl App {
         parent_connection_id: u64,
     ) -> BTreeSet<crate::tmux_model::WindowId> {
         self.tmux_connections
-            .iter()
-            .filter_map(
-                |connection| match self.tmux_hierarchy.origin(connection.id) {
-                    Some(GatewayOrigin::Pane {
-                        parent_connection_id: candidate_parent,
-                        window_id,
-                        ..
-                    }) if candidate_parent == parent_connection_id => {
-                        Some(crate::tmux_model::WindowId(window_id))
-                    }
-                    _ => None,
-                },
-            )
+            .keys()
+            .filter_map(|&id| match self.tmux_hierarchy.origin(id) {
+                Some(GatewayOrigin::Pane {
+                    parent_connection_id: candidate_parent,
+                    window_id,
+                    ..
+                }) if candidate_parent == parent_connection_id => {
+                    Some(crate::tmux_model::WindowId(window_id))
+                }
+                _ => None,
+            })
             .collect()
     }
 
@@ -458,11 +449,7 @@ impl App {
         {
             return TmuxSessionChange::NotApplicable;
         }
-        let Some(connection) = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get(&connection_id) else {
             return TmuxSessionChange::Unsafe;
         };
         let current = connection.topology.attached_session();
@@ -565,16 +552,15 @@ impl App {
         following_commands: Vec<String>,
         pane_visit: Option<TmuxPaneVisit>,
     ) -> bool {
-        let destination_exists = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-            .is_some_and(|connection| {
-                connection
-                    .topology
-                    .session(destination_session_id)
-                    .is_some()
-            });
+        let destination_exists =
+            self.tmux_connections
+                .get(&connection_id)
+                .is_some_and(|connection| {
+                    connection
+                        .topology
+                        .session(destination_session_id)
+                        .is_some()
+                });
         if !destination_exists
             || self
                 .pending_tmux_session_switches
@@ -615,11 +601,7 @@ impl App {
             return false;
         }
         let carrier_windows = self.live_tmux_gateway_windows(connection_id);
-        let Some(connection) = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get(&connection_id) else {
             self.pending_tmux_session_switches.remove(&connection_id);
             return false;
         };
@@ -713,8 +695,7 @@ impl App {
         self.pending_tmux_session_switches.remove(&connection_id);
         if let Some(session_id) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| connection.topology.attached_session())
         {
             self.queue_obsolete_tmux_carrier_unlinks(connection_id, session_id);
@@ -865,16 +846,14 @@ impl App {
             self.queue_tmux_inventory(connection_id);
             return;
         }
-        let topology_updated = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-            .is_some_and(|connection| {
-                connection
-                    .topology
-                    .mark_internal_window_link(session_id, index, window_id)
-                    .is_ok()
-            });
+        let topology_updated =
+            self.tmux_connections
+                .get_mut(&connection_id)
+                .is_some_and(|connection| {
+                    Arc::make_mut(&mut connection.topology)
+                        .mark_internal_window_link(session_id, index, window_id)
+                        .is_ok()
+                });
         if !topology_updated {
             self.pending_tmux_session_switches.remove(&connection_id);
             if let Some(lease) = self.tmux_carrier_leases.get(&key).copied() {
@@ -974,13 +953,8 @@ impl App {
             return;
         }
         self.tmux_carrier_leases.remove(&key);
-        if let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        {
-            connection
-                .topology
+        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
+            Arc::make_mut(&mut connection.topology)
                 .forget_internal_window_link(session_id, index, window_id);
         }
         self.rejected_tmux_carrier_indices.remove(&key);
@@ -1003,8 +977,7 @@ impl App {
             let key = (connection_id, lease.session_id, lease.window_id);
             let (actual_index, attached_session_id) = self
                 .tmux_connections
-                .iter()
-                .find(|connection| connection.id == connection_id)
+                .get(&connection_id)
                 .map(|connection| {
                     (
                         connection
@@ -1022,12 +995,14 @@ impl App {
             let Some(actual_index) = actual_index else {
                 self.tmux_carrier_leases.remove(&key);
                 self.rejected_tmux_carrier_indices.remove(&key);
-                if let Some(connection) = self
-                    .tmux_connections
-                    .iter_mut()
-                    .find(|connection| connection.id == connection_id)
+                if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
+                    && connection.topology.is_internal_window_link(
+                        lease.session_id,
+                        lease.index,
+                        lease.window_id,
+                    )
                 {
-                    connection.topology.forget_internal_window_link(
+                    Arc::make_mut(&mut connection.topology).forget_internal_window_link(
                         lease.session_id,
                         lease.index,
                         lease.window_id,
@@ -1039,19 +1014,23 @@ impl App {
                 continue;
             };
 
-            if let Some(connection) = self
-                .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+            if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
+                && (actual_index != lease.index
+                    || !connection.topology.is_internal_window_link(
+                        lease.session_id,
+                        actual_index,
+                        lease.window_id,
+                    ))
             {
+                let topology = Arc::make_mut(&mut connection.topology);
                 if actual_index != lease.index {
-                    connection.topology.forget_internal_window_link(
+                    topology.forget_internal_window_link(
                         lease.session_id,
                         lease.index,
                         lease.window_id,
                     );
                 }
-                let _ = connection.topology.mark_internal_window_link(
+                let _ = topology.mark_internal_window_link(
                     lease.session_id,
                     actual_index,
                     lease.window_id,
@@ -1095,8 +1074,7 @@ impl App {
         let (_, session_id, window_id) = key;
         let Some(session) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| connection.topology.session(session_id))
         else {
             return;
@@ -1206,17 +1184,10 @@ impl App {
             self.queue_tmux_inventory(connection_id);
             return;
         }
-        if let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        {
-            connection
-                .topology
-                .forget_internal_window_link(session_id, old_index, window_id);
-            let _ = connection
-                .topology
-                .mark_internal_window_link(session_id, new_index, window_id);
+        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
+            let topology = Arc::make_mut(&mut connection.topology);
+            topology.forget_internal_window_link(session_id, old_index, window_id);
+            let _ = topology.mark_internal_window_link(session_id, new_index, window_id);
         }
         if let Some(lease) = self.tmux_carrier_leases.get_mut(&key) {
             lease.index = new_index;
@@ -1244,10 +1215,7 @@ impl App {
             return false;
         };
         for hop in &gateway_path {
-            if let Some(connection) = self
-                .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == hop.parent_connection_id)
+            if let Some(connection) = self.tmux_connections.get_mut(&hop.parent_connection_id)
                 && connection.preferred_location.is_none()
             {
                 connection.preferred_location = connection.topology.attached_location();
@@ -1259,8 +1227,7 @@ impl App {
     fn queue_preferred_tmux_location(&mut self, connection_id: u64) {
         let plan = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| {
                 let preferred = connection.preferred_location.as_ref()?;
                 let topology = &connection.topology;
@@ -1316,8 +1283,7 @@ impl App {
         self.tmux_gateway_path(connection_id).is_some_and(|path| {
             path.iter().all(|hop| {
                 self.tmux_connections
-                    .iter()
-                    .find(|connection| connection.id == hop.parent_connection_id)
+                    .get(&hop.parent_connection_id)
                     .is_some_and(|parent| {
                         let topology = &parent.topology;
                         topology
@@ -1354,8 +1320,7 @@ impl App {
             if canceled_pause
                 && let Some(flow) = self
                     .tmux_connections
-                    .iter_mut()
-                    .find(|connection| connection.id == hop.parent_connection_id)
+                    .get_mut(&hop.parent_connection_id)
                     .and_then(|connection| connection.pane_flow.get_mut(&hop.pane_id))
             {
                 flow.pause_requested = false;
@@ -1366,8 +1331,7 @@ impl App {
             let pane_id = hop.pane_id;
             let needs_continue = self
                 .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == parent_connection_id)
+                .get_mut(&parent_connection_id)
                 .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
                 .is_some_and(|flow| {
                     let needs_continue =
@@ -1420,9 +1384,9 @@ impl App {
         }
     }
 
-    fn tmux_connection_items(&self) -> Vec<views::TmuxConnectionItem> {
+    pub(super) fn tmux_connection_items(&self) -> Vec<views::TmuxConnectionItem> {
         self.tmux_connections
-            .iter()
+            .values()
             .map(|connection| views::TmuxConnectionItem {
                 connection_id: connection.id,
                 label: connection.topology.label().to_owned(),
@@ -1441,7 +1405,9 @@ impl App {
         true
     }
 
-    fn active_visible_tmux_snapshot(&mut self) -> Option<(u64, crate::tmux_model::TmuxTopology)> {
+    fn active_visible_tmux_snapshot(
+        &mut self,
+    ) -> Option<(u64, Arc<crate::tmux_model::TmuxTopology>)> {
         let connection_id = self
             .view_stack
             .active_tmux_connection_mut()
@@ -1449,8 +1415,8 @@ impl App {
             .map(|view| view.connection_id())?;
         let topology = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id && connection.has_inventory)?
+            .get(&connection_id)
+            .filter(|connection| connection.has_inventory)?
             .topology
             .clone();
         Some((connection_id, topology))
@@ -1465,10 +1431,7 @@ impl App {
             return Ok(false);
         }
         if let Some(connection_id) = self.active_tmux_connection
-            && let Some(connection) = self
-                .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+            && let Some(connection) = self.tmux_connections.get_mut(&connection_id)
         {
             connection.prefix_state = None;
         }
@@ -1515,16 +1478,12 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let label = label.trim();
-        let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
             self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
             self.emit_physical_bells(term_out, 1)?;
             return Ok(());
         };
-        if let Err(error) = connection.topology.set_label(label) {
+        if let Err(error) = Arc::make_mut(&mut connection.topology).set_label(label) {
             self.handle_view_action(sr, views::ViewAction::Pop, term_out)?;
             self.show_popup_error(
                 sr,
@@ -1595,8 +1554,7 @@ impl App {
     ) -> Result<()> {
         let Some(topology) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| &connection.topology)
         else {
             return Ok(());
@@ -1680,8 +1638,7 @@ impl App {
         };
         let history = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| connection.command_history.clone())
             .unwrap_or_default();
         let (rows, cols) = self.view_stack.root_mut().model().live_size();
@@ -1711,8 +1668,7 @@ impl App {
         if let views::TmuxChooserTarget::Session(session_id) = target {
             let exists = self
                 .tmux_connections
-                .iter()
-                .find(|connection| connection.id == connection_id)
+                .get(&connection_id)
                 .is_some_and(|connection| connection.topology.session(session_id).is_some());
             if !exists {
                 self.emit_physical_bells(term_out, 1)?;
@@ -1727,8 +1683,7 @@ impl App {
         if let views::TmuxChooserTarget::WindowPane(window_id, pane_id) = target {
             let destination = self
                 .tmux_connections
-                .iter()
-                .find(|connection| connection.id == connection_id)
+                .get(&connection_id)
                 .and_then(|connection| {
                     let topology = &connection.topology;
                     let session = topology.session(topology.attached_session()?)?;
@@ -1760,40 +1715,39 @@ impl App {
             });
             return Ok(());
         }
-        let command = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-            .and_then(|connection| match target {
-                views::TmuxChooserTarget::Session(_)
-                | views::TmuxChooserTarget::PendingPane(_)
-                | views::TmuxChooserTarget::WindowPane(..) => {
-                    unreachable!("handled separately")
-                }
-                views::TmuxChooserTarget::Window(window_id) => {
-                    let session = connection
-                        .topology
-                        .attached_session()
-                        .and_then(|session_id| connection.topology.session(session_id))?;
-                    session
-                        .windows
-                        .values()
-                        .any(|candidate| *candidate == window_id)
-                        .then(|| format!("select-window -t @{}", window_id.0))
-                }
-                views::TmuxChooserTarget::Pane(pane_id) => {
-                    let window_id = connection
-                        .topology
-                        .attached_session()
-                        .and_then(|session_id| connection.topology.session(session_id))
-                        .and_then(|session| session.active_window)?;
-                    connection
-                        .topology
-                        .pane(pane_id)
-                        .is_some_and(|pane| pane.window_id == window_id)
-                        .then(|| format!("select-pane -t %{}", pane_id.0))
-                }
-            });
+        let command =
+            self.tmux_connections
+                .get(&connection_id)
+                .and_then(|connection| match target {
+                    views::TmuxChooserTarget::Session(_)
+                    | views::TmuxChooserTarget::PendingPane(_)
+                    | views::TmuxChooserTarget::WindowPane(..) => {
+                        unreachable!("handled separately")
+                    }
+                    views::TmuxChooserTarget::Window(window_id) => {
+                        let session = connection
+                            .topology
+                            .attached_session()
+                            .and_then(|session_id| connection.topology.session(session_id))?;
+                        session
+                            .windows
+                            .values()
+                            .any(|candidate| *candidate == window_id)
+                            .then(|| format!("select-window -t @{}", window_id.0))
+                    }
+                    views::TmuxChooserTarget::Pane(pane_id) => {
+                        let window_id = connection
+                            .topology
+                            .attached_session()
+                            .and_then(|session_id| connection.topology.session(session_id))
+                            .and_then(|session| session.active_window)?;
+                        connection
+                            .topology
+                            .pane(pane_id)
+                            .is_some_and(|pane| pane.window_id == window_id)
+                            .then(|| format!("select-pane -t %{}", pane_id.0))
+                    }
+                });
         let Some(command) = command else {
             self.emit_physical_bells(term_out, 1)?;
             return Ok(());
@@ -1809,11 +1763,7 @@ impl App {
         command: String,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        if !self
-            .tmux_connections
-            .iter()
-            .any(|connection| connection.id == connection_id)
-        {
+        if !self.tmux_connections.contains_key(&connection_id) {
             self.emit_physical_bells(term_out, 1)?;
             return Ok(());
         }
@@ -1827,10 +1777,7 @@ impl App {
             )?;
             return Ok(());
         }
-        if let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
+        if let Some(connection) = self.tmux_connections.get_mut(&connection_id)
             && connection.command_history.last() != Some(&command)
         {
             connection.command_history.push(command.clone());

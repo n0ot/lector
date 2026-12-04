@@ -44,7 +44,7 @@ impl App {
     fn pending_tmux_pane_rows(&self) -> Vec<(TmuxPaneIdentity, String)> {
         let current = self.view_stack.base_tmux_pane();
         let mut rows = Vec::new();
-        for connection in &self.tmux_connections {
+        for connection in self.tmux_connections.values() {
             if !connection.has_inventory || !self.tmux_gateway_path_is_reachable(connection.id) {
                 continue;
             }
@@ -158,11 +158,7 @@ impl App {
             return Ok(());
         }
         let chooser = self.view_stack.logical_active_view_id();
-        let Some(connection) = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == pane.connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get(&pane.connection_id) else {
             return self.pending_tmux_pane_unavailable(sr, term_out);
         };
         let topology = &connection.topology;
@@ -230,8 +226,7 @@ impl App {
                 })
             && self
                 .tmux_connections
-                .iter()
-                .find(|connection| connection.id == pane.connection_id)
+                .get(&pane.connection_id)
                 .is_some_and(|connection| {
                     let topology = &connection.topology;
                     topology
@@ -260,11 +255,7 @@ impl App {
         }
         let destination = visit.destination;
         let connection_id = destination.pane.connection_id;
-        let Some(connection) = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get(&connection_id) else {
             return false;
         };
         if connection.topology.attached_session() == Some(destination.session_id) {
@@ -328,8 +319,7 @@ impl App {
 
     fn tmux_pane_is_selected(&self, destination: TmuxPaneDestination) -> bool {
         self.tmux_connections
-            .iter()
-            .find(|connection| connection.id == destination.pane.connection_id)
+            .get(&destination.pane.connection_id)
             .is_some_and(|connection| {
                 let topology = &connection.topology;
                 topology.attached_session() == Some(destination.session_id)

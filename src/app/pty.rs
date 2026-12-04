@@ -3,11 +3,7 @@ use super::*;
 impl App {
     fn next_available_tmux_connection_id(&self) -> Result<u64> {
         let mut candidate = 1_u64;
-        while self
-            .tmux_connections
-            .iter()
-            .any(|connection| connection.id == candidate)
-        {
+        while self.tmux_connections.contains_key(&candidate) {
             candidate = candidate
                 .checked_add(1)
                 .context("tmux connection id space is exhausted")?;
@@ -411,35 +407,38 @@ impl App {
                 return Err(error).context("create nested tmux pane portal");
             }
         }
-        self.tmux_connections.push(TmuxConnectionState {
-            id: connection_id,
-            topology: crate::tmux_model::TmuxTopology::new(connection_id),
-            initial_command_seen: false,
-            inventory_replies_remaining: 0,
-            pending_inventory: Vec::new(),
-            pending_inventory_bytes: 0,
-            pending_inventory_lines: 0,
-            inventory_failed: false,
-            inventory_failure_detail: None,
-            inventory_invalidated: false,
-            inventory_phase: TmuxInventoryPhase::Idle,
-            expected_replies: VecDeque::new(),
-            has_inventory: false,
-            inventory_retry_count: 0,
-            command_history: Vec::new(),
-            prefix_state: None,
-            key_table_override: None,
-            pane_flow: BTreeMap::new(),
-            pending_pane_captures: BTreeMap::new(),
-            bootstrap_geometry_retries: BTreeSet::new(),
-            flow_control_policy_accepted: None,
-            flow_control_verified: None,
-            flow_control_warning_announced: false,
-            capture_line_flags_supported: None,
-            capture_mode_unavailable: false,
-            last_announced_location: None,
-            preferred_location: None,
-        });
+        self.tmux_connections.insert(
+            connection_id,
+            TmuxConnectionState {
+                id: connection_id,
+                topology: Arc::new(crate::tmux_model::TmuxTopology::new(connection_id)),
+                initial_command_seen: false,
+                inventory_replies_remaining: 0,
+                pending_inventory: Vec::new(),
+                pending_inventory_bytes: 0,
+                pending_inventory_lines: 0,
+                inventory_failed: false,
+                inventory_failure_detail: None,
+                inventory_invalidated: false,
+                inventory_phase: TmuxInventoryPhase::Idle,
+                expected_replies: VecDeque::new(),
+                has_inventory: false,
+                inventory_retry_count: 0,
+                command_history: Vec::new(),
+                prefix_state: None,
+                key_table_override: None,
+                pane_flow: BTreeMap::new(),
+                pending_pane_captures: BTreeMap::new(),
+                bootstrap_geometry_retries: BTreeSet::new(),
+                flow_control_policy_accepted: None,
+                flow_control_verified: None,
+                flow_control_warning_announced: false,
+                capture_line_flags_supported: None,
+                capture_mode_unavailable: false,
+                last_announced_location: None,
+                preferred_location: None,
+            },
+        );
         self.pending_tmux_commands.push_back(PendingTmuxCommand {
             connection_id,
             bytes: TMUX_FLOW_CONTROL_COMMAND.to_vec(),
@@ -508,8 +507,9 @@ impl App {
             self.pending_force_abandon = None;
         }
         self.cancel_confirmation_for_connections(&removed_connections);
-        self.tmux_connections
-            .retain(|connection| !removed_connections.contains(&connection.id));
+        for id in &removed_connections {
+            self.tmux_connections.remove(id);
+        }
         self.recent_tmux_bells
             .retain(|(connection_id, _), _| !removed_connections.contains(connection_id));
         self.tmux_background_bell_windows
@@ -548,23 +548,18 @@ impl App {
         for parent_connection_id in carrier_cleanup_parents {
             if let Some(attached_session_id) = self
                 .tmux_connections
-                .iter()
-                .find(|connection| connection.id == parent_connection_id)
+                .get(&parent_connection_id)
                 .and_then(|connection| connection.topology.attached_session())
             {
                 self.queue_obsolete_tmux_carrier_unlinks(parent_connection_id, attached_session_id);
             }
         }
         self.active_tmux_connection = previously_active
-            .filter(|active| {
-                self.tmux_connections
-                    .iter()
-                    .any(|connection| connection.id == *active)
-            })
+            .filter(|active| self.tmux_connections.contains_key(active))
             .or_else(|| {
                 previously_active
                     .is_some()
-                    .then(|| self.tmux_connections.last().map(|connection| connection.id))
+                    .then(|| self.tmux_connections.keys().next_back().copied())
                     .flatten()
             });
         self.cancel_stabilization_bursts();
@@ -603,11 +598,7 @@ impl App {
             .view_stack
             .presented_tmux_connection_mut()
             .is_some_and(|view| view.connection_id() == connection_id && !view.is_showing_portal());
-        let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
             return Ok(());
         };
         let replies_before = connection.expected_replies.len();
@@ -737,8 +728,7 @@ impl App {
         if attached_session_changed
             && let Some(session_id) = self
                 .tmux_connections
-                .iter()
-                .find(|connection| connection.id == connection_id)
+                .get(&connection_id)
                 .and_then(|connection| connection.topology.attached_session())
         {
             self.observe_tmux_carrier_session_change(connection_id, session_id);
@@ -746,21 +736,19 @@ impl App {
         if let Some(pane_id) = lost_gateway_carrier {
             let lost_connections = self
                 .tmux_connections
-                .iter()
-                .filter_map(
-                    |connection| match self.tmux_hierarchy.origin(connection.id) {
+                .keys()
+                .copied()
+                .filter(|&candidate_id| {
+                    matches!(
+                        self.tmux_hierarchy.origin(candidate_id),
                         Some(GatewayOrigin::Pane {
                             parent_connection_id,
                             pane_id: candidate_pane,
                             ..
                         }) if parent_connection_id == connection_id
-                            && candidate_pane == pane_id.0 =>
-                        {
-                            Some(connection.id)
-                        }
-                        _ => None,
-                    },
-                )
+                            && candidate_pane == pane_id.0
+                    )
+                })
                 .collect::<Vec<_>>();
             for lost_connection_id in lost_connections {
                 let reason = crate::tmux_gateway::GatewayFailure::Protocol(
@@ -777,17 +765,13 @@ impl App {
                 .is_some_and(|view| !view.is_showing_connection_portal());
         if sync_topology
             && connection_is_user_visible
-            && let Some(connection) = self
-                .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+            && let Some(connection) = self.tmux_connections.get_mut(&connection_id)
         {
             connection.preferred_location = connection.topology.attached_location();
         }
         if let Some(window_id) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .and_then(|connection| connection.topology.attached_location())
             .map(|location| location.window_id)
         {
@@ -815,10 +799,7 @@ impl App {
         }
         if let Some(metadata) = pane_resync_probe {
             let pane_id = metadata.pane_id;
-            let connection = self
-                .tmux_connections
-                .iter()
-                .find(|connection| connection.id == connection_id);
+            let connection = self.tmux_connections.get(&connection_id);
             let resume_before_capture = connection
                 .and_then(|connection| connection.pane_flow.get(&pane_id))
                 .is_some_and(|flow| flow.final_resync_requested && flow.is_paused);
@@ -951,23 +932,21 @@ impl App {
                     Vec::new()
                 };
             self.queue_tmux_pane_report_replies(connection_id, pane_id, &bootstrap_replies)?;
-            let pane_is_presented = self
-                .tmux_connections
-                .iter()
-                .find(|connection| connection.id == connection_id)
-                .is_some_and(|connection| {
-                    TmuxConnectionState::tmux_pane_is_presented(
-                        connection,
-                        connection_is_presented,
-                        &active_gateway_path,
-                        pane_id,
-                    )
-                });
+            let pane_is_presented =
+                self.tmux_connections
+                    .get(&connection_id)
+                    .is_some_and(|connection| {
+                        TmuxConnectionState::tmux_pane_is_presented(
+                            connection,
+                            connection_is_presented,
+                            &active_gateway_path,
+                            pane_id,
+                        )
+                    });
             let mut bootstrap_resync_completed = false;
             if let Some(flow) = self
                 .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+                .get_mut(&connection_id)
                 .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
                 && matches!(
                     flow.status,
@@ -1028,8 +1007,7 @@ impl App {
                 let pane_id = metadata.pane_id;
                 let (pane_is_present, pane_is_presented) = self
                     .tmux_connections
-                    .iter()
-                    .find(|connection| connection.id == connection_id)
+                    .get(&connection_id)
                     .map_or((false, false), |connection| {
                         (
                             connection.topology.pane(pane_id).is_some(),
@@ -1055,8 +1033,7 @@ impl App {
                     let mut resync_completed = false;
                     if let Some(flow) = self
                         .tmux_connections
-                        .iter_mut()
-                        .find(|connection| connection.id == connection_id)
+                        .get_mut(&connection_id)
                         .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
                     {
                         if !parser_continuation_available {
@@ -1102,22 +1079,20 @@ impl App {
                 }
             }
             Some(TmuxPaneResyncResult::Raced(pane_id)) => {
-                let pane_is_presented = self
-                    .tmux_connections
-                    .iter()
-                    .find(|connection| connection.id == connection_id)
-                    .is_some_and(|connection| {
-                        TmuxConnectionState::tmux_pane_is_presented(
-                            connection,
-                            connection_is_presented,
-                            &active_gateway_path,
-                            pane_id,
-                        )
-                    });
+                let pane_is_presented =
+                    self.tmux_connections
+                        .get(&connection_id)
+                        .is_some_and(|connection| {
+                            TmuxConnectionState::tmux_pane_is_presented(
+                                connection,
+                                connection_is_presented,
+                                &active_gateway_path,
+                                pane_id,
+                            )
+                        });
                 if let Some(flow) = self
                     .tmux_connections
-                    .iter_mut()
-                    .find(|connection| connection.id == connection_id)
+                    .get_mut(&connection_id)
                     .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
                 {
                     flow.status = TmuxFlowStatus::Resynchronizing;
@@ -1130,8 +1105,7 @@ impl App {
             Some(TmuxPaneResyncResult::Failure(pane_id)) => {
                 let (pane_is_present, pane_is_presented) = self
                     .tmux_connections
-                    .iter()
-                    .find(|connection| connection.id == connection_id)
+                    .get(&connection_id)
                     .map_or((false, false), |connection| {
                         (
                             connection.topology.pane(pane_id).is_some(),
@@ -1147,8 +1121,7 @@ impl App {
                     let mut announce_failure = false;
                     if let Some(flow) = self
                         .tmux_connections
-                        .iter_mut()
-                        .find(|connection| connection.id == connection_id)
+                        .get_mut(&connection_id)
                         .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
                     {
                         flow.status = TmuxFlowStatus::ResyncFailed;
@@ -1180,8 +1153,7 @@ impl App {
         if let Some(pane_id) = resume_after_pane_resync {
             if let Some(flow) = self
                 .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+                .get_mut(&connection_id)
                 .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
             {
                 flow.resume_requested = true;
@@ -1277,15 +1249,14 @@ impl App {
         if self.pending_tmux_location_announcement == Some(connection_id) {
             self.pending_tmux_location_announcement = None;
         }
-        let Some((previous, current)) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-            .and_then(|connection| {
-                let current = connection.topology.attached_location()?;
-                let previous = connection.last_announced_location.replace(current.clone());
-                Some((previous, current))
-            })
+        let Some((previous, current)) =
+            self.tmux_connections
+                .get_mut(&connection_id)
+                .and_then(|connection| {
+                    let current = connection.topology.attached_location()?;
+                    let previous = connection.last_announced_location.replace(current.clone());
+                    Some((previous, current))
+                })
         else {
             return Ok(());
         };
@@ -1433,8 +1404,7 @@ impl App {
                 });
         let pane_needs_resync = self
             .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
+            .get_mut(&connection_id)
             .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
             .is_some_and(|flow| {
                 if !matches!(
@@ -1492,8 +1462,7 @@ impl App {
     ) {
         if let Some(flow) = self
             .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
+            .get_mut(&connection_id)
             .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
         {
             flow.status = TmuxFlowStatus::Resynchronizing;
@@ -1545,8 +1514,7 @@ impl App {
     ) {
         let should_pause = self
             .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
+            .get_mut(&connection_id)
             .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
             .is_some_and(|flow| {
                 if flow.is_paused || flow.pause_requested {
@@ -1651,8 +1619,7 @@ impl App {
                     }
                     let (session_id, window_id) = self
                         .tmux_connections
-                        .iter()
-                        .find(|connection| connection.id == parent_connection_id)
+                        .get(&parent_connection_id)
                         .and_then(|connection| {
                             let pane = connection.topology.pane(pane_id)?;
                             let window = connection.topology.window(pane.window_id)?;
@@ -1908,8 +1875,9 @@ impl App {
         }
         removed.sort_unstable();
         removed.dedup();
-        self.tmux_connections
-            .retain(|connection| !removed.contains(&connection.id));
+        for id in &removed {
+            self.tmux_connections.remove(id);
+        }
         self.pending_tmux_commands
             .retain(|command| !removed.contains(&command.connection_id));
         self.waiting_tmux_bootstraps
@@ -1929,10 +1897,9 @@ impl App {
         {
             self.active_tmux_connection = self
                 .tmux_connections
-                .iter()
-                .any(|connection| connection.id == parent_connection_id)
+                .contains_key(&parent_connection_id)
                 .then_some(parent_connection_id)
-                .or_else(|| self.tmux_connections.last().map(|connection| connection.id));
+                .or_else(|| self.tmux_connections.keys().next_back().copied());
         }
         if preserve_connection_chooser {
             self.sync_tmux_connection_chooser();
@@ -1970,11 +1937,7 @@ impl App {
         let now_ms = self.clock.now_ms();
         let active_gateway_path = self.live_tmux_gateway_carriers();
         let topology = {
-            let Some(connection) = self
-                .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
-            else {
+            let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
                 return Ok(false);
             };
             connection
@@ -1983,7 +1946,7 @@ impl App {
             for pane_id in connection.topology.panes().keys() {
                 connection.pane_flow.entry(*pane_id).or_default();
             }
-            connection.topology.clone()
+            Arc::clone(&connection.topology)
         };
         let attached_window = topology
             .attached_session()
@@ -2001,11 +1964,7 @@ impl App {
                 || active_gateway_path.contains(&(connection_id, pane_id))
         };
         let mut pane_resume_requests = Vec::new();
-        if let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        {
+        if let Some(connection) = self.tmux_connections.get_mut(&connection_id) {
             for (pane_id, flow) in &mut connection.pane_flow {
                 if pane_is_presented(*pane_id)
                     && (flow.is_paused || flow.pause_requested)
@@ -2041,8 +2000,7 @@ impl App {
             }
             if let Some(flow) = self
                 .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+                .get_mut(&connection_id)
                 .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
             {
                 flow.status = TmuxFlowStatus::Resynchronizing;
@@ -2085,8 +2043,7 @@ impl App {
             .collect::<BTreeSet<_>>();
         let pane_resync_requests = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .into_iter()
             .flat_map(|connection| connection.pane_flow.iter())
             .filter_map(|(pane_id, flow)| {
@@ -2115,14 +2072,12 @@ impl App {
         }
         let capture_line_flags = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .is_none_or(|connection| connection.capture_line_flags_supported != Some(false));
         for request in requests {
             if let Some(flow) = self
                 .tmux_connections
-                .iter_mut()
-                .find(|connection| connection.id == connection_id)
+                .get_mut(&connection_id)
                 .and_then(|connection| connection.pane_flow.get_mut(&request.pane_id))
                 && flow.status == TmuxFlowStatus::Resynchronizing
             {
@@ -2147,8 +2102,7 @@ impl App {
     fn sync_tmux_chooser_rows(&mut self, connection_id: u64) -> bool {
         let Some(topology) = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .map(|connection| &connection.topology)
         else {
             return false;
@@ -2166,11 +2120,7 @@ impl App {
             sample_terminal_state,
             geometry_retried,
         } = request;
-        let Some(connection) = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get(&connection_id) else {
             return;
         };
         let selects_mode = sample_terminal_state && !connection.capture_mode_unavailable;
@@ -2246,8 +2196,7 @@ impl App {
         let now_ms = self.clock.now_ms();
         let pane_exists = self
             .tmux_connections
-            .iter()
-            .find(|connection| connection.id == connection_id)
+            .get(&connection_id)
             .is_some_and(|connection| connection.topology.pane(pane_id).is_some());
         if !pane_exists {
             anyhow::bail!("tmux pane resync target is unavailable");
@@ -2255,8 +2204,7 @@ impl App {
         let mut pause_for_final_capture = false;
         if let Some(flow) = self
             .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
+            .get_mut(&connection_id)
             .and_then(|connection| connection.pane_flow.get_mut(&pane_id))
         {
             let final_round = flow.final_resync_requested
@@ -2297,11 +2245,7 @@ impl App {
     }
 
     pub(super) fn queue_tmux_inventory(&mut self, connection_id: u64) {
-        let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
             return;
         };
         if !connection.begin_inventory_attempt() {
@@ -2515,7 +2459,7 @@ impl App {
     }
 
     fn queue_due_tmux_pane_resyncs(&mut self) -> Result<()> {
-        if !self.tmux_connections.iter().any(|connection| {
+        if !self.tmux_connections.values().any(|connection| {
             connection
                 .pane_flow
                 .values()
@@ -2524,7 +2468,7 @@ impl App {
             return Ok(());
         }
         let now_ms = self.clock.now_ms();
-        if !self.tmux_connections.iter().any(|connection| {
+        if !self.tmux_connections.values().any(|connection| {
             connection.pane_flow.values().any(|flow| {
                 matches!(
                     flow.status,
@@ -2544,7 +2488,7 @@ impl App {
             .map(|view| view.connection_id());
         let presented_panes = self
             .tmux_connections
-            .iter()
+            .values()
             .flat_map(|connection| {
                 let active_gateway_path = &active_gateway_path;
                 let attached_window = connection
@@ -2565,7 +2509,7 @@ impl App {
             .collect::<BTreeSet<_>>();
         let mut resumes = Vec::new();
         let mut resyncs = Vec::new();
-        for connection in &mut self.tmux_connections {
+        for connection in self.tmux_connections.values_mut() {
             for (pane_id, flow) in &mut connection.pane_flow {
                 if !matches!(
                     flow.status,
@@ -2777,11 +2721,7 @@ impl App {
         connection_id: u64,
         expected_replies: &[ExpectedTmuxReply],
     ) {
-        let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
             return;
         };
         for expected in expected_replies {
@@ -2807,11 +2747,7 @@ impl App {
         expected_replies: &[ExpectedTmuxReply],
     ) {
         let now_ms = self.clock.now_ms();
-        let Some(connection) = self
-            .tmux_connections
-            .iter_mut()
-            .find(|connection| connection.id == connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get_mut(&connection_id) else {
             return;
         };
         let mut actions = BTreeMap::<_, (bool, bool, bool)>::new();
@@ -2879,11 +2815,7 @@ impl App {
         &mut self,
         command: PendingTmuxCommand,
     ) -> Result<Option<(u64, Vec<Vec<u8>>)>> {
-        let Some(connection) = self
-            .tmux_connections
-            .iter()
-            .find(|connection| connection.id == command.connection_id)
-        else {
+        let Some(connection) = self.tmux_connections.get(&command.connection_id) else {
             return Ok(None);
         };
         let bootstrap_retry =
@@ -2924,15 +2856,11 @@ impl App {
         }
         let mut reply_additions = Vec::new();
         for _ in 0..=64 {
-            let Some(connection_index) = self
-                .tmux_connections
-                .iter()
-                .position(|connection| connection.id == connection_id)
-            else {
+            if !self.tmux_connections.contains_key(&connection_id) {
                 return Ok(None);
-            };
+            }
             reply_additions.push((
-                connection_index,
+                connection_id,
                 encoded
                     .iter()
                     .flat_map(|(_, expected_replies)| expected_replies.iter().cloned())
@@ -2940,17 +2868,18 @@ impl App {
             ));
             match self.tmux_hierarchy.origin(connection_id) {
                 Some(GatewayOrigin::Direct) => {
-                    let reply_backlog_exceeded = reply_additions.iter().any(|(index, _)| {
+                    let reply_backlog_exceeded = reply_additions.iter().any(|(target_id, _)| {
                         let added = reply_additions
                             .iter()
-                            .filter(|(candidate, _)| candidate == index)
+                            .filter(|(candidate, _)| candidate == target_id)
                             .map(|(_, replies)| replies.len())
                             .sum::<usize>();
-                        self.tmux_connections[*index]
-                            .expected_replies
-                            .len()
-                            .saturating_add(added)
-                            > TMUX_EXPECTED_REPLY_LIMIT
+                        self.tmux_connections
+                            .get(target_id)
+                            .is_some_and(|connection| {
+                                connection.expected_replies.len().saturating_add(added)
+                                    > TMUX_EXPECTED_REPLY_LIMIT
+                            })
                     });
                     if reply_backlog_exceeded {
                         if let Some(bootstrap) = bootstrap_retry {
@@ -2963,10 +2892,10 @@ impl App {
                         }
                         return Ok(None);
                     }
-                    for (index, expected_replies) in reply_additions {
-                        self.tmux_connections[index]
-                            .expected_replies
-                            .extend(expected_replies);
+                    for (target_id, expected_replies) in reply_additions {
+                        if let Some(connection) = self.tmux_connections.get_mut(&target_id) {
+                            connection.expected_replies.extend(expected_replies);
+                        }
                     }
                     return Ok(Some((
                         connection_id,
@@ -3295,10 +3224,9 @@ mod tests {
         app.start_tmux_connection(&mut sr, 1, GatewayOrigin::Direct, &mut physical)
             .unwrap();
         app.pending_tmux_commands.clear();
-        let connection = &mut app.tmux_connections[0];
+        let connection = app.tmux_connections.get_mut(&1).unwrap();
         connection.initial_command_seen = true;
-        connection
-            .topology
+        Arc::make_mut(&mut connection.topology)
             .replace_inventory(&[
                 b"S\t$1\twork".to_vec(),
                 b"W\t$1\t@10\t1\t1\tb25f,10x4,0,0,20\tb25f,10x4,0,0,20\t*\tactive".to_vec(),
@@ -3369,13 +3297,12 @@ mod tests {
         app.start_tmux_connection(&mut sr, 1, GatewayOrigin::Direct, &mut physical)
             .unwrap();
         app.pending_tmux_commands.clear();
-        let connection = &mut app.tmux_connections[0];
+        let connection = app.tmux_connections.get_mut(&1).unwrap();
         connection.initial_command_seen = true;
         connection.has_inventory = true;
         connection.inventory_phase = TmuxInventoryPhase::Idle;
         connection.capture_line_flags_supported = Some(false);
-        connection
-            .topology
+        Arc::make_mut(&mut connection.topology)
             .replace_inventory(&bootstrap_inventory())
             .unwrap();
         app.sync_tmux_panes(1).unwrap();
@@ -3408,7 +3335,7 @@ mod tests {
     fn bootstrap_retries_mismatched_geometry_once_then_uses_buffered_output() {
         let (mut app, mut sr, mut physical) = bootstrap_test_app();
         app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
-        let connection = &mut app.tmux_connections[0];
+        let connection = app.tmux_connections.get_mut(&1).unwrap();
         connection.inventory_phase = TmuxInventoryPhase::InFlight;
         connection.inventory_replies_remaining = crate::tmux_model::INVENTORY_REPLY_COUNT;
         connection.expected_replies.extend(std::iter::repeat_n(
@@ -3441,7 +3368,7 @@ mod tests {
                 output,
             );
         }
-        assert!(app.tmux_connections[0].inventory_invalidated);
+        assert!(app.tmux_connections[&1].inventory_invalidated);
         assert!(app.pending_tmux_commands.is_empty());
         for _ in 0..crate::tmux_model::INVENTORY_REPLY_COUNT {
             bootstrap_reply(
@@ -3521,7 +3448,7 @@ mod tests {
             CommandStatus::Error,
             vec![b"command capture-pane: unknown flag -M".to_vec()],
         );
-        assert!(app.tmux_connections[0].capture_mode_unavailable);
+        assert!(app.tmux_connections[&1].capture_mode_unavailable);
         let mut wire = Vec::new();
         app.drain_tmux_commands_for(1, &mut wire).unwrap();
         assert!(
@@ -3541,7 +3468,7 @@ mod tests {
                 output,
             );
         }
-        assert!(app.tmux_connections[0].expected_replies.is_empty());
+        assert!(app.tmux_connections[&1].expected_replies.is_empty());
         assert!(
             app.debug_tmux_pane_contents(1, 20)
                 .unwrap()
@@ -3555,5 +3482,194 @@ mod tests {
             join_tmux_command_sequence(&[b"one\n".to_vec(), b"two 2\n".to_vec()]),
             b"one ; two 2\n"
         );
+    }
+
+    #[test]
+    fn tmux_connections_preserve_id_order_and_shared_topology_arc() {
+        let (mut app, mut sr, mut physical) = bootstrap_test_app();
+        // Synced view shares the connection's Arc<TmuxTopology>.
+        assert_eq!(Arc::strong_count(&app.tmux_connections[&1].topology), 2);
+        let original_topology = Arc::clone(&app.tmux_connections[&1].topology);
+
+        let second = app.next_available_tmux_connection_id().unwrap();
+        assert_eq!(second, 2);
+        app.start_tmux_connection(
+            &mut sr,
+            second,
+            GatewayOrigin::Pane {
+                parent_connection_id: 1,
+                session_id: 1,
+                window_id: 10,
+                pane_id: 20,
+            },
+            &mut physical,
+        )
+        .unwrap();
+        let third = app.next_available_tmux_connection_id().unwrap();
+        assert_eq!(third, 3);
+        app.start_tmux_connection(
+            &mut sr,
+            third,
+            GatewayOrigin::Pane {
+                parent_connection_id: 1,
+                session_id: 1,
+                window_id: 10,
+                pane_id: 20,
+            },
+            &mut physical,
+        )
+        .unwrap();
+
+        // Removing middle connection 2 frees ID 2; re-inserting keeps BTreeMap sorted by ID.
+        app.end_tmux_connection(&mut sr, 2, &mut physical).unwrap();
+        assert_eq!(app.next_available_tmux_connection_id().unwrap(), 2);
+        app.start_tmux_connection(
+            &mut sr,
+            2,
+            GatewayOrigin::Pane {
+                parent_connection_id: 1,
+                session_id: 1,
+                window_id: 10,
+                pane_id: 20,
+            },
+            &mut physical,
+        )
+        .unwrap();
+        let ordered_ids = app
+            .tmux_connection_items()
+            .into_iter()
+            .map(|item| item.connection_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ordered_ids, vec![1, 2, 3]);
+
+        // Ending the active connection falls back deterministically by highest remaining ID.
+        assert_eq!(app.active_tmux_connection(), Some(2));
+        app.end_tmux_connection(&mut sr, 2, &mut physical).unwrap();
+        assert_eq!(app.active_tmux_connection(), Some(3));
+
+        // Replacing inventory on connection 1 swaps in a new Arc without mutating the prior shared one.
+        let replaced = app.tmux_connections[&1]
+            .topology
+            .replaced_inventory(&bootstrap_inventory())
+            .unwrap();
+        app.tmux_connections.get_mut(&1).unwrap().topology = Arc::new(replaced);
+        assert_eq!(Arc::strong_count(&original_topology), 2);
+        app.sync_tmux_panes(1).unwrap();
+        assert_eq!(Arc::strong_count(&original_topology), 1);
+        assert_eq!(Arc::strong_count(&app.tmux_connections[&1].topology), 2);
+    }
+
+    #[test]
+    fn noop_bootstrap_capture_and_ignored_notification_keep_shared_topology_arc() {
+        let (mut app, mut sr, mut physical) = bootstrap_test_app();
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        assert_eq!(Arc::strong_count(&app.tmux_connections[&1].topology), 2);
+        let shared = Arc::clone(&app.tmux_connections[&1].topology);
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Notification {
+                name: b"subscription-changed".to_vec(),
+                arguments: b"%0".to_vec(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        let metadata = vec![b"R\t%20\t0\t0\t10\t4\t0\t0\t0\t1\t\t0\t0\t0".to_vec()];
+        for output in [
+            metadata.clone(),
+            Vec::new(),
+            Vec::new(),
+            vec![b"ready".to_vec()],
+        ] {
+            bootstrap_reply(
+                &mut app,
+                &mut sr,
+                &mut physical,
+                CommandStatus::Success,
+                output,
+            );
+        }
+        assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+
+        // Unchanged-metadata pane resync applies the new screen without cloning either shared Arc.
+        app.queue_tmux_pane_resync(1, PaneId(20)).unwrap();
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        bootstrap_reply(
+            &mut app,
+            &mut sr,
+            &mut physical,
+            CommandStatus::Success,
+            metadata.clone(),
+        );
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        for output in [vec![b"resynced".to_vec()], Vec::new(), metadata] {
+            bootstrap_reply(
+                &mut app,
+                &mut sr,
+                &mut physical,
+                CommandStatus::Success,
+                output,
+            );
+        }
+        assert!(Arc::ptr_eq(&app.tmux_connections[&1].topology, &shared));
+        assert_eq!(Arc::strong_count(&shared), 3);
+        assert!(
+            app.debug_tmux_pane_contents(1, 20)
+                .unwrap()
+                .starts_with("resynced")
+        );
+
+        // Repeated sessions-changed while needs_resync() is already true skips cloning too.
+        Arc::make_mut(&mut app.tmux_connections.get_mut(&1).unwrap().topology)
+            .mark_resync_required();
+        app.sync_tmux_panes(1).unwrap();
+        let resync_shared = Arc::clone(&app.tmux_connections[&1].topology);
+        assert_eq!(Arc::strong_count(&resync_shared), 3);
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Notification {
+                name: b"sessions-changed".to_vec(),
+                arguments: Vec::new(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &app.tmux_connections[&1].topology,
+            &resync_shared
+        ));
+        assert_eq!(Arc::strong_count(&resync_shared), 3);
+        assert_eq!(
+            app.tmux_connections[&1].inventory_phase,
+            TmuxInventoryPhase::Queued
+        );
+        app.drain_tmux_commands_for(1, &mut Vec::new()).unwrap();
+        assert_eq!(
+            app.tmux_connections[&1].inventory_phase,
+            TmuxInventoryPhase::InFlight
+        );
+        app.process_tmux_control(
+            &mut sr,
+            1,
+            ControlEvent::Notification {
+                name: b"pane-mode-changed".to_vec(),
+                arguments: b"%20".to_vec(),
+            },
+            &mut physical,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &app.tmux_connections[&1].topology,
+            &resync_shared
+        ));
+        assert!(app.tmux_connections[&1].inventory_invalidated);
     }
 }

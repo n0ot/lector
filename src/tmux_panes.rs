@@ -979,21 +979,7 @@ impl TmuxPaneSet {
             .panes
             .get_mut(&metadata.pane_id)
             .ok_or(TmuxPaneError::UnknownPane(metadata.pane_id.0))?;
-        state.metadata.left = metadata.left;
-        state.metadata.top = metadata.top;
-        state.metadata.width = metadata.width;
-        state.metadata.height = metadata.height;
-        state.metadata.dead = metadata.dead;
-        state.metadata.cursor_x = metadata.cursor_x;
-        state.metadata.cursor_y = metadata.cursor_y;
-        state.metadata.cursor_visible = metadata.cursor_visible;
-        state
-            .metadata
-            .cursor_shape
-            .clone_from(&metadata.cursor_shape);
-        state.metadata.alternate_on = metadata.alternate_on;
-        state.metadata.pane_in_mode = metadata.pane_in_mode;
-        state.metadata.history_size = metadata.history_size;
+        state.metadata.apply_capture_metadata(metadata);
 
         let rows = dimension(metadata.height);
         let cols = dimension(metadata.width);
