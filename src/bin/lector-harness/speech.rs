@@ -28,9 +28,15 @@ struct State {
     stall_speech: bool,
     legacy_protocol: bool,
     sound_cues: bool,
+    resumable_pause: bool,
+    hold_active: bool,
     generation: u64,
     identity: String,
     crash_speak: bool,
+    invalid_response_methods: BTreeSet<String>,
+    invalid_response_generations: BTreeSet<u64>,
+    invalid_response_payload: Value,
+    rpc_error_methods: BTreeSet<String>,
     initialized: bool,
     notifications: VecDeque<ServerNotification>,
 }
@@ -41,11 +47,17 @@ struct Options {
     pid_file: Option<PathBuf>,
     legacy_protocol: bool,
     sound_cues: bool,
+    resumable_pause: bool,
+    hold_active: bool,
     speech_log: Option<PathBuf>,
     rpc_log: Option<PathBuf>,
     lifecycle_state: Option<PathBuf>,
     fail_start_generations: BTreeSet<u64>,
     crash_speak_generations: BTreeSet<u64>,
+    invalid_response_methods: BTreeSet<String>,
+    invalid_response_generations: BTreeSet<u64>,
+    invalid_response_payload: Option<Value>,
+    rpc_error_methods: BTreeSet<String>,
     identity: String,
 }
 
@@ -55,11 +67,31 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         match arg.as_str() {
             "--legacy" => options.legacy_protocol = true,
             "--sound-cues" => options.sound_cues = true,
+            "--resumable-pause" => options.resumable_pause = true,
+            "--hold-active" => options.hold_active = true,
             "--adversary" => {
                 options.adversary = Some(required_arg(&mut args, "--adversary")?);
             }
             "--pid-file" => {
                 options.pid_file = Some(required_arg(&mut args, "--pid-file")?.into());
+            }
+            "--invalid-response" => {
+                options
+                    .invalid_response_methods
+                    .insert(required_arg(&mut args, "--invalid-response")?);
+            }
+            "--invalid-response-generations" => {
+                options.invalid_response_generations =
+                    parse_generations(&required_arg(&mut args, "--invalid-response-generations")?)?;
+            }
+            "--invalid-response-payload" => {
+                let raw = required_arg(&mut args, "--invalid-response-payload")?;
+                options.invalid_response_payload = Some(serde_json::from_str(&raw)?);
+            }
+            "--rpc-error" => {
+                options
+                    .rpc_error_methods
+                    .insert(required_arg(&mut args, "--rpc-error")?);
             }
             "--startup-argv-probe" => {
                 let received = [
@@ -113,6 +145,15 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if options.fail_start_generations.contains(&generation) {
         return Ok(());
     }
+    if let Some(path) = options.pid_file.as_deref() {
+        std::fs::write(path, format!("{}\n", std::process::id()))?;
+    }
+
+    let invalid_response_generations = if options.invalid_response_generations.is_empty() {
+        BTreeSet::from([1])
+    } else {
+        options.invalid_response_generations
+    };
 
     // Minimal proc server used by tests to validate JSON-RPC wiring without real TTS.
     let speech_log_path = options
@@ -137,9 +178,17 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         stall_speech: std::env::var_os("LECTOR_PROC_STUB_STALL_SPEECH").is_some(),
         legacy_protocol: options.legacy_protocol,
         sound_cues: options.sound_cues,
+        resumable_pause: options.resumable_pause,
+        hold_active: options.hold_active,
         generation,
         identity: options.identity,
         crash_speak: options.crash_speak_generations.contains(&generation),
+        invalid_response_methods: options.invalid_response_methods,
+        invalid_response_generations,
+        invalid_response_payload: options
+            .invalid_response_payload
+            .unwrap_or_else(|| json!("invalid")),
+        rpc_error_methods: options.rpc_error_methods,
         initialized: false,
         notifications: VecDeque::new(),
     };
@@ -219,7 +268,7 @@ fn handle_request(request: Request, state: &mut State) -> Result<Value, RpcError
             "lector-proc-stub",
             env!("CARGO_PKG_VERSION"),
             Some(&backend),
-            &stub_capabilities(state.sound_cues),
+            &stub_capabilities(state.sound_cues, state.resumable_pause),
         )
     {
         if request.method == "initialize" && result.is_ok() {
@@ -231,6 +280,16 @@ fn handle_request(request: Request, state: &mut State) -> Result<Value, RpcError
         return Err(RpcError::invalid_request(
             "speech server is not initialized",
         ));
+    }
+    if state.rpc_error_methods.contains(&request.method) {
+        return Err(RpcError::invalid_params("simulated RPC error"));
+    }
+    if state
+        .invalid_response_generations
+        .contains(&state.generation)
+        && state.invalid_response_methods.contains(&request.method)
+    {
+        return Ok(state.invalid_response_payload.clone());
     }
     match request.method.as_str() {
         "speak" | "speech.speak" => {
@@ -265,7 +324,7 @@ fn handle_request(request: Request, state: &mut State) -> Result<Value, RpcError
                 log.flush().map_err(stub_log_error)?;
             }
             if let Some(utterance_id) = utterance_id {
-                queue_stub_lifecycle(state, utterance_id);
+                queue_stub_lifecycle(state, utterance_id, !state.hold_active);
                 serde_json::to_value(AcceptedResult { accepted: true })
                     .map_err(|error| RpcError::internal_error(error.to_string()))
             } else {
@@ -273,9 +332,19 @@ fn handle_request(request: Request, state: &mut State) -> Result<Value, RpcError
             }
         }
         "stop" => Ok(Value::Null),
+        "speech.playStatusCue" => Ok(json!({ "played": state.sound_cues })),
         "speech.stop" | "speech.resume" => serde_json::to_value(AcceptedResult { accepted: true })
             .map_err(|error| RpcError::internal_error(error.to_string())),
-        "speech.pause" => Ok(json!({"paused": false})),
+        "speech.pause" => {
+            if state.resumable_pause {
+                Ok(json!({
+                    "paused": true,
+                    "position": { "kind": "utf8ByteOffset", "offset": 0 }
+                }))
+            } else {
+                Ok(json!({"paused": false}))
+            }
+        }
         "speech.getRate" => Ok(json!({ "rate": state.rate })),
         "set_rate" | "speech.setRate" => {
             let params = request
@@ -373,9 +442,28 @@ fn stub_voices() -> Vec<VoiceInfo> {
     .collect()
 }
 
-fn stub_capabilities(sound_cues: bool) -> SpeechCapabilities {
+fn stub_capabilities(sound_cues: bool, resumable_pause: bool) -> SpeechCapabilities {
     use lector::speech::protocol::{
-        DeliveryGuarantee, EventCapability, LifecycleCapabilities, TerminalCapability,
+        DeliveryGuarantee, EventCapability, LifecycleCapabilities, PauseResumeSupport,
+        ProgressCapabilities, ProgressMode, TerminalCapability,
+    };
+    let (pause_resume, progress) = if resumable_pause {
+        (
+            PauseResumeSupport::RestartFromWord,
+            ProgressCapabilities {
+                modes: vec![ProgressMode {
+                    kind: "utf8ByteOffset".to_owned(),
+                    granularity: vec!["word".to_owned()],
+                    extensions: BTreeMap::new(),
+                }],
+                ..Default::default()
+            },
+        )
+    } else {
+        (
+            PauseResumeSupport::Unsupported,
+            ProgressCapabilities::default(),
+        )
     };
     SpeechCapabilities {
         sound_cues,
@@ -391,8 +479,10 @@ fn stub_capabilities(sound_cues: bool) -> SpeechCapabilities {
             },
             ..Default::default()
         },
+        progress,
         controls: ControlCapabilities {
             stop: StopSupport::Confirmed,
+            pause_resume,
             ..Default::default()
         },
         settings: SettingCapabilities {
@@ -411,11 +501,12 @@ fn stub_capabilities(sound_cues: bool) -> SpeechCapabilities {
     }
 }
 
-fn queue_stub_lifecycle(state: &mut State, utterance_id: UtteranceId) {
-    for (sequence, kind, reason) in [
-        (0, "started", None),
-        (1, "ended", Some("completed".to_owned())),
-    ] {
+fn queue_stub_lifecycle(state: &mut State, utterance_id: UtteranceId, include_ended: bool) {
+    let mut events = vec![(0, "started", None)];
+    if include_ended {
+        events.push((1, "ended", Some("completed".to_owned())));
+    }
+    for (sequence, kind, reason) in events {
         let event = SpeechEventNotification {
             utterance_id: utterance_id.clone(),
             sequence,
