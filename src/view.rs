@@ -3542,6 +3542,11 @@ impl View {
         self.text_caches.full.comparison(0)
     }
 
+    pub(crate) fn full_contents_if_cached(&self) -> Option<(&str, &str, &[u64], &[u64])> {
+        (self.text_caches.full.current.valid && self.text_caches.full.previous.valid)
+            .then(|| self.full_contents_from_cache())
+    }
+
     /// Returns the previous and current complete review documents: retained
     /// history followed by the visible grid. The accompanying hashes use the
     /// same physical-row coordinates as the strings.

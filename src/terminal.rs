@@ -985,24 +985,35 @@ impl TerminalSnapshot {
     }
 
     pub fn contents(&self) -> String {
-        self.contents_with_cell_visitor(|_, _| {})
+        let mut out = String::new();
+        self.contents_into(&mut out);
+        out
+    }
+
+    pub fn contents_into(&self, out: &mut String) {
+        out.clear();
+        self.contents_with_cell_visitor(out, |_, _| {});
     }
 
     pub(crate) fn linked_contents(&self) -> (String, Vec<Range<usize>>) {
         let mut links = LinkSpans::default();
-        let text = self.contents_with_cell_visitor(|offset, cell| {
+        let mut text = String::new();
+        self.contents_with_cell_visitor(&mut text, |offset, cell| {
             links.visit(offset, cell.contents(), cell.hyperlink.as_deref());
         });
         (text, links.spans)
     }
 
-    fn contents_with_cell_visitor<'a>(&'a self, mut visit: impl FnMut(usize, &'a Cell)) -> String {
-        let mut contents = String::new();
+    fn contents_with_cell_visitor<'a>(
+        &'a self,
+        contents: &mut String,
+        mut visit: impl FnMut(usize, &'a Cell),
+    ) {
         let mut wrapping = false;
         for row in self.rows.iter() {
             let row_start = contents.len();
             row.append_contents_range_with_cells(
-                &mut contents,
+                contents,
                 0,
                 row.cells.len(),
                 |offset, _, cell| {
@@ -1020,7 +1031,6 @@ impl TerminalSnapshot {
         while contents.ends_with('\n') {
             contents.pop();
         }
-        contents
     }
 
     pub fn rows(&self, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {

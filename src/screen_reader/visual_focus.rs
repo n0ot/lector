@@ -4,6 +4,7 @@ use crate::{
     terminal::{Style, TerminalSnapshot},
     view::View,
 };
+use std::sync::Arc;
 
 /// A one-shot causal claim that the child was sent a key press. The key's
 /// identity is deliberately irrelevant: applications may bind focus movement
@@ -103,7 +104,7 @@ impl ScreenReader {
         }
 
         let original_nonempty = !text.is_empty();
-        if let Some(text) = self.hook_on_live_read(&text, cursor_moves, scrolled)?
+        if let Some(text) = self.hook_on_live_read_cow(&text, cursor_moves, scrolled)?
             && !text.is_empty()
         {
             self.speak(&text, false)?;
@@ -177,6 +178,7 @@ fn collect_style_focus_transfer(
         || previous.geometry != current.geometry
         || previous.size() != current.size()
         || previous.rows.len() != current.rows.len()
+        || Arc::ptr_eq(&previous.rows, &current.rows)
         || !focus_cursor_state_stable(previous, current)
     {
         return false;
@@ -188,6 +190,9 @@ fn collect_style_focus_transfer(
     {
         if old_row.wrapped != new_row.wrapped || old_row.cells.len() != new_row.cells.len() {
             return false;
+        }
+        if Arc::ptr_eq(&old_row.cells, &new_row.cells) {
+            continue;
         }
         for (col_index, (old_cell, new_cell)) in
             old_row.cells.iter().zip(new_row.cells.iter()).enumerate()
@@ -252,8 +257,8 @@ fn collect_style_focus_transfer(
     }
 
     let mut paired = vec![false; groups.len()];
-    let mut destination = None;
-    let mut decisive_pairs = Vec::with_capacity(groups.len() / 2);
+    let mut pairs = Vec::with_capacity(groups.len() / 2);
+    let mut styles: Vec<&Style> = Vec::with_capacity(groups.len());
     for index in 0..groups.len() {
         if paired[index] {
             continue;
@@ -279,13 +284,29 @@ fn collect_style_focus_transfer(
 
         paired[index] = true;
         paired[reverse_index] = true;
-        if let Some(pair_destination) = reciprocal_style_pair_destination(
-            previous,
-            current,
-            &groups[index],
+        let before_style = push_unique_style(&mut styles, &groups[index].before);
+        let after_style = push_unique_style(&mut styles, &groups[index].after);
+        pairs.push((
+            index,
+            reverse_index,
             group_row,
             reverse_row,
-        ) {
+            before_style,
+            after_style,
+        ));
+    }
+
+    let counts = textual_style_counts(previous, current, &styles);
+    let mut destination = None;
+    let mut decisive_pairs = Vec::with_capacity(pairs.len());
+    for (index, reverse_index, group_row, reverse_row, before_style, after_style) in pairs {
+        let pair_destination =
+            match rare_style_side_from_counts(counts[before_style], counts[after_style]) {
+                Some(RareStyleSide::Before) => Some(reverse_row),
+                Some(RareStyleSide::After) => Some(group_row),
+                None => None,
+            };
+        if let Some(pair_destination) = pair_destination {
             if destination.is_some_and(|known| known != pair_destination) {
                 return false;
             }
@@ -423,31 +444,17 @@ fn rows_are_the_focus_pair(first: u16, second: u16, left: u16, right: u16) -> bo
     left != right && (left == first && right == second || left == second && right == first)
 }
 
-fn reciprocal_style_pair_destination(
-    previous: &TerminalSnapshot,
-    current: &TerminalSnapshot,
-    forward: &StyleChangeGroup,
-    forward_row: u16,
-    reverse_row: u16,
-) -> Option<u16> {
-    match rare_style_side(previous, current, &forward.before, &forward.after) {
-        Some(RareStyleSide::Before) => Some(reverse_row),
-        Some(RareStyleSide::After) => Some(forward_row),
-        None => None,
-    }
-}
-
 fn rare_style_side(
     previous: &TerminalSnapshot,
     current: &TerminalSnapshot,
     before: &Style,
     after: &Style,
 ) -> Option<RareStyleSide> {
-    let before_count =
-        textual_style_count(previous, before).saturating_add(textual_style_count(current, before));
-    let after_count =
-        textual_style_count(previous, after).saturating_add(textual_style_count(current, after));
+    let counts = textual_style_counts(previous, current, &[before, after]);
+    rare_style_side_from_counts(counts[0], counts[1])
+}
 
+fn rare_style_side_from_counts(before_count: usize, after_count: usize) -> Option<RareStyleSide> {
     // A two-to-one prevalence margin establishes which exact style is the
     // selection. A style absent from all nonblank cells supplies no evidence.
     if before_count > 0 && before_count.saturating_mul(2) <= after_count {
@@ -471,7 +478,7 @@ fn single_meaningful_style_change_span(
 ) -> Option<CellSpan> {
     let old_cells = &previous.rows.get(usize::from(row))?.cells;
     let new_cells = &current.rows.get(usize::from(row))?.cells;
-    if old_cells.len() != new_cells.len() {
+    if old_cells.len() != new_cells.len() || Arc::ptr_eq(old_cells, new_cells) {
         return None;
     }
 
@@ -538,6 +545,7 @@ fn collect_moving_gutter_marker(
         || previous.geometry != current.geometry
         || previous.size() != current.size()
         || previous.rows.len() != current.rows.len()
+        || Arc::ptr_eq(&previous.rows, &current.rows)
         || !focus_cursor_state_stable(previous, current)
     {
         return false;
@@ -549,6 +557,9 @@ fn collect_moving_gutter_marker(
     {
         if old_row.wrapped != new_row.wrapped || old_row.cells.len() != new_row.cells.len() {
             return false;
+        }
+        if Arc::ptr_eq(&old_row.cells, &new_row.cells) {
+            continue;
         }
         for (col_index, (old_cell, new_cell)) in
             old_row.cells.iter().zip(new_row.cells.iter()).enumerate()
@@ -854,6 +865,9 @@ fn marker_style_evidence(
     let mut transitions: Vec<(u16, Style, Style)> = Vec::new();
     for (row_index, (old_row, new_row)) in previous.rows.iter().zip(current.rows.iter()).enumerate()
     {
+        if Arc::ptr_eq(&old_row.cells, &new_row.cells) {
+            continue;
+        }
         for (old_cell, new_cell) in old_row.cells.iter().zip(new_row.cells.iter()) {
             if old_cell.style == new_cell.style {
                 continue;
@@ -961,20 +975,55 @@ fn remember_changed_row(rows: &mut [Option<u16>; 2], row: u16) -> bool {
     }
 }
 
-fn textual_style_count(snapshot: &TerminalSnapshot, style: &Style) -> usize {
-    snapshot
-        .rows
-        .iter()
-        .flat_map(|row| row.cells.iter())
-        .filter(|cell| {
-            !cell.continuation
-                && cell.style == *style
+fn push_unique_style<'a>(styles: &mut Vec<&'a Style>, style: &'a Style) -> usize {
+    if let Some(index) = styles.iter().position(|existing| *existing == style) {
+        return index;
+    }
+    let index = styles.len();
+    styles.push(style);
+    index
+}
+
+fn textual_style_counts(
+    previous: &TerminalSnapshot,
+    current: &TerminalSnapshot,
+    styles: &[&Style],
+) -> Vec<usize> {
+    let mut counts = vec![0usize; styles.len()];
+    if styles.is_empty() {
+        return counts;
+    }
+    let count_row = |row: &crate::terminal::Row, weight: usize, counts: &mut [usize]| {
+        for cell in row.cells.iter() {
+            if !cell.continuation
+                && !cell.grapheme.is_empty()
                 && cell
                     .grapheme
                     .chars()
                     .any(|character| !character.is_whitespace())
-        })
-        .count()
+                && let Some(index) = styles.iter().position(|style| cell.style == **style)
+            {
+                counts[index] = counts[index].saturating_add(weight);
+            }
+        }
+    };
+
+    let common = previous.rows.len().min(current.rows.len());
+    for (old_row, new_row) in previous.rows[..common].iter().zip(&current.rows[..common]) {
+        if Arc::ptr_eq(&old_row.cells, &new_row.cells) {
+            count_row(old_row, 2, &mut counts);
+        } else {
+            count_row(old_row, 1, &mut counts);
+            count_row(new_row, 1, &mut counts);
+        }
+    }
+    for row in previous.rows[common..]
+        .iter()
+        .chain(&current.rows[common..])
+    {
+        count_row(row, 1, &mut counts);
+    }
+    counts
 }
 
 fn single_contiguous_span(cells: &[(u16, u16)]) -> Option<CellSpan> {
@@ -1972,5 +2021,79 @@ mod tests {
         current.geometry = TerminalGeometry::new(lines.len() as u16, WIDTH as u16, 8, 16);
 
         assert_eq!(detects(&previous, &current), None);
+    }
+
+    #[test]
+    fn shared_arc_rows_preserve_compound_style_and_marker_focus_detection() {
+        let inactive_gutter = Style {
+            dim: true,
+            ..Style::default()
+        };
+        let active_gutter = Style {
+            bold: true,
+            ..Style::default()
+        };
+        let active_payload = Style {
+            bold: true,
+            inverse: true,
+            ..Style::default()
+        };
+        let inactive_match = Style {
+            foreground: Color::Indexed(2),
+            ..Style::default()
+        };
+        let active_match = Style {
+            foreground: Color::Indexed(2),
+            bold: true,
+            inverse: true,
+            ..Style::default()
+        };
+
+        let mut lines = vec!["▌ Alpha", "▌ Bravo", "▌ Delta", "▌ Gamma"];
+        let extra_rows = vec!["▌ Item"; 36];
+        lines.extend(extra_rows);
+
+        let mut styles = vec![
+            (0, 0..=0, active_gutter.clone()),
+            (0, 2..=6, active_payload.clone()),
+            (0, 3..=3, active_match.clone()),
+            (1, 0..=0, inactive_gutter.clone()),
+            (1, 3..=3, inactive_match.clone()),
+        ];
+        for row in 2..lines.len() {
+            styles.push((row, 0..=0, inactive_gutter.clone()));
+            styles.push((row, 3..=3, inactive_match.clone()));
+        }
+        let previous = snapshot(&lines, &styles);
+
+        let mut current = previous.clone();
+        let rows = Arc::make_mut(&mut current.rows);
+        // Share identical Arc<Vec<Cell>> for rows 2..N and rewrite only rows 0..=1.
+        for row in &mut rows[..2] {
+            row.cells = Arc::new((*row.cells).clone());
+        }
+        set_style(&mut current, 0, 0..=0, inactive_gutter);
+        set_style(&mut current, 0, 2..=6, Style::default());
+        set_style(&mut current, 0, 3..=3, inactive_match);
+        set_style(&mut current, 1, 0..=0, active_gutter);
+        set_style(&mut current, 1, 2..=6, active_payload);
+        set_style(&mut current, 1, 3..=3, active_match);
+
+        assert!(Arc::ptr_eq(&previous.rows[2].cells, &current.rows[2].cells));
+        assert_eq!(detects(&previous, &current).as_deref(), Some("Bravo"));
+        assert_eq!(detects(&previous, &previous), None);
+
+        let marker_prev = snapshot(&["> Alpha", "  Bravo", "  Charlie", "  Delta"], &[]);
+        let mut marker_curr = marker_prev.clone();
+        set_grapheme(&mut marker_curr, 0, 0, " ");
+        set_grapheme(&mut marker_curr, 1, 0, ">");
+        assert!(Arc::ptr_eq(
+            &marker_prev.rows[2].cells,
+            &marker_curr.rows[2].cells
+        ));
+        assert_eq!(
+            detects(&marker_prev, &marker_curr).as_deref(),
+            Some("Bravo")
+        );
     }
 }

@@ -5,7 +5,10 @@ use crate::{
     terminal::{Row, ScreenIdentity},
     view::{AccessibilityCellWriteBoundary, View},
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -427,6 +430,7 @@ impl ScreenReader {
     /// cursor-left across separate writes. The settled cursor must agree with
     /// either a changed row or positive write evidence at the target cell;
     /// this also recognizes a real edit whose final pixels are unchanged.
+    #[cfg(test)]
     pub(crate) fn has_confirmed_pending_delete(&self, view: &View) -> bool {
         if self.pending_deletes.is_empty()
             || view.prev_screen().screen != view.screen().screen
@@ -444,10 +448,7 @@ impl ScreenReader {
             .iter()
             .enumerate()
             .any(|(index, intent)| {
-                intent.view_id == view_id
-                    && revision_passed(intent.revision_boundary, accessibility_revision)
-                    && (accessibility_revision.is_none()
-                        || intent.last_evaluated_revision != accessibility_revision)
+                can_evaluate_pending_delete(intent, view_id, accessibility_revision)
                     && matches!(
                         evaluate_pending_delete(
                             index,
@@ -463,45 +464,59 @@ impl ScreenReader {
     }
 
     pub(crate) fn resolve_confirmed_pending_delete(&mut self, view: &View) -> Result<bool> {
-        if !self.has_confirmed_pending_delete(view) {
-            return Ok(false);
-        }
-        self.resolve_pending_delete(view)
+        self.resolve_pending_delete_with(view, true)
     }
 
     pub fn resolve_pending_delete(&mut self, view: &View) -> Result<bool> {
+        self.resolve_pending_delete_with(view, false)
+    }
+
+    fn resolve_pending_delete_with(
+        &mut self,
+        view: &View,
+        require_confirmed: bool,
+    ) -> Result<bool> {
         if self.pending_deletes.is_empty() {
+            return Ok(false);
+        }
+        if require_confirmed
+            && (view.prev_screen().screen != view.screen().screen
+                || view.accessibility_screen_transition_pending())
+        {
             return Ok(false);
         }
 
         let view_id = view.view_id();
         let accessibility_revision = view.accessibility_revision();
         let cursor = view.screen().cursor_position();
-        let pending = std::mem::take(&mut self.pending_deletes);
-        let anchors = backspace_cursor_anchors(&pending, cursor);
+        let anchors = backspace_cursor_anchors(&self.pending_deletes, cursor);
         let mut evidence = DeleteEvidenceCache::default();
-        let mut evaluations = pending
+        let mut evaluations = self
+            .pending_deletes
             .iter()
             .enumerate()
             .map(|(index, intent)| {
-                if intent.view_id != view_id
-                    || !revision_passed(intent.revision_boundary, accessibility_revision)
-                    || (accessibility_revision.is_some()
-                        && intent.last_evaluated_revision == accessibility_revision)
-                {
-                    None
-                } else {
-                    Some(evaluate_pending_delete(
+                can_evaluate_pending_delete(intent, view_id, accessibility_revision).then(|| {
+                    evaluate_pending_delete(
                         index,
-                        &pending,
+                        &self.pending_deletes,
                         &anchors,
                         &mut evidence,
                         view,
                         cursor,
-                    ))
-                }
+                    )
+                })
             })
             .collect::<Vec<_>>();
+        if require_confirmed
+            && !evaluations
+                .iter()
+                .any(|evaluation| matches!(evaluation, Some(PendingDeleteEvaluation::Confirmed(_))))
+        {
+            return Ok(false);
+        }
+
+        let pending = std::mem::take(&mut self.pending_deletes);
         preserve_unobserved_backspace_suffixes(&pending, &mut evaluations);
         let mut retained = std::collections::VecDeque::with_capacity(pending.len());
         let mut spoken = Vec::new();
@@ -617,11 +632,14 @@ impl ScreenReader {
     }
 
     pub fn track_highlighting(&mut self, view: &mut View) -> Result<()> {
-        let (highlights, prev_highlights) = (
-            view.screen().get_highlights(),
-            view.prev_screen().get_highlights(),
-        );
-        let previous: HashSet<String> = HashSet::from_iter(prev_highlights.iter().cloned());
+        if Arc::ptr_eq(&view.screen().rows, &view.prev_screen().rows) {
+            return Ok(());
+        }
+        let highlights = view.screen().get_highlights();
+        if highlights.is_empty() {
+            return Ok(());
+        }
+        let previous: HashSet<String> = view.prev_screen().get_highlights().into_iter().collect();
 
         for highlight in highlights {
             if !previous.contains(&highlight) {
@@ -695,6 +713,17 @@ fn preserve_unobserved_backspace_suffixes(
         }
         start = end;
     }
+}
+
+fn can_evaluate_pending_delete(
+    intent: &PendingDelete,
+    view_id: ViewId,
+    accessibility_revision: Option<ViewRevision>,
+) -> bool {
+    intent.view_id == view_id
+        && revision_passed(intent.revision_boundary, accessibility_revision)
+        && (accessibility_revision.is_none()
+            || intent.last_evaluated_revision != accessibility_revision)
 }
 
 fn evaluate_pending_delete(
@@ -972,17 +1001,19 @@ fn push_backspace_candidate(
     });
 }
 
+fn rows_have_same_contents(before: &Row, after: &Row) -> bool {
+    Arc::ptr_eq(&before.cells, &after.cells)
+        || (before.cells.len() == after.cells.len()
+            && before.cells.iter().zip(after.cells.iter()).all(|(a, b)| {
+                a.contents() == b.contents() && a.is_wide_continuation() == b.is_wide_continuation()
+            }))
+}
+
 fn row_matches_view(before: &Row, view: &View, row: u16) -> bool {
     view.screen()
         .rows
         .get(usize::from(row))
-        .is_some_and(|after| {
-            before.cells.len() == after.cells.len()
-                && before.cells.iter().zip(after.cells.iter()).all(|(a, b)| {
-                    a.contents() == b.contents()
-                        && a.is_wide_continuation() == b.is_wide_continuation()
-                })
-        })
+        .is_some_and(|after| rows_have_same_contents(before, after))
 }
 
 fn cell_owner_to_left(
@@ -1049,14 +1080,11 @@ fn row_text_changed(before: &Row, view: &View, row: u16) -> bool {
     let Some(after) = view.screen().rows.get(usize::from(row)) else {
         return true;
     };
-    before.cells.len() != after.cells.len()
-        || before.cells.iter().zip(after.cells.iter()).any(|(a, b)| {
-            a.contents() != b.contents() || a.is_wide_continuation() != b.is_wide_continuation()
-        })
+    !rows_have_same_contents(before, after)
 }
 
 fn row_identity(row: &Row) -> usize {
-    std::sync::Arc::as_ptr(&row.cells) as usize
+    Arc::as_ptr(&row.cells) as usize
 }
 
 /// A deletion may change its target and everything after it, but it cannot
@@ -1066,6 +1094,9 @@ fn row_prefix_unchanged(before: &Row, view: &View, row: u16, end_col: u16) -> bo
     let Some(after) = view.screen().rows.get(usize::from(row)) else {
         return false;
     };
+    if Arc::ptr_eq(&before.cells, &after.cells) {
+        return true;
+    }
     (0..usize::from(end_col)).all(|col| match (before.cells.get(col), after.cells.get(col)) {
         (Some(before), Some(after)) => {
             before.contents() == after.contents()

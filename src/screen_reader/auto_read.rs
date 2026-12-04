@@ -4,7 +4,7 @@ use crate::{
     view::{AccessibleDocumentComparison, View},
 };
 use similar::{Algorithm, ChangeTag, TextDiff};
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct AutoReadBuffers {
@@ -18,6 +18,47 @@ pub(super) struct AutoReadBuffers {
     interface_region: String,
     interface_region_links: Vec<Range<usize>>,
     lcs: Vec<usize>,
+}
+
+impl AutoReadBuffers {
+    pub(super) fn rows_untrimmed_text_equal(
+        &mut self,
+        current: &crate::terminal::Row,
+        previous: &crate::terminal::Row,
+    ) -> bool {
+        self.live_text.clear();
+        self.printed_text.clear();
+        current.append_contents_to(&mut self.live_text);
+        previous.append_contents_to(&mut self.printed_text);
+        self.live_text == self.printed_text
+    }
+
+    pub(super) fn take_screen_scratch(&mut self) -> (String, String) {
+        (
+            std::mem::take(&mut self.interface_state),
+            std::mem::take(&mut self.interface_state_candidate),
+        )
+    }
+
+    pub(super) fn restore_screen_scratch(&mut self, prev: String, curr: String) {
+        self.interface_state = prev;
+        self.interface_state_candidate = curr;
+    }
+
+    pub(super) fn snapshot_contents_differ(
+        &mut self,
+        current: &crate::terminal::TerminalSnapshot,
+        previous: &crate::terminal::TerminalSnapshot,
+    ) -> bool {
+        current.contents_into(&mut self.live_text);
+        previous.contents_into(&mut self.printed_text);
+        self.live_text != self.printed_text
+    }
+
+    #[cfg(test)]
+    pub(super) fn lcs_capacity(&self) -> usize {
+        self.lcs.capacity()
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -193,8 +234,8 @@ impl ScreenReader {
                 if !suppress_echo
                     && has_linked_text
                     && let Some(filtered) =
-                        self.hook_on_live_read(text, print_cursor_moves, print_scrolled)?
-                    && (!filtered.is_empty() || (filtered == text && !links.is_empty()))
+                        self.hook_on_live_read_cow(text, print_cursor_moves, print_scrolled)?
+                    && (!filtered.is_empty() || (filtered.as_ref() == text && !links.is_empty()))
                 {
                     if crate::diagnostics::enabled() {
                         crate::diagnostics::event(
@@ -203,7 +244,7 @@ impl ScreenReader {
                             &format!("speaking live text bytes={}", filtered.len()),
                         );
                     }
-                    let links = if filtered == text {
+                    let links = if filtered.as_ref() == text {
                         links.as_slice()
                     } else {
                         &[]
@@ -384,14 +425,9 @@ impl ScreenReader {
                 &mut sources,
             );
             let state_links = project_screen_links(view, new_text, false, &sources);
-            let state_to_speak = if has_state {
-                self.hook_on_live_read(&state, cursor_moves, scrolled)?
-            } else {
-                None
-            };
-            self.auto_read_buffers.interface_state = state;
             self.auto_read_buffers.interface_state_candidate = candidate;
             if has_state {
+                let state_to_speak = self.hook_on_live_read_cow(&state, cursor_moves, scrolled)?;
                 self.auto_read_buffers.diff_text = diff_text;
                 if pending_key_echo {
                     // The application has visibly acknowledged a mode change
@@ -404,15 +440,17 @@ impl ScreenReader {
                 if let Some(text) = state_to_speak
                     && !text.is_empty()
                 {
-                    let links = if text == self.auto_read_buffers.interface_state {
+                    let links = if text.as_ref() == state {
                         state_links.as_slice()
                     } else {
                         &[]
                     };
                     self.speak_with_links(&text, links, false)?;
                 }
+                self.auto_read_buffers.interface_state = state;
                 return Ok(true);
             }
+            self.auto_read_buffers.interface_state = state;
         }
         if interface_repaint
             && !transcript_growth_repaint
@@ -538,12 +576,12 @@ impl ScreenReader {
         }
 
         let original_nonempty = !diff_text.is_empty();
-        if let Some(text) = self.hook_on_live_read(&diff_text, cursor_moves, scrolled)?
+        if let Some(text) = self.hook_on_live_read_cow(&diff_text, cursor_moves, scrolled)?
             && !text.is_empty()
         {
             let document = compare_document && !prefer_inline_cursor_row;
             let source = if document { diff_new_text } else { new_text };
-            let links = if text == diff_text {
+            let links = if text.as_ref() == diff_text {
                 project_screen_links(view, source, document, &sources)
             } else {
                 Vec::new()
@@ -671,6 +709,7 @@ fn collect_new_interface_region(
         || previous.geometry != current.geometry
         || previous.scrollback.len() != current.scrollback.len()
         || previous.rows.len() != current.rows.len()
+        || Arc::ptr_eq(&previous.rows, &current.rows)
     {
         return false;
     }
@@ -738,6 +777,7 @@ fn collect_application_cursor_logical_line<'a>(
         || previous.geometry != current.geometry
         || previous.scrollback.len() != current.scrollback.len()
         || previous.rows.len() != current.rows.len()
+        || Arc::ptr_eq(&previous.rows, &current.rows)
     {
         return false;
     }
@@ -824,12 +864,13 @@ fn cursor_soft_wrapped_span(
 }
 
 fn rows_have_same_text(previous: &crate::terminal::Row, current: &crate::terminal::Row) -> bool {
-    previous.cells.len() == current.cells.len()
-        && previous
-            .cells
-            .iter()
-            .zip(current.cells.iter())
-            .all(|(old, new)| old.contents() == new.contents())
+    Arc::ptr_eq(&previous.cells, &current.cells)
+        || (previous.cells.len() == current.cells.len()
+            && previous
+                .cells
+                .iter()
+                .zip(current.cells.iter())
+                .all(|(old, new)| old.contents() == new.contents()))
 }
 
 fn collect_interface_state_changes<'a>(
@@ -911,7 +952,11 @@ fn cursor_logical_line_matches(view: &View, report: &str, line: &mut String) -> 
     line.trim() == report
 }
 
-fn next_line_diff_state(state: DiffState, tag: ChangeTag) -> DiffState {
+fn next_line_diff_state(
+    state: DiffState,
+    previous: Option<ChangeTag>,
+    tag: ChangeTag,
+) -> DiffState {
     match state {
         DiffState::NoChanges => match tag {
             ChangeTag::Delete => DiffState::OneDeletion,
@@ -921,7 +966,8 @@ fn next_line_diff_state(state: DiffState, tag: ChangeTag) -> DiffState {
         DiffState::OneDeletion => match tag {
             ChangeTag::Delete => DiffState::Multi,
             ChangeTag::Equal => DiffState::OneDeletion,
-            ChangeTag::Insert => DiffState::Single,
+            ChangeTag::Insert if previous == Some(ChangeTag::Delete) => DiffState::Single,
+            _ => DiffState::Multi,
         },
         DiffState::Single => match tag {
             ChangeTag::Equal => DiffState::Single,
@@ -1017,18 +1063,37 @@ fn collect_auto_read_diff<'a>(
         .diff_lines(old_text, new_text);
 
     let mut diff_state = DiffState::NoChanges;
+    let mut previous_tag = None;
+    let mut deleted_line = None;
+    let mut inserted_line = None;
     for change in line_changes.iter_all_changes() {
-        diff_state = next_line_diff_state(diff_state, change.tag());
-        if change.tag() == ChangeTag::Insert
-            && let Some(change_str) = change.as_str()
-        {
-            append_diff_source(diff_text, sources, new_text, change_str);
+        diff_state = next_line_diff_state(diff_state, previous_tag, change.tag());
+        previous_tag = Some(change.tag());
+        match change.tag() {
+            ChangeTag::Delete => {
+                if deleted_line.is_none() {
+                    deleted_line = change.as_str();
+                }
+            }
+            ChangeTag::Insert => {
+                if let Some(change_str) = change.as_str() {
+                    if inserted_line.is_none() {
+                        inserted_line =
+                            source_range(new_text, change_str).map(|range| &new_text[range]);
+                    }
+                    append_diff_source(diff_text, sources, new_text, change_str);
+                }
+            }
+            ChangeTag::Equal => {}
         }
     }
 
     if diff_state != DiffState::Single {
         return diff_state;
     }
+    let (Some(deleted_line), Some(inserted_line)) = (deleted_line, inserted_line) else {
+        return diff_state;
+    };
 
     graphemes.clear();
     diff_state = DiffState::NoChanges;
@@ -1036,7 +1101,7 @@ fn collect_auto_read_diff<'a>(
     let mut grapheme_sources = TextSources::new();
     for change in TextDiff::configure()
         .algorithm(Algorithm::Patience)
-        .diff_graphemes(old_text, new_text)
+        .diff_graphemes(deleted_line, inserted_line)
         .iter_all_changes()
     {
         diff_state = next_grapheme_diff_state(diff_state, previous_tag, change.tag());
@@ -1052,7 +1117,13 @@ fn collect_auto_read_diff<'a>(
     if diff_state == DiffState::Multi {
         graphemes.clear();
         grapheme_sources.clear();
-        if collect_inserted_fields(old_text, new_text, graphemes, lcs, &mut grapheme_sources) {
+        if collect_inserted_fields(
+            deleted_line,
+            inserted_line,
+            graphemes,
+            lcs,
+            &mut grapheme_sources,
+        ) {
             std::mem::swap(diff_text, graphemes);
             *sources = grapheme_sources;
         }
@@ -1093,6 +1164,20 @@ fn next_grapheme_diff_state(
     }
 }
 
+const MAX_RETAINED_LCS_CAPACITY: usize = 65_536;
+const MAX_LCS_CELLS: usize = 4_000_000;
+
+fn lcs_table_len(old_len: usize, new_len: usize) -> Option<usize> {
+    old_len
+        .checked_add(1)
+        .and_then(|rows| {
+            new_len
+                .checked_add(1)
+                .and_then(|cols| rows.checked_mul(cols))
+        })
+        .filter(|&len| len <= MAX_LCS_CELLS)
+}
+
 fn collect_inserted_fields<'a>(
     old_text: &str,
     new_text: &'a str,
@@ -1100,16 +1185,60 @@ fn collect_inserted_fields<'a>(
     lcs: &mut Vec<usize>,
     sources: &mut TextSources<'a>,
 ) -> bool {
-    let old_fields: Vec<_> = old_text.split_whitespace().collect();
-    let new_fields: Vec<_> = new_text.split_whitespace().collect();
-    let old_len = old_fields.len();
-    let new_len = new_fields.len();
-    if new_len == 0 {
+    let old_all: Vec<_> = old_text.split_whitespace().collect();
+    let new_all: Vec<_> = new_text.split_whitespace().collect();
+    let prefix = old_all
+        .iter()
+        .zip(new_all.iter())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let old_rest = &old_all[prefix..];
+    let new_rest = &new_all[prefix..];
+    if new_rest.is_empty() {
         return false;
     }
 
+    let (old_fields, new_fields, table_len) =
+        if let Some(table_len) = lcs_table_len(old_rest.len(), new_rest.len()) {
+            (old_rest, new_rest, Some(table_len))
+        } else {
+            // Preserve left-to-right duplicate token alignment on normal lines;
+            // trim common suffix only when the prefix-trimmed span exceeds MAX_LCS_CELLS.
+            let suffix = old_rest
+                .iter()
+                .rev()
+                .zip(new_rest.iter().rev())
+                .take_while(|(old, new)| old == new)
+                .count();
+            let old_fields = &old_rest[..old_rest.len() - suffix];
+            let new_fields = &new_rest[..new_rest.len() - suffix];
+            if new_fields.is_empty() {
+                return false;
+            }
+            (
+                old_fields,
+                new_fields,
+                lcs_table_len(old_fields.len(), new_fields.len()),
+            )
+        };
+    let old_len = old_fields.len();
+    let new_len = new_fields.len();
+    let Some(table_len) = table_len else {
+        let mut last_spoken_hunk = String::new();
+        let mut spoke = false;
+        flush_inserted_field_hunk(
+            &[],
+            new_fields,
+            out,
+            &mut last_spoken_hunk,
+            &mut spoke,
+            sources,
+        );
+        return spoke;
+    };
+
     lcs.clear();
-    lcs.resize((old_len + 1) * (new_len + 1), 0);
+    lcs.resize(table_len, 0);
     for old_idx in (0..old_len).rev() {
         for new_idx in (0..new_len).rev() {
             let idx = old_idx * (new_len + 1) + new_idx;
@@ -1162,6 +1291,10 @@ fn collect_inserted_fields<'a>(
         &mut spoke,
         sources,
     );
+    if lcs.capacity() > MAX_RETAINED_LCS_CAPACITY {
+        lcs.clear();
+        lcs.shrink_to(MAX_RETAINED_LCS_CAPACITY);
+    }
 
     spoke
 }
@@ -1274,7 +1407,10 @@ fn is_word_char(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffState, collect_auto_read_diff, collect_inserted_fields, field_replacement};
+    use super::{
+        DiffState, MAX_LCS_CELLS, MAX_RETAINED_LCS_CAPACITY, collect_auto_read_diff,
+        collect_inserted_fields, field_replacement, source_range,
+    };
 
     #[test]
     fn multiline_diff_preserves_each_source_line_boundary_once() {
@@ -1348,5 +1484,244 @@ mod tests {
             &mut Vec::new(),
         ));
         assert_eq!(output, "new");
+    }
+
+    #[test]
+    fn single_line_multi_word_edit_in_large_document_scopes_lcs_and_preserves_sources() {
+        use std::fmt::Write;
+
+        let mut old_text = String::new();
+        let mut new_text = String::new();
+        for line in 0..3_000usize {
+            if line == 1_500 {
+                old_text.push_str("line 1500 left old_one middle old_two right\n");
+                new_text.push_str("line 1500 left new_alpha middle new_beta right\n");
+            } else {
+                writeln!(&mut old_text, "line {line:04} col_a col_b col_c col_d").unwrap();
+                writeln!(&mut new_text, "line {line:04} col_a col_b col_c col_d").unwrap();
+            }
+        }
+
+        let mut output = String::new();
+        let mut graphemes = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+
+        let state = collect_auto_read_diff(
+            &old_text,
+            &new_text,
+            &mut output,
+            &mut graphemes,
+            &mut lcs,
+            &mut sources,
+        );
+
+        assert_eq!(state, DiffState::Multi);
+        assert_eq!(output, "new_alpha new_beta");
+        assert!(
+            lcs.capacity() <= 128,
+            "LCS buffer should stay scoped to the single changed line, got capacity {}",
+            lcs.capacity()
+        );
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].0, 0);
+        assert_eq!(sources[0].1, "new_alpha");
+        assert_eq!(sources[1].0, 10);
+        assert_eq!(sources[1].1, "new_beta");
+        for &(_, slice) in &sources {
+            let range = source_range(&new_text, slice).expect("source slice within new_text");
+            assert_eq!(&new_text[range], slice);
+        }
+    }
+
+    #[test]
+    fn nonadjacent_single_deletion_and_insertion_stays_multi_without_line_cross_diff() {
+        let mut output = String::new();
+        let mut graphemes = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+
+        let state = collect_auto_read_diff(
+            "row-a\nrow-b\nrow-c\n",
+            "row-b\nrow-c\nrow-d\n",
+            &mut output,
+            &mut graphemes,
+            &mut lcs,
+            &mut sources,
+        );
+        assert_eq!(state, DiffState::Multi);
+        assert_eq!(output, "row-d\n");
+        assert_eq!(sources, vec![(0, "row-d\n")]);
+
+        let state = collect_auto_read_diff(
+            "entry\na\nb\n",
+            "a\nb\nentry\n",
+            &mut output,
+            &mut graphemes,
+            &mut lcs,
+            &mut sources,
+        );
+        assert_eq!(state, DiffState::Multi);
+        assert_eq!(output, "entry\n");
+    }
+
+    #[test]
+    fn extreme_single_line_shrinks_retained_lcs_buffer() {
+        use std::fmt::Write;
+
+        let mut old_line = String::new();
+        let mut new_line = String::new();
+        for idx in 0..350usize {
+            write!(&mut old_line, "w{idx:03} ").unwrap();
+            if idx == 10 {
+                new_line.push_str("z010 ");
+            } else if idx == 300 {
+                new_line.push_str("z300 ");
+            } else {
+                write!(&mut new_line, "w{idx:03} ").unwrap();
+            }
+        }
+        old_line.push('\n');
+        new_line.push('\n');
+
+        let mut output = String::new();
+        let mut graphemes = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+
+        let state = collect_auto_read_diff(
+            &old_line,
+            &new_line,
+            &mut output,
+            &mut graphemes,
+            &mut lcs,
+            &mut sources,
+        );
+
+        assert_eq!(state, DiffState::Multi);
+        assert_eq!(output, "z010 z300");
+        assert!(
+            lcs.capacity() <= MAX_RETAINED_LCS_CAPACITY && lcs.capacity() > 0,
+            "retained LCS capacity {} outside expected shrunk bounds (0..={MAX_RETAINED_LCS_CAPACITY})",
+            lcs.capacity()
+        );
+    }
+
+    #[test]
+    fn inserted_fields_preserve_left_to_right_duplicate_token_alignment_and_final_source() {
+        let new_text = "lead alpha beta tail beta";
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(collect_inserted_fields(
+            "alpha beta",
+            new_text,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert_eq!(output, "lead tail beta");
+        assert_eq!(sources, vec![(0, "lead"), (5, "tail"), (10, "beta")]);
+        assert_eq!(
+            source_range(new_text, sources[2].1),
+            Some(new_text.len() - 4..new_text.len())
+        );
+    }
+
+    #[test]
+    fn oversized_identical_fields_with_whitespace_only_change_returns_false() {
+        use std::fmt::Write;
+
+        let word_count = 2_100usize;
+        assert!((word_count + 1) * (word_count + 1) > MAX_LCS_CELLS);
+        let mut old_line = String::new();
+        let mut new_line = String::new();
+        for idx in 0..word_count {
+            write!(&mut old_line, "t{idx:04} ").unwrap();
+            write!(&mut new_line, "t{idx:04}  ").unwrap();
+        }
+
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(!collect_inserted_fields(
+            &old_line,
+            &new_line,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert!(output.is_empty());
+        assert!(sources.is_empty());
+        assert_eq!(lcs.capacity(), 0);
+    }
+
+    #[test]
+    fn oversized_row_single_changed_field_speaks_only_changed_field_without_hitting_cap() {
+        use std::fmt::Write;
+
+        let word_count = 2_100usize;
+        assert!((word_count + 1) * (word_count + 1) > MAX_LCS_CELLS);
+        let mut old_line = String::new();
+        let mut new_line = String::new();
+        for idx in 0..word_count {
+            write!(&mut old_line, "t{idx:04} ").unwrap();
+            if idx == 100 {
+                new_line.push_str("u0100 ");
+            } else {
+                write!(&mut new_line, "t{idx:04} ").unwrap();
+            }
+        }
+        old_line.push('\n');
+        new_line.push('\n');
+
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(collect_inserted_fields(
+            &old_line,
+            &new_line,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert_eq!(output, "u0100");
+        assert!(lcs.capacity() <= 16);
+        assert_eq!(sources, vec![(0, "u0100")]);
+        let range = source_range(&new_line, sources[0].1).expect("source slice within new_line");
+        assert_eq!(&new_line[range], "u0100");
+    }
+
+    #[test]
+    fn oversized_distinct_single_line_avoids_quadratic_lcs_allocation_and_preserves_sources() {
+        use std::fmt::Write;
+
+        let word_count = 2_100usize;
+        assert!((word_count + 1) * (word_count + 1) > MAX_LCS_CELLS);
+        let mut old_line = String::new();
+        let mut new_line = String::new();
+        for idx in 0..word_count {
+            write!(&mut old_line, "t{idx:04} ").unwrap();
+            write!(&mut new_line, "u{idx:04} ").unwrap();
+        }
+        old_line.push('\n');
+        new_line.push('\n');
+
+        let mut output = String::new();
+        let mut lcs = Vec::new();
+        let mut sources = Vec::new();
+        assert!(collect_inserted_fields(
+            &old_line,
+            &new_line,
+            &mut output,
+            &mut lcs,
+            &mut sources,
+        ));
+        assert!(output.contains("u0100"));
+        assert!(lcs.capacity() <= MAX_RETAINED_LCS_CAPACITY);
+        for &(_, slice) in &sources {
+            let range = source_range(&new_line, slice).expect("source slice within new_line");
+            assert_eq!(&new_line[range], slice);
+        }
     }
 }
