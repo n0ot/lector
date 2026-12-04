@@ -387,7 +387,8 @@ pub struct Supervisor {
     pending_volume: Option<f32>,
     desired_voice: Option<String>,
     pending_voice: Option<String>,
-    option_state: OptionState,
+    option_state: Arc<OptionState>,
+    option_state_revision: u64,
     voice_discovery: Option<VoiceDiscovery>,
     pending_speech: VecDeque<PendingSpeech>,
     pending_speech_bytes: usize,
@@ -442,7 +443,8 @@ impl Supervisor {
             pending_volume: None,
             desired_voice: None,
             pending_voice: None,
-            option_state: OptionState::default(),
+            option_state: Arc::new(OptionState::default()),
+            option_state_revision: 0,
             voice_discovery: None,
             pending_speech: VecDeque::new(),
             pending_speech_bytes: 0,
@@ -596,8 +598,18 @@ impl Supervisor {
         self.active.replace(process)
     }
 
+    fn set_option_state(&mut self, state: OptionState) {
+        self.option_state = Arc::new(state);
+        self.option_state_revision = self.option_state_revision.wrapping_add(1);
+    }
+
+    fn update_option_state(&mut self, update: impl FnOnce(&mut OptionState)) {
+        update(Arc::make_mut(&mut self.option_state));
+        self.option_state_revision = self.option_state_revision.wrapping_add(1);
+    }
+
     fn clear_active(&mut self) -> Option<ManagedProcess> {
-        self.option_state = OptionState::default();
+        self.set_option_state(OptionState::default());
         self.voice_discovery = None;
         let old = self.active.take();
         self.publish_reader_state();
@@ -634,7 +646,7 @@ impl Supervisor {
 
     fn refresh_option_state(&mut self) {
         let Some(process) = self.active.as_mut() else {
-            self.option_state = OptionState::default();
+            self.set_option_state(OptionState::default());
             return;
         };
         let legacy = process.host.has_legacy_queue();
@@ -701,7 +713,7 @@ impl Supervisor {
                 after: (self.now)() + VOICE_DISCOVERY_QUIET,
                 current: capabilities.voices.current,
             });
-        self.option_state = state;
+        self.set_option_state(state);
         self.publish_reader_state();
     }
 
@@ -713,17 +725,19 @@ impl Supervisor {
         if (self.now)() < discovery.after {
             return Ok(());
         }
-        let list = std::mem::take(&mut self.option_state.voice_list_pending);
+        let list = self.option_state.voice_list_pending;
         if !list || !discovery.current {
             self.voice_discovery = None;
         }
         if list {
-            self.option_state.voices =
-                Some(self.call_host("list voices", |host| host.list_voices())?);
+            self.update_option_state(|state| state.voice_list_pending = false);
+            let voices = self.call_host("list voices", |host| host.list_voices())?;
+            self.update_option_state(|state| state.voices = Some(Arc::from(voices)));
         } else {
-            self.option_state.voice = self
+            let voice = self
                 .call_host("read current voice", |host| host.current_voice())?
                 .voice;
+            self.update_option_state(|state| state.voice = voice);
         }
         Ok(())
     }
@@ -894,7 +908,7 @@ impl Supervisor {
             Ok(())
         })?;
         self.effective_rate = Some(actual);
-        self.option_state.rate = Some(actual);
+        self.update_option_state(|state| state.rate = Some(actual));
         Ok(Some(actual))
     }
 
@@ -1213,7 +1227,15 @@ impl Driver for Supervisor {
     }
 
     fn option_state(&self) -> OptionState {
-        self.option_state.clone()
+        (*self.option_state).clone()
+    }
+
+    fn option_state_snapshot(&self) -> Arc<OptionState> {
+        Arc::clone(&self.option_state)
+    }
+
+    fn option_state_revision(&self) -> Option<u64> {
+        Some(self.option_state_revision)
     }
 
     fn set_pitch_option(&mut self, pitch: f32) -> DriverResult<SetOptionOutcome> {
@@ -1237,7 +1259,7 @@ impl Driver for Supervisor {
             Ok(())
         })?;
         self.desired_pitch = Some(actual);
-        self.option_state.pitch = Some(actual);
+        self.update_option_state(|state| state.pitch = Some(actual));
         Ok(SetOptionOutcome::Accepted)
     }
 
@@ -1262,7 +1284,7 @@ impl Driver for Supervisor {
             Ok(())
         })?;
         self.desired_volume = Some(actual);
-        self.option_state.volume = Some(actual);
+        self.update_option_state(|state| state.volume = Some(actual));
         Ok(SetOptionOutcome::Accepted)
     }
 
@@ -1293,7 +1315,7 @@ impl Driver for Supervisor {
         })?;
         self.desired_voice = Some(voice_id.to_owned());
         if self.option_state.voice_status == CapabilityStatus::Supported {
-            self.option_state.voice = selected;
+            self.update_option_state(|state| state.voice = selected);
         }
         Ok(SetOptionOutcome::Accepted)
     }
@@ -2136,7 +2158,10 @@ mod tests {
         harness.supervisor.start().unwrap();
         harness.advance(VOICE_DISCOVERY_QUIET);
         harness.supervisor.poll().unwrap();
-        assert_eq!(harness.supervisor.option_state().voices, Some(Vec::new()));
+        assert_eq!(
+            harness.supervisor.option_state().voices.as_deref(),
+            Some(&[][..])
+        );
         assert!(!first.lock().unwrap().calls.contains(&Call::GetVoice));
 
         let second = fake_state();
@@ -2697,5 +2722,136 @@ mod tests {
         harness.supervisor.start().unwrap();
         assert_eq!(harness.specs.lock().unwrap().as_slice(), [spec]);
         assert!(harness.supervisor.handle().take_events().is_empty());
+    }
+
+    #[test]
+    fn idle_polls_do_not_advance_option_state_revision_or_clone_voice_lists() {
+        let mut harness = Harness::new();
+        let active = fake_state();
+        let voice_a = VoiceInfo {
+            id: "voice-a".to_owned(),
+            name: "Voice A".to_owned(),
+            language: "en-US".to_owned(),
+            gender: None,
+            extensions: BTreeMap::new(),
+        };
+        let voice_b = VoiceInfo {
+            id: "voice-b".to_owned(),
+            name: "Voice B".to_owned(),
+            language: "en-GB".to_owned(),
+            gender: None,
+            extensions: BTreeMap::new(),
+        };
+        {
+            let mut state = active.lock().unwrap();
+            state.legacy = false;
+            state.capabilities.settings.rate = SettingSupport::ReadWrite;
+            state.capabilities.settings.pitch = SettingSupport::ReadWrite;
+            state.capabilities.settings.volume = SettingSupport::ReadWrite;
+            state.capabilities.voices.list = true;
+            state.capabilities.voices.current = true;
+            state.capabilities.voices.select = true;
+            state.rate = 55.0;
+            state.pitch = 1.0;
+            state.volume = 0.8;
+            state.voices = vec![voice_a.clone(), voice_b];
+            state.current_voice = Some(voice_a);
+        }
+        harness.push_driver(active);
+
+        let rev0 = harness.supervisor.option_state_revision();
+        let snap0 = harness.supervisor.option_state_snapshot();
+        assert_eq!(rev0, Some(0));
+
+        harness.supervisor.start().unwrap();
+        let rev1 = harness.supervisor.option_state_revision();
+        let snap1 = harness.supervisor.option_state_snapshot();
+        assert!(rev1 > rev0);
+        assert!(!Arc::ptr_eq(&snap0, &snap1));
+        assert!(snap1.voice_list_pending);
+
+        for _ in 0..10 {
+            harness.supervisor.poll().unwrap();
+            assert_eq!(harness.supervisor.option_state_revision(), rev1);
+            assert!(Arc::ptr_eq(
+                &harness.supervisor.option_state_snapshot(),
+                &snap1
+            ));
+        }
+
+        harness.advance(VOICE_DISCOVERY_QUIET);
+        harness.supervisor.poll().unwrap();
+        let rev2 = harness.supervisor.option_state_revision();
+        let snap2 = harness.supervisor.option_state_snapshot();
+        assert!(rev2 > rev1);
+        let voices_arc = snap2.voices.as_ref().expect("voice list discovered");
+        assert_eq!(voices_arc.len(), 2);
+
+        harness.supervisor.poll().unwrap();
+        let rev3 = harness.supervisor.option_state_revision();
+        let snap3 = harness.supervisor.option_state_snapshot();
+        assert!(rev3 > rev2);
+        assert_eq!(
+            snap3.voice.as_ref().map(|voice| voice.id.as_str()),
+            Some("voice-a")
+        );
+        assert!(Arc::ptr_eq(
+            voices_arc,
+            snap3.voices.as_ref().expect("voice list retained")
+        ));
+
+        for _ in 0..10 {
+            harness.supervisor.poll().unwrap();
+            assert_eq!(harness.supervisor.option_state_revision(), rev3);
+            assert!(Arc::ptr_eq(
+                &harness.supervisor.option_state_snapshot(),
+                &snap3
+            ));
+        }
+
+        harness.supervisor.set_rate(72.0).unwrap();
+        let rev4 = harness.supervisor.option_state_revision();
+        let snap4 = harness.supervisor.option_state_snapshot();
+        assert!(rev4 > rev3);
+        assert_eq!(snap4.rate, Some(72.0));
+        assert!(Arc::ptr_eq(
+            voices_arc,
+            snap4.voices.as_ref().expect("voice list shared")
+        ));
+
+        assert_eq!(
+            harness.supervisor.set_pitch_option(0.75).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        assert_eq!(
+            harness.supervisor.set_volume_option(0.6).unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        assert_eq!(
+            harness.supervisor.set_voice_option("voice-b").unwrap(),
+            SetOptionOutcome::Accepted
+        );
+        let rev5 = harness.supervisor.option_state_revision();
+        let snap5 = harness.supervisor.option_state_snapshot();
+        assert!(rev5 > rev4);
+        assert_eq!(snap5.pitch, Some(0.75));
+        assert_eq!(snap5.volume, Some(0.6));
+        assert_eq!(
+            snap5.voice.as_ref().map(|voice| voice.id.as_str()),
+            Some("voice-b")
+        );
+        assert!(Arc::ptr_eq(
+            voices_arc,
+            snap5.voices.as_ref().expect("voice list still shared")
+        ));
+
+        for _ in 0..10 {
+            harness.supervisor.poll().unwrap();
+            assert_eq!(harness.supervisor.option_state_revision(), rev5);
+            assert!(Arc::ptr_eq(
+                &harness.supervisor.option_state_snapshot(),
+                &snap5
+            ));
+        }
     }
 }

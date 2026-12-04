@@ -802,7 +802,7 @@ mod tests {
                 voice_status: CapabilityStatus::Supported,
                 voice_selection_status: CapabilityStatus::Supported,
                 voice_list_pending: false,
-                voices: Some(vec![current, voice("voice-b", "Voice B")]),
+                voices: Some(vec![current, voice("voice-b", "Voice B")].into()),
             },
             rates: Rc::clone(&rates),
             pitches: Rc::clone(&pitches),

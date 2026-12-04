@@ -976,13 +976,16 @@ mod tests {
             speaks,
             options: OptionState {
                 voice_selection_status: CapabilityStatus::Supported,
-                voices: Some(vec![VoiceInfo {
-                    id: "available-voice".to_owned(),
-                    name: "Available voice".to_owned(),
-                    language: "en-US".to_owned(),
-                    gender: None,
-                    extensions: BTreeMap::new(),
-                }]),
+                voices: Some(
+                    vec![VoiceInfo {
+                        id: "available-voice".to_owned(),
+                        name: "Available voice".to_owned(),
+                        language: "en-US".to_owned(),
+                        gender: None,
+                        extensions: BTreeMap::new(),
+                    }]
+                    .into(),
+                ),
                 ..OptionState::default()
             },
         };
