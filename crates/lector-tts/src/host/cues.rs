@@ -1123,6 +1123,7 @@ mod imp {
 
     #[allow(clippy::unused_self)]
     impl Coordinator {
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn new(
             tts: &Tts,
             sound_cues: bool,
@@ -1222,6 +1223,7 @@ mod imp {
             None
         }
 
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn fallback_to_spoken_labels(
             tts: &Tts,
             text: &str,
@@ -1255,6 +1257,7 @@ mod imp {
 
         pub(super) fn finish_batch_events(&mut self) {}
 
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn complete_utterance(
             &mut self,
             tts: &Tts,
@@ -1302,6 +1305,7 @@ mod imp {
 
     #[allow(clippy::unused_self)]
     impl Coordinator {
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn new(
             tts: &Tts,
             sound_cues: bool,
@@ -1341,6 +1345,7 @@ mod imp {
             false
         }
 
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn start_speech(
             &mut self,
             tts: &Tts,
@@ -1372,6 +1377,7 @@ mod imp {
             None
         }
 
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn fallback_to_spoken_labels(
             tts: &Tts,
             text: &str,
@@ -1405,6 +1411,7 @@ mod imp {
 
         pub(super) fn finish_batch_events(&mut self) {}
 
+        #[allow(clippy::unnecessary_wraps)]
         pub(super) fn complete_utterance(
             &mut self,
             tts: &Tts,
