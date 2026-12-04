@@ -81,7 +81,7 @@ impl App {
     }
 
     pub(super) fn active_paste_confirmation(&mut self) -> Option<ViewId> {
-        let popup = self.pending_paste.as_ref()?.popup;
+        let popup = self.input.pending_paste.as_ref()?.popup;
         (self.view_stack.logical_active_view_id() == popup).then_some(popup)
     }
 
@@ -132,7 +132,7 @@ impl App {
                 term_out,
             )?;
             let popup = self.view_stack.logical_active_view_id();
-            self.pending_paste = Some(PendingPaste {
+            self.input.pending_paste = Some(PendingPaste {
                 popup,
                 target,
                 contents,
@@ -156,7 +156,7 @@ impl App {
             KeyCode::Esc => false,
             KeyCode::Enter
                 if sr.terminal_focused()
-                    && !self.pending_view_announcement
+                    && !self.presentation.pending_view_announcement
                     && self.accessibility_announcement_ready() =>
             {
                 true
@@ -164,6 +164,7 @@ impl App {
             _ => return Ok(()),
         };
         let paste = self
+            .input
             .pending_paste
             .take()
             .expect("paste confirmation was active");

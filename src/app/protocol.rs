@@ -20,21 +20,57 @@ pub(super) enum ModifyOtherKeysStatus {
     Raw(usize),
 }
 
+#[cfg(test)]
 pub(super) fn osc_status(input: &[u8]) -> SequenceStatus<usize> {
+    let mut cursor = 0;
+    #[cfg(test)]
+    let mut steps = 0;
+    osc_status_from(
+        input,
+        &mut cursor,
+        #[cfg(test)]
+        &mut steps,
+    )
+}
+
+pub(super) fn osc_status_from(
+    input: &[u8],
+    scan_cursor: &mut usize,
+    #[cfg(test)] scan_steps: &mut usize,
+) -> SequenceStatus<usize> {
     if input.len() < 2 || input[0] != b'\x1B' || input[1] != OSC_START {
+        *scan_cursor = 0;
         return SequenceStatus::None;
     }
 
-    let mut index = 2;
+    let mut index = (*scan_cursor).max(2);
     while index < input.len() {
+        #[cfg(test)]
+        {
+            *scan_steps = scan_steps.saturating_add(1);
+        }
         match input[index] {
-            0x07 => return SequenceStatus::Complete(index + 1),
-            0x1B if input.get(index + 1) == Some(&ST_ESCAPE) => {
-                return SequenceStatus::Complete(index + 2);
+            0x07 => {
+                *scan_cursor = 0;
+                return SequenceStatus::Complete(index + 1);
             }
+            0x1B => match input.get(index + 1) {
+                Some(&ST_ESCAPE) => {
+                    *scan_cursor = 0;
+                    return SequenceStatus::Complete(index + 2);
+                }
+                Some(_) => index += 1,
+                None => {
+                    // Preserve `index` so the next incoming byte resolves
+                    // whether this trailing ESC starts ST (`ESC \`).
+                    *scan_cursor = index;
+                    return SequenceStatus::Incomplete;
+                }
+            },
             _ => index += 1,
         }
     }
+    *scan_cursor = index.min(input.len());
     SequenceStatus::Incomplete
 }
 

@@ -710,6 +710,19 @@ impl TmuxCoordinator {
             .remove(&(connection_id, window_id));
     }
 
+    pub(super) fn confirm_presented_pane(
+        &mut self,
+        view_stack: &mut views::ViewStack,
+        pane: Option<TmuxPaneIdentity>,
+    ) {
+        let previous = std::mem::replace(&mut self.last_presented_pane, pane);
+        if let Some(pane) = pane.filter(|pane| Some(*pane) != previous)
+            && let Some(view) = view_stack.tmux_connection_mut(pane.connection_id)
+        {
+            view.acknowledge_pending(pane);
+        }
+    }
+
     pub(super) fn prune_bells_for_topology(&mut self, connection_id: u64, topology: &TmuxTopology) {
         self.recent_bells.retain(|(source_connection, pane_id), _| {
             *source_connection != connection_id || topology.pane(*pane_id).is_some()
