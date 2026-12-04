@@ -690,7 +690,14 @@ fn visible_content_predicate_matches_trimmed_contents_without_allocating_a_scree
 #[test]
 fn legacy_parser_types_are_absent_from_production() {
     let consumers = [
-        include_str!("../src/view.rs"),
+        include_str!("../src/view/mod.rs"),
+        include_str!("../src/view/accessibility.rs"),
+        include_str!("../src/view/history.rs"),
+        include_str!("../src/view/journal.rs"),
+        include_str!("../src/view/presentation.rs"),
+        include_str!("../src/view/review_cursor.rs"),
+        include_str!("../src/view/semantic.rs"),
+        include_str!("../src/view/text_cache.rs"),
         include_str!("../src/ext/mod.rs"),
         include_str!("../src/attributes.rs"),
         include_str!("../src/screen_reader/auto_read.rs"),

@@ -277,11 +277,25 @@ fn ghostty_is_the_only_production_terminal_engine() {
     assert!(!manifest.lines().any(|line| line.starts_with("vte =")));
 
     let terminal = include_str!("../src/terminal.rs");
-    let view = include_str!("../src/view.rs");
+    let view = include_str!("../src/view/mod.rs");
+    let view_sources = [
+        view,
+        include_str!("../src/view/accessibility.rs"),
+        include_str!("../src/view/history.rs"),
+        include_str!("../src/view/journal.rs"),
+        include_str!("../src/view/presentation.rs"),
+        include_str!("../src/view/review_cursor.rs"),
+        include_str!("../src/view/semantic.rs"),
+        include_str!("../src/view/text_cache.rs"),
+    ];
     assert!(!terminal.contains("Vt100Engine"));
     assert!(!terminal.contains("vt100::"));
     assert!(!terminal.contains("compare_ghostty_shadow"));
-    assert!(!view.contains("ghostty_shadow"));
+    assert!(
+        view_sources
+            .iter()
+            .all(|source| !source.contains("ghostty_shadow"))
+    );
     assert!(view.contains("engine: GhosttyEngine"));
 }
 
