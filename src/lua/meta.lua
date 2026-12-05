@@ -1,5 +1,21 @@
 local callbacks = ...
 
+-- LuaJIT 2.1 builds without 5.2 compat ignore __pairs in stock pairs(), so
+-- wrap global pairs() while leaving next() raw for proxy tables.
+local orig_pairs = pairs
+local function pairs_with_metamethod(...)
+    if select("#", ...) == 0 then
+        return orig_pairs()
+    end
+    local value = ...
+    local metamethod = callbacks.get_pairs_metamethod(value)
+    if metamethod ~= nil then
+        return metamethod(value)
+    end
+    return orig_pairs(...)
+end
+pairs = pairs_with_metamethod
+
 local function set_symbol(symbol, replacement_def)
     if type(symbol) ~= "string" then
         error("symbol name must be a string", 2)
@@ -43,6 +59,9 @@ local tbl_lector_symbols_mt = {
     end,
     __newindex = function(_, k, v)
         return set_symbol(k, v)
+    end,
+    __pairs = function(_)
+        return orig_pairs(callbacks.get_symbols_snapshot())
     end,
 }
 local tbl_lector_symbols = setmetatable({}, tbl_lector_symbols_mt)
@@ -359,8 +378,16 @@ local tbl_lector_mt = {
             if type(v) ~= "table" then
                 error("lector.symbols must be assigned a table", 2)
             end
+            if v == tbl_lector_symbols then
+                return
+            end
 
-            for symbol, replacement_def in pairs(v) do
+            local entries = v
+            if callbacks.get_pairs_metamethod(v) ~= nil then
+                entries = {}
+            end
+
+            for symbol, replacement_def in pairs_with_metamethod(v) do
                 if type(symbol) ~= "string" then
                     error("lector.symbols table keys must be strings. Found key of type: " .. type(symbol), 2)
                 end
@@ -369,9 +396,12 @@ local tbl_lector_mt = {
                         "lector.symbols table values must be tables of format {replacement, level, include_original, repeat}. Error at key: '" ..
                         tostring(symbol) .. "'", 2)
                 end
+                if entries ~= v then
+                    entries[symbol] = replacement_def
+                end
             end
 
-            callbacks.replace_symbols(v)
+            callbacks.replace_symbols(entries)
         elseif k == "bindings" then
             error("assign individual bindings via lector.bindings[key] = value", 2)
         elseif k == "hooks" then

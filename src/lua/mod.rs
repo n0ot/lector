@@ -1701,4 +1701,345 @@ mod tests {
 
         assert!(reader.speech().symbol("!").is_none());
     }
+
+    #[test]
+    fn symbols_self_assignment_preserves_active_symbols_across_lifecycle() {
+        let mut reader = screen_reader();
+        let default_count = reader.speech().symbols().count();
+        assert!(default_count > 0);
+        let lua = super::install_configuration_context(&mut reader).unwrap();
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r#"
+                    local function count_symbols()
+                        local n = 0
+                        for _ in pairs(lector.symbols) do
+                            n = n + 1
+                        end
+                        return n
+                    end
+
+                    -- Preserve startup defaults on self-assignment.
+                    assert(lector.symbols["!"][1] == "bang")
+                    local before_count = count_symbols()
+                    assert(before_count > 0)
+                    lector.symbols = lector.symbols
+                    assert(next(lector.symbols) == nil)
+                    assert(count_symbols() == before_count)
+                    assert(lector.symbols["!"][1] == "bang")
+                    assert(lector.symbols["."][1] == "dot")
+
+                    -- Preserve single-key edits and removals across alias self-assignment.
+                    lector.symbols["!"] = { "custom_bang", "some", "before", false }
+                    lector.symbols["?"] = nil
+                    assert(lector.symbols["sym_a"] == nil)
+                    lector.symbols["sym_a"] = { "alpha", "all", "never", false }
+
+                    local alias = lector.symbols
+                    lector.symbols = alias
+                    assert(next(lector.symbols) == nil)
+                    assert(count_symbols() == before_count)
+                    assert(lector.symbols["!"][1] == "custom_bang")
+                    assert(lector.symbols["!"][2] == "some")
+                    assert(lector.symbols["!"][3] == "before")
+                    assert(lector.symbols["!"][4] == false)
+                    assert(lector.symbols["?"] == nil)
+                    assert(lector.symbols["sym_a"][1] == "alpha")
+                "#,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert_eq!(reader.speech().symbols().count(), default_count);
+        assert_eq!(
+            reader.speech().symbol("!").unwrap().replacement,
+            "custom_bang"
+        );
+        assert!(reader.speech().symbol("?").is_none());
+        assert_eq!(
+            reader.speech().symbol("sym_a").unwrap().replacement,
+            "alpha"
+        );
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r#"
+                    -- Proxy __newindex still works after self-assignment.
+                    lector.symbols["sym_a"] = nil
+                    assert(lector.symbols["sym_a"] == nil)
+
+                    -- Preserve bulk-assigned symbols on self-assignment.
+                    lector.symbols = {
+                        ["!"] = { "bang", "all", "never", false },
+                        ["?"] = { "query", "most", "after", true },
+                    }
+                    lector.symbols = lector.symbols
+                    assert(next(lector.symbols) == nil)
+                    assert(lector.symbols["!"][1] == "bang")
+                    assert(lector.symbols["?"][1] == "query")
+
+                    -- Preserve empty symbol map on self-assignment.
+                    lector.symbols = {}
+                    lector.symbols = lector.symbols
+                    local n = 0
+                    for _ in pairs(lector.symbols) do
+                        n = n + 1
+                    end
+                    assert(n == 0)
+                "#,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert_eq!(reader.speech().symbols().count(), 0);
+    }
+
+    #[test]
+    fn symbols_pairs_enumerates_defaults_single_updates_and_bulk_replacements() {
+        let mut reader = screen_reader();
+        let default_count = reader.speech().symbols().count();
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        let observed_default_count: usize = super::enter(&lua, &mut reader, || {
+            lua.load(
+                r#"
+                    local seen = {}
+                    local count = 0
+                    for k, v in pairs(lector.symbols) do
+                        assert(type(k) == "string")
+                        assert(type(v) == "table" and #v == 4)
+                        assert(seen[k] == nil)
+                        seen[k] = v
+                        count = count + 1
+                    end
+                    assert(next(lector.symbols) == nil)
+                    assert(seen["!"][1] == "bang")
+                    assert(seen["."][1] == "dot")
+
+                    -- Mutating yielded table or lector.symbols during iteration does not corrupt it.
+                    local visited = 0
+                    for k, v in pairs(lector.symbols) do
+                        visited = visited + 1
+                        v[1] = "mutated_snapshot_only"
+                        if k == "?" then
+                            lector.symbols["?"] = nil
+                        elseif k == "!" then
+                            lector.symbols["!"] = { "exclaim", "some", "after", true }
+                        end
+                    end
+                    assert(visited == count)
+                    assert(lector.symbols["?"] == nil)
+                    assert(lector.symbols["!"][1] == "exclaim")
+                    assert(lector.symbols["sym_b"] == nil)
+                    lector.symbols["sym_b"] = { "beta", "all", "never", false }
+
+                    local updated = {}
+                    local updated_count = 0
+                    for k, v in pairs(lector.symbols) do
+                        updated[k] = v
+                        updated_count = updated_count + 1
+                    end
+                    assert(updated_count == count)
+                    assert(updated["?"] == nil)
+                    assert(updated["!"][1] == "exclaim")
+                    assert(updated["!"][2] == "some")
+                    assert(updated["!"][3] == "after")
+                    assert(updated["!"][4] == true)
+                    assert(updated["sym_b"][1] == "beta")
+
+                    return count
+                "#,
+            )
+            .eval()
+        })
+        .unwrap();
+        assert_eq!(observed_default_count, default_count);
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r##"
+                    lector.symbols = {
+                        ["!"] = { "bang", "all", "never", false },
+                        ["?"] = { "query", "most", "before", true },
+                    }
+                    assert(next(lector.symbols) == nil)
+
+                    local bulk = {}
+                    for k, v in pairs(lector.symbols) do
+                        bulk[k] = v
+                    end
+                    assert(bulk["!"][1] == "bang")
+                    assert(bulk["?"][1] == "query")
+                    assert(bulk["."] == nil)
+
+                    -- Round-trip copy via pairs and single-key update/removal stay synced.
+                    bulk["#"] = { "hash", "character", "never", false }
+                    lector.symbols = bulk
+                    lector.symbols["?"] = nil
+
+                    local after = {}
+                    local n = 0
+                    for k, v in pairs(lector.symbols) do
+                        after[k] = v
+                        n = n + 1
+                    end
+                    assert(n == 2)
+                    assert(after["!"][1] == "bang")
+                    assert(after["#"][1] == "hash")
+                    assert(after["?"] == nil)
+                    assert(next(lector.symbols) == nil)
+
+                    -- Assigning a valid custom __pairs proxy populates matching symbols.
+                    local custom_proxy = setmetatable({}, {
+                        __pairs = function()
+                            return next, {
+                                ["!"] = { "bang", "all", "never", false },
+                                ["#"] = { "pound", "all", "never", false },
+                            }, nil
+                        end,
+                    })
+                    lector.symbols = custom_proxy
+                    assert(lector.symbols["!"][1] == "bang")
+                    assert(lector.symbols["#"][1] == "pound")
+                    assert(next(lector.symbols) == nil)
+                "##,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert_eq!(reader.speech().symbols().count(), 2);
+        assert_eq!(reader.speech().symbol("!").unwrap().replacement, "bang");
+        assert_eq!(reader.speech().symbol("#").unwrap().replacement, "pound");
+        assert!(reader.speech().symbol("?").is_none());
+    }
+
+    #[test]
+    fn symbols_invalid_assignment_preserves_enumeration_without_partial_mutation() {
+        let mut reader = screen_reader();
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r##"
+                    lector.symbols = {
+                        ["!"] = { "bang", "all", "never", false },
+                        ["?"] = { "query", "most", "before", true },
+                    }
+
+                    local custom_invalid_proxy = setmetatable({
+                        ["@"] = { "at", "all", "never", false },
+                    }, {
+                        __pairs = function()
+                            local items = {
+                                { "@", { "at", "all", "never", false } },
+                                { "#", { "hash", "bad-level", "never", false } },
+                            }
+                            local idx = 0
+                            return function()
+                                idx = idx + 1
+                                if items[idx] then
+                                    return items[idx][1], items[idx][2]
+                                end
+                            end
+                        end,
+                    })
+
+                    local invalid = {
+                        "not-a-table",
+                        { [1] = { "one", "all", "never", false } },
+                        { ["@"] = { "at", "all", "never", false }, ["#"] = { nil, "all", "never", false } },
+                        custom_invalid_proxy,
+                    }
+
+                    for _, candidate in ipairs(invalid) do
+                        assert(not pcall(function() lector.symbols = candidate end))
+                        local seen = {}
+                        local count = 0
+                        for k, v in pairs(lector.symbols) do
+                            seen[k] = v
+                            count = count + 1
+                        end
+                        assert(count == 2)
+                        assert(seen["!"][1] == "bang")
+                        assert(seen["?"][1] == "query")
+                        assert(seen["@"] == nil)
+                        assert(seen["#"] == nil)
+                    end
+                "##,
+            )
+            .exec()
+        })
+        .unwrap();
+
+        assert_eq!(reader.speech().symbols().count(), 2);
+        assert_eq!(reader.speech().symbol("!").unwrap().replacement, "bang");
+        assert_eq!(reader.speech().symbol("?").unwrap().replacement, "query");
+    }
+
+    #[test]
+    fn pairs_respects_metamethods_while_preserving_standard_lua_behavior() {
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        lua.load(
+            r#"
+                -- Plain table iteration matches stock Lua pairs().
+                local plain = { a = 1, b = 2 }
+                local sum = 0
+                for _, v in pairs(plain) do
+                    sum = sum + v
+                end
+                assert(sum == 3)
+
+                -- Protected metatable without __pairs still falls back to raw next().
+                local locked_plain = setmetatable({ x = 10 }, { __metatable = "locked" })
+                local lx, lv = pairs(locked_plain)(locked_plain, nil)
+                assert(lx == "x" and lv == 10)
+
+                -- Protected metatable with __pairs still invokes __pairs.
+                local locked_custom = setmetatable({}, {
+                    __metatable = "locked",
+                    __pairs = function()
+                        local done = false
+                        return function()
+                            if not done then
+                                done = true
+                                return "k", "v"
+                            end
+                        end
+                    end,
+                })
+                local out = {}
+                for k, v in pairs(locked_custom) do
+                    out[k] = v
+                end
+                assert(out.k == "v")
+
+                -- Callable table as __pairs works.
+                local callable_mt = setmetatable({}, {
+                    __call = function(_, tbl)
+                        return next, { z = tbl.hidden }, nil
+                    end,
+                })
+                local custom = setmetatable({ hidden = 42 }, { __pairs = callable_mt })
+                local kz, vz = pairs(custom)
+                local key, val = kz(vz, nil)
+                assert(key == "z" and val == 42)
+
+                -- Invalid inputs preserve standard LuaJIT pairs() errors.
+                assert(not pcall(function() pairs() end))
+                assert(not pcall(function() pairs(nil) end))
+                assert(not pcall(function() pairs(123) end))
+                assert(not pcall(function() pairs("abc") end))
+            "#,
+        )
+        .exec()
+        .unwrap();
+    }
 }

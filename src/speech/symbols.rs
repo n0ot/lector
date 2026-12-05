@@ -940,6 +940,10 @@ impl SymbolMap {
     pub fn clear(&mut self) {
         self.0.clear();
     }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &SymbolDesc)> {
+        self.0.iter().map(|(symbol, desc)| (symbol.as_str(), desc))
+    }
 }
 
 /// Describes how a mapped symbol should be replaced
@@ -981,19 +985,21 @@ pub enum Level {
     Character,
 }
 
+impl Level {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Level::None => "none",
+            Level::Some => "some",
+            Level::Most => "most",
+            Level::All => "all",
+            Level::Character => "character",
+        }
+    }
+}
+
 impl std::fmt::Display for Level {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Level::None => "none",
-                Level::Some => "some",
-                Level::Most => "most",
-                Level::All => "all",
-                Level::Character => "character",
-            }
-        )
+        f.write_str(self.as_str())
     }
 }
 
@@ -1019,17 +1025,19 @@ pub enum IncludeOriginal {
     After,
 }
 
+impl IncludeOriginal {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            IncludeOriginal::Never => "never",
+            IncludeOriginal::Before => "before",
+            IncludeOriginal::After => "after",
+        }
+    }
+}
+
 impl std::fmt::Display for IncludeOriginal {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                IncludeOriginal::Never => "never",
-                IncludeOriginal::Before => "before",
-                IncludeOriginal::After => "after",
-            }
-        )
+        f.write_str(self.as_str())
     }
 }
 

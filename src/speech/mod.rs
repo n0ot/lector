@@ -951,6 +951,10 @@ impl Speech {
         self.symbols_map.get(key)
     }
 
+    pub fn symbols(&self) -> impl Iterator<Item = (&str, &symbols::SymbolDesc)> {
+        self.symbols_map.iter()
+    }
+
     pub fn set_symbol(
         &mut self,
         key: &str,
