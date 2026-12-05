@@ -185,35 +185,19 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
             })
         }
     })?;
-    let get_pairs_metamethod = lua.create_function(|lua, value: Value| match value {
+    let get_pairs_metamethod = lua.create_function(|_, value: Value| match value {
         Value::Table(table) => match table.metatable() {
-            Some(metatable) => metatable.raw_get::<Value>("__pairs"),
-            None => Ok(Value::Nil),
+            Some(metatable) => Ok((metatable.raw_get::<Value>("__pairs")?, false)),
+            None => Ok((Value::Nil, false)),
         },
         Value::UserData(userdata) => match userdata.metatable() {
-            Ok(metatable) => metatable.get::<Value>("__pairs"),
-            Err(Error::UserDataTypeMismatch) => {
-                // LuaJIT `newproxy(true)` creates plain Lua userdata without an
-                // `mlua` type registration; read its real metatable via the Lua C API.
-                // SAFETY: `exec_raw` pushes `userdata` at stack index `-1` and guarantees
-                // at least 3 free stack slots; removing `userdata` leaves exactly one
-                // value (the metatable or `nil`) on the stack.
-                let metatable: Option<Table> = unsafe {
-                    lua.exec_raw(userdata, |state| {
-                        if mlua::ffi::lua_getmetatable(state, -1) == 0 {
-                            mlua::ffi::lua_pushnil(state);
-                        }
-                        mlua::ffi::lua_remove(state, -2);
-                    })?
-                };
-                match metatable {
-                    Some(metatable) => metatable.raw_get::<Value>("__pairs"),
-                    None => Ok(Value::Nil),
-                }
-            }
-            Err(_) => Ok(Value::Nil),
+            Ok(metatable) => Ok((metatable.get::<Value>("__pairs")?, false)),
+            // LuaJIT `newproxy(true)` creates plain Lua userdata without an
+            // `mlua` type registration; let Lua inspect its visible metatable.
+            Err(Error::UserDataTypeMismatch) => Ok((Value::Nil, true)),
+            Err(_) => Ok((Value::Nil, false)),
         },
-        _ => Ok(Value::Nil),
+        _ => Ok((Value::Nil, false)),
     })?;
     let set_hook = lua.create_function({
         let access = access.clone();

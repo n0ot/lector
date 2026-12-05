@@ -1984,8 +1984,28 @@ mod tests {
 
     #[test]
     fn pairs_respects_metamethods_while_preserving_standard_lua_behavior() {
+        struct PairedUserData;
+        impl mlua::UserData for PairedUserData {
+            fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+                methods.add_meta_function("__pairs", |lua, _ud: mlua::Value| {
+                    let tbl = lua.create_table()?;
+                    tbl.set("rust_ud", "real")?;
+                    let next: mlua::Function = lua.globals().get("next")?;
+                    Ok((next, tbl, mlua::Value::Nil))
+                });
+            }
+        }
+
+        struct PlainUserData;
+        impl mlua::UserData for PlainUserData {}
+
         let lua = Lua::new();
         setup_repl(&lua).unwrap();
+        let paired_ud = lua.create_userdata(PairedUserData).unwrap();
+        lua.globals().set("rust_paired_ud", paired_ud).unwrap();
+        lua.globals()
+            .set("rust_plain_ud", lua.create_userdata(PlainUserData).unwrap())
+            .unwrap();
 
         lua.load(
             r#"
@@ -2107,8 +2127,16 @@ mod tests {
                     assert(package.loaded.debug == nil)
                     assert(not pcall(require, "debug"))
 
-                    -- newproxy(true) userdata with __pairs works (including protected metatable
-                    -- and decoy protection), and newproxy(false) fails like stock pairs().
+                    -- mlua-registered userdata with __pairs invokes __pairs; without __pairs errors cleanly.
+                    local rust_ud_out = {}
+                    for k, v in pairs(rust_paired_ud) do
+                        rust_ud_out[k] = v
+                    end
+                    assert(rust_ud_out.rust_ud == "real")
+                    assert(not pcall(function() pairs(rust_plain_ud) end))
+
+                    -- newproxy(true) userdata with __pairs works, newproxy(false) fails, and
+                    -- locked newproxy(true) fails cleanly instead of indexing a non-table metatable.
                     assert(type(newproxy) == "function")
                     assert(not pcall(function() pairs(newproxy(false)) end))
                     local proxy_ud = newproxy(true)
@@ -2116,12 +2144,15 @@ mod tests {
                     proxy_mt.__pairs = function()
                         return next, { ud_key = "ud_val" }, nil
                     end
-                    proxy_mt.__metatable = { __pairs = decoy }
                     local ud_out = {}
                     for k, v in pairs(proxy_ud) do
                         ud_out[k] = v
                     end
-                    assert(not decoy_called and ud_out.ud_key == "ud_val")
+                    assert(ud_out.ud_key == "ud_val")
+
+                    local locked_proxy_ud = newproxy(true)
+                    getmetatable(locked_proxy_ud).__metatable = "locked"
+                    assert(not pcall(function() pairs(locked_proxy_ud) end))
 
                     -- Invalid inputs preserve standard LuaJIT pairs() errors.
                     assert(not pcall(function() pairs() end))

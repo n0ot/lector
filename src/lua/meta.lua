@@ -16,13 +16,21 @@ local function resolve_pairs_metamethod(value)
     if value_type ~= "table" and value_type ~= "userdata" then
         return nil
     end
-    if orig_getmetatable(value) == nil then
+    local visible_mt = orig_getmetatable(value)
+    if visible_mt == nil then
         return nil
     end
     if rawequal(value, tbl_lector_symbols) then
         return rawget(tbl_lector_symbols_mt, "__pairs")
     end
-    return callbacks.get_pairs_metamethod(value)
+    local metamethod, check_visible_ud_mt = callbacks.get_pairs_metamethod(value)
+    if metamethod ~= nil then
+        return metamethod
+    end
+    if check_visible_ud_mt and type(visible_mt) == "table" then
+        return rawget(visible_mt, "__pairs")
+    end
+    return nil
 end
 
 local function pairs_with_metamethod(...)
