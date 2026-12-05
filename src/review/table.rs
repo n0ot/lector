@@ -1328,6 +1328,49 @@ mod tests {
             ),
             "Code"
         );
+
+        let indented_doc = document_crlf(&["  12  34", "  56  78", "12345 ab"]);
+        let indented_table = ReviewTable::detect(&indented_doc, HistoryPosition { row: 0, col: 2 })
+            .expect("indented table with wide left edge in review");
+        assert_eq!(indented_table.dimensions(), (3, 2));
+        assert_eq!(
+            indented_table.text(
+                indented_table
+                    .cell_at(HistoryPosition { row: 2, col: 0 })
+                    .expect("widened row 2 col 0")
+            ),
+            "12345"
+        );
+        assert_eq!(
+            indented_table.text(
+                indented_table
+                    .cell_at(HistoryPosition { row: 2, col: 6 })
+                    .expect("row 2 col 1")
+            ),
+            "ab"
+        );
+
+        let indented_single_doc = document_crlf(&["  12  34", "  560 ab", "12345 cd"]);
+        let indented_single_table =
+            ReviewTable::detect(&indented_single_doc, HistoryPosition { row: 0, col: 2 })
+                .expect("indented single-structural wide edge in review");
+        assert_eq!(indented_single_table.dimensions(), (3, 2));
+        assert_eq!(
+            indented_single_table.text(
+                indented_single_table
+                    .cell_at(HistoryPosition { row: 2, col: 0 })
+                    .expect("widened single row 2 col 0")
+            ),
+            "12345"
+        );
+        assert_eq!(
+            indented_single_table.text(
+                indented_single_table
+                    .cell_at(HistoryPosition { row: 2, col: 6 })
+                    .expect("single row 2 col 1")
+            ),
+            "cd"
+        );
     }
 
     #[test]

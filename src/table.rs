@@ -1278,6 +1278,32 @@ mod tests {
         assert_eq!(at_tail.cell_text(&deep_single, 4, 0), "alpha4");
         assert_eq!(at_tail.cell_text(&deep_single, 4, 1), "400");
         assert!(detect(&deep_single, 5).is_none());
+
+        let indented = view_with_lines(4, 24, &["  12  34", "  56  78", "12345 ab", ""]);
+        let indented_model = detect(&indented, 0).expect("detect indented table with wide edge");
+        assert_eq!(indented_model.top(), 0);
+        assert_eq!(indented_model.bottom(), 2);
+        assert_eq!(indented_model.cell_text(&indented, 0, 0), "12");
+        assert_eq!(indented_model.cell_text(&indented, 2, 0), "12345");
+        assert_eq!(indented_model.cell_text(&indented, 2, 1), "ab");
+
+        let indented_single = view_with_lines(4, 24, &["  12  34", "  560 ab", "12345 cd", ""]);
+        let indented_single_model =
+            detect(&indented_single, 0).expect("detect indented single-structural wide edge");
+        assert_eq!(indented_single_model.top(), 0);
+        assert_eq!(indented_single_model.bottom(), 2);
+        assert_eq!(
+            indented_single_model.cell_text(&indented_single, 0, 0),
+            "12"
+        );
+        assert_eq!(
+            indented_single_model.cell_text(&indented_single, 2, 0),
+            "12345"
+        );
+        assert_eq!(
+            indented_single_model.cell_text(&indented_single, 2, 1),
+            "cd"
+        );
     }
 
     #[test]

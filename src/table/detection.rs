@@ -1005,7 +1005,7 @@ fn detect_fixed_width_from_anchor<S: TableSource + ?Sized>(
         return None;
     }
 
-    let (columns, header_row) = if structural_rows.len() >= 2 {
+    let (mut columns, header_row) = if structural_rows.len() >= 2 {
         // Exclude adjacent non-table lines (such as a single-space command line before
         // CLI table output) from becoming the outer table boundary while inferring columns.
         while top < bottom && !row_is_fixed_width_boundary(cache, top) {
@@ -1138,7 +1138,6 @@ fn detect_fixed_width_from_anchor<S: TableSource + ?Sized>(
         return None;
     }
 
-    let left = columns.first().map_or(0, |col| col.start);
     let rows: Vec<usize> = (top..=bottom)
         .filter(|&row| {
             !cache.get(row).is_separator && row_is_aligned_fixed_width_row(cache, row, &columns)
@@ -1148,6 +1147,16 @@ fn detect_fixed_width_from_anchor<S: TableSource + ?Sized>(
     if data_count == 0 || (header_row.is_none() && data_count < 2) {
         return None;
     }
+
+    if let Some(first_col) = columns.first_mut()
+        && let Some(min_start) = rows
+            .iter()
+            .filter_map(|&row| cache.get(row).first_occupied_col())
+            .min()
+    {
+        first_col.start = first_col.start.min(min_start);
+    }
+    let left = columns.first().map_or(0, |col| col.start);
 
     Some(DetectedTable {
         top,
@@ -2170,6 +2179,27 @@ mod tests {
         assert_eq!(from_bottom.top, 0);
         assert_eq!(from_bottom.bottom, 4);
         assert!(detect_for_source(&long_single_struct, 5).is_none());
+
+        for lines in [
+            vec!["  12  34", "  56  78", "12345 ab", ""],
+            vec!["  12  34", "  560 ab", "12345 cd", ""],
+        ] {
+            let indented = super::super::tests::view_with_lines(4, 24, &lines);
+            let detected = detect_for_source(&indented, 0).expect("detect indented core");
+            assert_eq!(detected.top, 0);
+            assert_eq!(detected.bottom, 2);
+            let DetectedTableKind::FixedWidth {
+                left,
+                columns,
+                rows,
+            } = detected.kind
+            else {
+                panic!("expected fixed-width table");
+            };
+            assert_eq!(left, 0);
+            assert_eq!(columns[0].start, 0);
+            assert_eq!(rows, [0, 1, 2]);
+        }
     }
 
     #[test]
