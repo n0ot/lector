@@ -589,6 +589,8 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     struct CountingSupervisor {
         inner: Supervisor,
         polls: Arc<AtomicUsize>,
+        idle_checks: Arc<AtomicUsize>,
+        last_revision: Arc<AtomicU64>,
     }
 
     impl Driver for CountingSupervisor {
@@ -646,6 +648,7 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
         }
 
         fn next_poll_deadline(&self) -> Option<Instant> {
+            self.idle_checks.fetch_add(1, Ordering::SeqCst);
             self.inner.next_poll_deadline()
         }
 
@@ -670,7 +673,11 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
         }
 
         fn option_state_revision(&self) -> Option<u64> {
-            self.inner.option_state_revision()
+            let revision = self.inner.option_state_revision();
+            if let Some(rev) = revision {
+                self.last_revision.store(rev, Ordering::Release);
+            }
+            revision
         }
 
         fn start(&mut self) -> anyhow::Result<()> {
@@ -691,11 +698,15 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     let supervisor = Supervisor::new(stub.spec);
     let handle = supervisor.handle();
     let polls = Arc::new(AtomicUsize::new(0));
+    let idle_checks = Arc::new(AtomicUsize::new(0));
+    let last_revision = Arc::new(AtomicU64::new(0));
     let shutdown_handle = handle.clone();
     let driver = BoundedAsyncDriver::new_with_shutdown(
         CountingSupervisor {
             inner: supervisor,
             polls: Arc::clone(&polls),
+            idle_checks: Arc::clone(&idle_checks),
+            last_revision: Arc::clone(&last_revision),
         },
         move || shutdown_handle.terminate(),
     )
@@ -703,40 +714,56 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     let mut speech = Speech::new(Box::new(driver));
     speech.start().expect("start stub speech host");
 
-    let wait_for_idle_polls = |polls: &AtomicUsize| -> usize {
+    let wait_for_idle_settle = |polls: &AtomicUsize, idle_checks: &AtomicUsize| -> (usize, usize) {
         let deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            let first = polls.load(Ordering::SeqCst);
+            let first = (
+                polls.load(Ordering::SeqCst),
+                idle_checks.load(Ordering::SeqCst),
+            );
             std::thread::sleep(Duration::from_millis(30));
-            let second = polls.load(Ordering::SeqCst);
-            if first == second {
+            let second = (
+                polls.load(Ordering::SeqCst),
+                idle_checks.load(Ordering::SeqCst),
+            );
+            if first == second && second.1 > 0 {
                 return second;
             }
             assert!(
                 Instant::now() < deadline,
-                "worker polls did not settle to 0 Hz (first={first}, second={second})"
+                "worker did not settle to 0 Hz (first={first:?}, second={second:?})"
             );
         }
     };
 
+    let has_get_voice = |gen_id: u64| {
+        records(&stub.log)
+            .iter()
+            .any(|record| record["generation"] == gen_id && record["method"] == "speech.getVoice")
+    };
+
     let wait_discovery = Instant::now() + Duration::from_secs(2);
-    while speech.voices().is_none() || speech.voice().is_none() {
+    while speech.voices().is_none() || speech.voice().is_none() || !has_get_voice(1) {
         assert!(
             Instant::now() < wait_discovery,
             "voice discovery did not complete on schedule"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    let gen1_revision = last_revision.load(Ordering::Acquire);
     let gen1_pid = read_pid(&pid_file);
 
     // Wait for any single edge-triggered post-`getVoice` drain to settle, then
-    // confirm 0 Hz over a 150 ms idle window.
-    let settled_polls = wait_for_idle_polls(&polls);
+    // confirm 0 Hz (neither `poll()` nor idle loop wakeups) over a 150 ms idle window.
+    let settled = wait_for_idle_settle(&polls, &idle_checks);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(
-        polls.load(Ordering::SeqCst),
-        settled_polls,
-        "idle ProcDriver-backed worker must perform zero periodic polls"
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        settled,
+        "idle ProcDriver-backed worker must perform zero periodic polls or idle wakeups"
     );
 
     // Multi-paragraph utterance exercises pipe completion + ParagraphDelay deadline.
@@ -765,9 +792,15 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     assert_eq!(spoken[0]["params"]["text"], "First paragraph.");
     assert_eq!(spoken[1]["params"]["text"], "Second paragraph.");
 
-    let after_paragraphs = wait_for_idle_polls(&polls);
+    let after_paragraphs = wait_for_idle_settle(&polls, &idle_checks);
     std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(polls.load(Ordering::SeqCst), after_paragraphs);
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        after_paragraphs
+    );
 
     // Kill generation 1 while worker is completely idle -> immediate EOF -> restart to gen 2.
     // Wait for `handle.reader_support().generation >= 2` before reading the fixture's
@@ -785,15 +818,26 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     let gen2_pid = read_pid(&pid_file);
     assert_ne!(gen2_pid, gen1_pid);
 
-    // Wait for gen 2 voice discovery, then confirm 0 Hz idle again.
+    // Wait for gen 2's refreshed option snapshot (`clear_active` + `getVoice`), not gen 1's cache,
+    // then confirm 0 Hz idle again.
     let wait_gen2_discovery = Instant::now() + Duration::from_secs(2);
-    while speech.voice().is_none() {
+    while last_revision.load(Ordering::Acquire) < gen1_revision + 2
+        || speech.voices().is_none()
+        || speech.voice().is_none()
+        || !has_get_voice(2)
+    {
         assert!(Instant::now() < wait_gen2_discovery);
         std::thread::sleep(Duration::from_millis(5));
     }
-    let gen2_idle_polls = wait_for_idle_polls(&polls);
+    let gen2_idle = wait_for_idle_settle(&polls, &idle_checks);
     std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(polls.load(Ordering::SeqCst), gen2_idle_polls);
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        gen2_idle
+    );
 
     speech
         .speak("After restart", true)
@@ -826,9 +870,15 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
         assert!(Instant::now() < wait_fatal);
         std::thread::sleep(Duration::from_millis(5));
     }
-    let fatal_polls = wait_for_idle_polls(&polls);
+    let fatal_idle = wait_for_idle_settle(&polls, &idle_checks);
     std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(polls.load(Ordering::SeqCst), fatal_polls);
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        fatal_idle
+    );
 
     let shutdown_started = Instant::now();
     speech.shutdown();

@@ -117,6 +117,7 @@ struct Mailbox {
     state: Mutex<MailboxState>,
     available: Condvar,
     waker: Option<Arc<Waker>>,
+    wake_failed: AtomicBool,
     wake_error_logged: AtomicBool,
 }
 
@@ -127,6 +128,7 @@ impl Mailbox {
             state: Mutex::new(MailboxState::default()),
             available: Condvar::new(),
             waker: None,
+            wake_failed: AtomicBool::new(false),
             wake_error_logged: AtomicBool::new(false),
         }
     }
@@ -136,8 +138,13 @@ impl Mailbox {
             state: Mutex::new(MailboxState::default()),
             available: Condvar::new(),
             waker: Some(waker),
+            wake_failed: AtomicBool::new(false),
             wake_error_logged: AtomicBool::new(false),
         }
+    }
+
+    fn wake_failed(&self) -> bool {
+        self.wake_failed.load(Ordering::Acquire)
     }
 
     fn wake_worker(&self) {
@@ -146,9 +153,13 @@ impl Mailbox {
         };
         loop {
             match waker.wake() {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.wake_failed.store(false, Ordering::Release);
+                    return;
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
+                    self.wake_failed.store(true, Ordering::Release);
                     // `Poll` lives until `run_worker` exits after `shut_down`.
                     // Unexpected errors (e.g. `EBADF` during teardown) are logged once.
                     if !self.wake_error_logged.swap(true, Ordering::Relaxed) {
@@ -718,13 +729,14 @@ impl BoundedAsyncDriver {
         Self::new_with_registrar(driver, shutdown_backend, register_event_source)
     }
 
-    fn new_with_registrar<D>(
+    fn new_with_registrar<D, R>(
         driver: D,
         shutdown_backend: Option<Box<dyn FnOnce() + Send>>,
-        register_source: EventSourceRegistrar,
+        register_source: R,
     ) -> std::io::Result<Self>
     where
         D: Driver + Send + 'static,
+        R: FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd> + Send + 'static,
     {
         let initial_rate = driver.get_rate();
         let initial_option_state = driver.option_state_snapshot();
@@ -1056,9 +1068,11 @@ fn maybe_publish_option_state(
     *published_state = PublishedOptionState::Snapshot(snapshot);
 }
 
-type EventSourceRegistrar = fn(&Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>;
-
-fn register_event_source(poll: &Poll, borrowed_fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+fn register_event_source(
+    _generation: u64,
+    poll: &Poll,
+    borrowed_fd: BorrowedFd<'_>,
+) -> std::io::Result<OwnedFd> {
     let owned_fd = borrowed_fd.try_clone_to_owned()?;
     let raw = owned_fd.as_raw_fd();
     poll.registry().register(
@@ -1102,7 +1116,7 @@ fn sync_event_source(
     poll: &Poll,
     state: &mut EventSourceState,
     pending_pipe_read: &mut bool,
-    register_source: EventSourceRegistrar,
+    register_source: &mut impl FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>,
 ) {
     let desired = driver.event_source();
     match (&*state, desired) {
@@ -1127,7 +1141,7 @@ fn sync_event_source(
         return;
     };
 
-    match register_source(poll, borrowed_fd) {
+    match register_source(generation, poll, borrowed_fd) {
         Ok(fd) => {
             *state = EventSourceState::Registered { generation, fd };
             // Drain any bytes readable before edge-triggered registration
@@ -1148,7 +1162,7 @@ fn refresh_fallback_registration(
     driver: &impl Driver,
     poll: &Poll,
     state: &mut EventSourceState,
-    register_source: EventSourceRegistrar,
+    register_source: &mut impl FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>,
 ) {
     let EventSourceState::Fallback {
         generation,
@@ -1160,7 +1174,7 @@ fn refresh_fallback_registration(
     let current_gen = *generation;
     if let Some((desired_gen, borrowed_fd)) = driver.event_source()
         && desired_gen == current_gen
-        && let Ok(fd) = register_source(poll, borrowed_fd)
+        && let Ok(fd) = register_source(current_gen, poll, borrowed_fd)
     {
         *state = EventSourceState::Registered {
             generation: current_gen,
@@ -1285,7 +1299,7 @@ fn run_worker(
     initial_option_state: Arc<OptionState>,
     initial_revision: Option<u64>,
     mut poll: Poll,
-    register_source: EventSourceRegistrar,
+    mut register_source: impl FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>,
 ) {
     let mut failures = 0u64;
     let mut processed_seqs = OptionSeqs::default();
@@ -1318,7 +1332,7 @@ fn run_worker(
                     &poll,
                     &mut event_source,
                     &mut pending_pipe_read,
-                    register_source,
+                    &mut register_source,
                 );
                 result
             }
@@ -1328,7 +1342,7 @@ fn run_worker(
                     &poll,
                     &mut event_source,
                     &mut pending_pipe_read,
-                    register_source,
+                    &mut register_source,
                 );
                 let driver_deadline = driver.next_poll_deadline();
                 let fallback_deadline = event_source.fallback_deadline();
@@ -1348,7 +1362,7 @@ fn run_worker(
                             &driver,
                             &poll,
                             &mut event_source,
-                            register_source,
+                            &mut register_source,
                         );
                     }
                     let result = driver.poll();
@@ -1357,11 +1371,18 @@ fn run_worker(
                         &poll,
                         &mut event_source,
                         &mut pending_pipe_read,
-                        register_source,
+                        &mut register_source,
                     );
                     result
                 } else {
                     let timeout = deadline.map(|due| due.saturating_duration_since(now));
+                    let timeout = if mailbox.wake_failed() {
+                        Some(timeout.map_or(REGISTRATION_RETRY_INTERVAL, |remaining| {
+                            remaining.min(REGISTRATION_RETRY_INTERVAL)
+                        }))
+                    } else {
+                        timeout
+                    };
                     wait_for_idle_wake(
                         &mut poll,
                         &mut events,
@@ -2660,6 +2681,13 @@ mod tests {
         struct IdleDriver {
             polls: Arc<AtomicUsize>,
             spoken: mpsc::SyncSender<()>,
+            dropped: mpsc::SyncSender<()>,
+        }
+
+        impl Drop for IdleDriver {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
         }
 
         impl Driver for IdleDriver {
@@ -2688,9 +2716,11 @@ mod tests {
 
         let polls = Arc::new(AtomicUsize::new(0));
         let (spoken_tx, spoken_rx) = mpsc::sync_channel(1);
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
         let mut driver = BoundedAsyncDriver::new(IdleDriver {
             polls: Arc::clone(&polls),
             spoken: spoken_tx,
+            dropped: dropped_tx,
         })
         .unwrap();
 
@@ -2707,7 +2737,94 @@ mod tests {
 
         let shutdown_started = Instant::now();
         driver.shutdown();
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker thread must exit and drop driver on shutdown");
         assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn wake_failure_bounds_idle_wait_and_recovers_to_zero_hz() {
+        use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+
+        struct WakeFailDriver {
+            polls: Arc<AtomicUsize>,
+            mailbox_slot: Arc<Mutex<Option<Arc<Mailbox>>>>,
+            arm_wake_failure: Arc<super::AtomicBool>,
+            spoken: mpsc::SyncSender<()>,
+            stopped: mpsc::SyncSender<()>,
+        }
+
+        impl Driver for WakeFailDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                if self.arm_wake_failure.swap(false, super::Ordering::SeqCst)
+                    && let Some(mailbox) = self.mailbox_slot.lock().unwrap().as_ref()
+                {
+                    mailbox.wake_failed.store(true, super::Ordering::Release);
+                }
+                let _ = self.spoken.send(());
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                let _ = self.stopped.send(());
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mailbox_slot = Arc::new(Mutex::new(None));
+        let arm_wake_failure = Arc::new(super::AtomicBool::new(true));
+        let (spoken_tx, spoken_rx) = mpsc::sync_channel(4);
+        let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
+        let mut driver = BoundedAsyncDriver::new(WakeFailDriver {
+            polls: Arc::clone(&polls),
+            mailbox_slot: Arc::clone(&mailbox_slot),
+            arm_wake_failure,
+            spoken: spoken_tx,
+            stopped: stopped_tx,
+        })
+        .unwrap();
+        *mailbox_slot.lock().unwrap() = Some(Arc::clone(&driver.mailbox));
+
+        driver.speak("arm failed wake", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(driver.mailbox.wake_failed());
+
+        // Simulate a request queued when `waker.wake()` failed (no waker notification).
+        // The worker must still wake within bounded 10 ms fallback timeout, not hang forever.
+        {
+            let mut state = driver.mailbox.lock().unwrap();
+            state.requests.push_back(Request::Cancel);
+        }
+        stopped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("queued request must not strand when wake_failed is true");
+        assert!(driver.mailbox.wake_failed());
+
+        // Next successful `wake_worker()` clears `wake_failed` and restores 0 Hz idle.
+        driver.speak("recover wake", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!driver.mailbox.wake_failed());
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        driver.shutdown();
     }
 
     #[test]
@@ -2785,18 +2902,6 @@ mod tests {
             },
         };
 
-        static FAIL_REGISTRATION: AtomicBool = AtomicBool::new(true);
-
-        fn maybe_fail_register(
-            poll: &super::Poll,
-            fd: BorrowedFd<'_>,
-        ) -> std::io::Result<super::OwnedFd> {
-            if FAIL_REGISTRATION.load(super::Ordering::SeqCst) {
-                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-            }
-            super::register_event_source(poll, fd)
-        }
-
         struct FallbackSourceDriver {
             pipe_read: File,
             source: Arc<Mutex<Option<u64>>>,
@@ -2835,13 +2940,15 @@ mod tests {
             }
         }
 
-        FAIL_REGISTRATION.store(true, super::Ordering::SeqCst);
+        let fail_registration = Arc::new(AtomicBool::new(true));
+        let (attempt_tx, attempt_rx) = mpsc::channel::<(u64, bool)>();
         let (read_fd, _write_fd) = nix::unistd::pipe().expect("create pipe");
         let pipe_read = File::from(read_fd);
         let source = Arc::new(Mutex::new(Some(1)));
         let polls = Arc::new(AtomicUsize::new(0));
         let (spoken_tx, spoken_rx) = mpsc::sync_channel(4);
 
+        let fail_in_reg = Arc::clone(&fail_registration);
         let mut driver = BoundedAsyncDriver::new_with_registrar(
             FallbackSourceDriver {
                 pipe_read,
@@ -2850,23 +2957,40 @@ mod tests {
                 spoken: spoken_tx,
             },
             None,
-            maybe_fail_register,
+            move |gen_id, poll, fd| {
+                if fail_in_reg.load(super::Ordering::SeqCst) {
+                    let _ = attempt_tx.send((gen_id, false));
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                let result = super::register_event_source(gen_id, poll, fd);
+                let _ = attempt_tx.send((gen_id, result.is_ok()));
+                result
+            },
         )
         .unwrap();
 
-        // Bounded ~10 ms backoff over 120 ms (even when interrupted mid-backoff by Waker):
-        // never 100% CPU busy-spin.
-        thread::sleep(Duration::from_millis(60));
+        // Wait for initial gen-1 fallback registration, interrupt backoff mid-wait via Waker,
+        // and verify retry backoff paces retries rather than tight-loop spinning.
+        assert_eq!(
+            attempt_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (1, false)
+        );
+        let retry_started = Instant::now();
         driver.speak("interrupt backoff", false).unwrap();
         spoken_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("waker processed speak during backoff");
-        thread::sleep(Duration::from_millis(60));
-        let bounded_polls = polls.load(super::Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(
+                attempt_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                (1, false)
+            );
+        }
         assert!(
-            (3..=30).contains(&bounded_polls),
-            "expected bounded 10 ms fallback cadence, observed {bounded_polls} polls in ~120 ms"
+            retry_started.elapsed() >= Duration::from_millis(12),
+            "fallback registration retries must pace via 10 ms backoff, not spin"
         );
+        assert!(polls.load(super::Ordering::SeqCst) >= 1);
 
         // Detaching the source (`None`) must clear fallback cleanly and freeze at 0 Hz.
         *source.lock().unwrap() = None;
@@ -2875,35 +2999,46 @@ mod tests {
         // A second request only runs after `sync_event_source` following the first.
         driver.speak("detach 2", false).unwrap();
         spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        while attempt_rx.try_recv().is_ok() {}
         let after_detach = polls.load(super::Ordering::SeqCst);
         thread::sleep(Duration::from_millis(120));
         assert_eq!(polls.load(super::Ordering::SeqCst), after_detach);
+        assert!(
+            attempt_rx.try_recv().is_err(),
+            "detaching source must stop fallback registration retries"
+        );
 
         // Attaching gen 2 while failing enters fallback, then clearing failure
         // allows the 10 ms retry to reattach into `Registered` (0 Hz).
         *source.lock().unwrap() = Some(2);
         driver.speak("attach gen 2 failing", false).unwrap();
         spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        thread::sleep(Duration::from_millis(30));
-        FAIL_REGISTRATION.store(false, super::Ordering::SeqCst);
-        let settle_deadline = Instant::now() + Duration::from_secs(1);
-        let mut stabilized = false;
-        while Instant::now() < settle_deadline {
-            let p1 = polls.load(super::Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(40));
-            let p2 = polls.load(super::Ordering::SeqCst);
-            if p1 == p2 {
-                stabilized = true;
-                break;
+        assert_eq!(
+            attempt_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            (2, false)
+        );
+
+        fail_registration.store(false, super::Ordering::SeqCst);
+        loop {
+            match attempt_rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((2, true)) => break,
+                Ok((2, false)) => continue,
+                Ok(other) => {
+                    panic!("unexpected registration attempt during gen 2 recovery: {other:?}")
+                }
+                Err(error) => panic!("fallback did not recover to Registered on gen 2: {error}"),
             }
         }
-        assert!(
-            stabilized,
-            "fallback did not recover to 0 Hz after registration succeeded"
-        );
+        // Barrier ensures the single poll tick accompanying `(2, true)` finished.
+        driver.speak("after recover barrier", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let after_recover = polls.load(super::Ordering::SeqCst);
         thread::sleep(Duration::from_millis(120));
         assert_eq!(polls.load(super::Ordering::SeqCst), after_recover);
+        assert!(
+            attempt_rx.try_recv().is_err(),
+            "recovered Registered source must stay at 0 Hz without retries"
+        );
 
         driver.shutdown();
     }

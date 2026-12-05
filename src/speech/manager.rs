@@ -246,7 +246,6 @@ impl SpeechManager {
         boundary: UtteranceBoundary,
         cues: SpeechCues,
     ) -> Result<()> {
-        self.drain_events(host)?;
         let standalone = matches!(
             cues,
             SpeechCues::Standalone(_) | SpeechCues::StandaloneDirectionAndBlank(_)
@@ -260,13 +259,25 @@ impl SpeechManager {
             ));
         }
         anyhow::ensure!(cues.valid_for(&text), "invalid speech cue offsets");
+        let now = Instant::now();
+        if let UtteranceBoundary::Paragraph(pause) = boundary
+            && now.checked_add(pause).is_none()
+        {
+            return Err(anyhow!("paragraph pause exceeds the platform timer range"));
+        }
+
+        // Drain incoming host events without advancing `pending` yet so
+        // `interrupt` never starts queued work it is about to discard, and
+        // a non-transport rejection on an earlier item cannot drop this one.
+        self.process_host_events(host, now, false)?;
+
         if standalone
             && text.is_empty()
             && (!host.supports_sound_cues()
                 || matches!(cues, SpeechCues::StandaloneDirectionAndBlank(_))
                     && !host.supports_standalone_pair())
         {
-            return Ok(());
+            return self.start_due(host, now);
         }
         let (text, cues) = if matches!(cues, SpeechCues::Inline { .. }) {
             // Direct callers may bypass the worker. Leave enough room for
@@ -284,9 +295,11 @@ impl SpeechManager {
             cues,
         };
 
+        let playing_or_queued =
+            self.is_playing() || (!self.is_suspended() && !self.pending.is_empty());
         if utterance.cues == SpeechCues::ProgramStatus
             && !interrupt
-            && self.is_playing()
+            && playing_or_queued
             && host.supports_sound_cues()
         {
             match host.play_status_cue() {
@@ -318,7 +331,11 @@ impl SpeechManager {
             return self.replace_with(host, utterance);
         }
 
-        if self.active.is_none() && self.paused_restart.is_none() && self.deferred_start.is_none() {
+        if self.active.is_none()
+            && self.paused_restart.is_none()
+            && self.deferred_start.is_none()
+            && self.pending.is_empty()
+        {
             return self.start(host, utterance, false);
         }
         if host.has_legacy_queue() {
@@ -326,12 +343,13 @@ impl SpeechManager {
             return host.speak(&utterance.id, &rendered.text, false);
         }
         if !self.can_sequence(host) {
+            self.start_due(host, now)?;
             return Err(anyhow!(
                 "speech host cannot sequence another utterance without reliable terminal events"
             ));
         }
         self.enqueue(utterance);
-        Ok(())
+        self.start_due(host, now)
     }
 
     /// Stop the active host utterance and discard every retained or queued
@@ -555,10 +573,20 @@ impl SpeechManager {
     }
 
     fn poll_at(&mut self, host: &mut dyn Host, now: Instant) -> Result<()> {
-        for event in host.take_events()? {
-            self.handle_event(host, event, now)?;
-        }
+        self.process_host_events(host, now, true)?;
         self.start_due(host, now)
+    }
+
+    fn process_host_events(
+        &mut self,
+        host: &mut dyn Host,
+        now: Instant,
+        advance_queue: bool,
+    ) -> Result<()> {
+        for event in host.take_events()? {
+            self.handle_event(host, event, now, advance_queue)?;
+        }
+        Ok(())
     }
 
     fn handle_event(
@@ -566,6 +594,7 @@ impl SpeechManager {
         host: &mut dyn Host,
         event: SpeechEventNotification,
         now: Instant,
+        advance_queue: bool,
     ) -> Result<()> {
         let Some(active) = self.active.as_mut() else {
             return Ok(());
@@ -627,10 +656,12 @@ impl SpeechManager {
                         self.paused_restart = Some(ended.utterance);
                     }
                     PlaybackState::Stopping(after) => {
-                        self.apply_after_stop(host, ended.utterance, after)?;
+                        self.apply_after_stop(host, ended.utterance, after, advance_queue)?;
                     }
                     PlaybackState::Speaking => {
-                        self.start_due(host, now)?;
+                        if advance_queue {
+                            self.start_due(host, now)?;
+                        }
                     }
                 }
             }
@@ -712,7 +743,7 @@ impl SpeechManager {
             matches!(&after, AfterStop::Replace(_) | AfterStop::Cancel)
                 && !self.has_reliable_terminal(host);
         if confirmed || may_apply_without_evidence {
-            self.apply_after_stop(host, active.utterance, after)
+            self.apply_after_stop(host, active.utterance, after, true)
         } else {
             // A best-effort stop response cannot prove that old audio is gone.
             // Reliable terminal evidence makes suspension and replay safe;
@@ -730,7 +761,19 @@ impl SpeechManager {
         host: &mut dyn Host,
         current: Utterance,
         after: AfterStop,
+        advance_queue: bool,
     ) -> Result<()> {
+        match after {
+            AfterStop::ResumeCurrent if advance_queue => {
+                let restarted = self.restarted(current)?;
+                self.start(host, restarted, false)
+            }
+            AfterStop::Replace(next) if advance_queue => self.start(host, next, false),
+            other => self.defer_after_stop(current, other),
+        }
+    }
+
+    fn defer_after_stop(&mut self, current: Utterance, after: AfterStop) -> Result<()> {
         match after {
             AfterStop::SuspendCurrent => {
                 self.paused_restart = Some(current);
@@ -738,9 +781,14 @@ impl SpeechManager {
             }
             AfterStop::ResumeCurrent => {
                 let restarted = self.restarted(current)?;
-                self.start(host, restarted, false)
+                self.enqueue_front(restarted);
+                Ok(())
             }
-            AfterStop::Replace(next) => self.start(host, next, false),
+            AfterStop::Replace(mut next) => {
+                next.boundary = UtteranceBoundary::Immediate;
+                self.enqueue_front(next);
+                Ok(())
+            }
             AfterStop::SuspendReplacement(next) => {
                 self.enqueue_front(next);
                 self.deferred_start = Some(DeferredStart::PausedBeforeNext);
@@ -780,9 +828,10 @@ impl SpeechManager {
         let UtteranceBoundary::Paragraph(pause) = boundary else {
             return self.start_next_now(host);
         };
-        let ready_at = now
-            .checked_add(pause)
-            .ok_or_else(|| anyhow!("paragraph pause exceeds the platform timer range"))?;
+        let Some(ready_at) = now.checked_add(pause) else {
+            let _ = self.pop_pending();
+            return Err(anyhow!("paragraph pause exceeds the platform timer range"));
+        };
         self.deferred_start = Some(DeferredStart::ParagraphDelay { ready_at });
         Ok(())
     }
@@ -2278,5 +2327,109 @@ mod tests {
                 Call::Speak(third, "third".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn submit_draining_ended_and_failing_queued_item_preserves_new_submission() {
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let a = UtteranceId::new("a");
+        let b = UtteranceId::new("b");
+        let c = UtteranceId::new("c");
+
+        manager
+            .submit(&mut host, a.clone(), "a".to_owned(), false)
+            .unwrap();
+        manager
+            .submit(&mut host, b.clone(), "b".to_owned(), false)
+            .unwrap();
+
+        host.fail_next_speak = true;
+        host.events.push(FakeHost::ended(&a, 1));
+        // Submitting C drains A.Ended, enqueues C, then attempts B which fails.
+        // C must remain safely queued as runnable work rather than being dropped.
+        assert!(
+            manager
+                .submit(&mut host, c.clone(), "c".to_owned(), false)
+                .is_err()
+        );
+        assert!(manager.has_runnable_work());
+        assert!(manager.has_pending_reader_events());
+
+        manager.poll(&mut host).unwrap();
+        assert!(!manager.has_runnable_work());
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(a, "a".to_owned()),
+                Call::Speak(b, "b".to_owned()),
+                Call::Speak(c, "c".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn interrupting_submit_discards_queued_item_instead_of_starting_it_on_ended() {
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let a = UtteranceId::new("a");
+        let b = UtteranceId::new("b");
+        let c = UtteranceId::new("c");
+
+        manager
+            .submit(&mut host, a.clone(), "a".to_owned(), false)
+            .unwrap();
+        manager.submit(&mut host, b, "b".to_owned(), false).unwrap();
+
+        host.events.push(FakeHost::ended(&a, 1));
+        manager
+            .submit(&mut host, c.clone(), "c".to_owned(), true)
+            .unwrap();
+
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(a, "a".to_owned()),
+                Call::Speak(c, "c".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unrepresentable_paragraph_deadline_is_discarded_without_leaving_runnable_work() {
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let a = UtteranceId::new("a");
+        let overflow = UtteranceId::new("overflow");
+
+        manager
+            .submit(&mut host, a.clone(), "a".to_owned(), false)
+            .unwrap();
+        assert!(
+            manager
+                .submit_with_boundary(
+                    &mut host,
+                    overflow.clone(),
+                    "overflow".to_owned(),
+                    false,
+                    UtteranceBoundary::Paragraph(Duration::MAX),
+                )
+                .is_err()
+        );
+        assert!(!manager.has_runnable_work());
+
+        // Also cover the `start_due` overflow invariant directly if a boundary
+        // only overflows once `now` has advanced.
+        host.events.push(FakeHost::ended(&a, 1));
+        manager.poll(&mut host).unwrap();
+        manager.enqueue(Utterance {
+            id: overflow,
+            text: "overflow".to_owned(),
+            boundary: UtteranceBoundary::Paragraph(Duration::MAX),
+            cues: SpeechCues::None,
+        });
+        assert!(manager.start_due(&mut host, Instant::now()).is_err());
+        assert!(!manager.has_runnable_work());
+        assert_eq!(manager.next_deadline(), None);
     }
 }

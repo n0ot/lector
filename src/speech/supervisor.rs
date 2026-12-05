@@ -3634,6 +3634,9 @@ mod tests {
         driver.speak_utterance(&id_a, "first", false).unwrap();
         driver.speak_utterance(&id_b, "rejected", false).unwrap();
         driver.speak_utterance(&id_c, "third", false).unwrap();
+        // `start()` acts as a mailbox barrier after A, B, and C so B and C are
+        // confirmed inside `SpeechManager::pending` before `Ended(A)` arrives.
+        driver.start().unwrap();
 
         assert_eq!(
             spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -3684,6 +3687,101 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(ended, [id_a, id_c]);
+        driver.shutdown();
+    }
+
+    #[test]
+    fn submitting_utterance_that_drains_ended_and_rejects_queued_item_advances_new_submission() {
+        use crate::speech::{
+            ReaderSpeechEventKind,
+            protocol::{
+                DeliveryGuarantee, ProgressMode, SpeechEventNotification, SpeechEventPayload,
+                StopSupport,
+            },
+            worker::BoundedAsyncDriver,
+        };
+
+        let harness = Harness::new();
+        let host = fake_state();
+        {
+            let mut state = host.lock().unwrap();
+            state.legacy = false;
+            state.capabilities.lifecycle.terminal.delivery = DeliveryGuarantee::Reliable;
+            state.capabilities.lifecycle.terminal.distinguishes =
+                vec!["completed".to_owned(), "cancelled".to_owned()];
+            state.capabilities.progress.modes = vec![ProgressMode {
+                kind: "utf8ByteOffset".to_owned(),
+                granularity: vec!["word".to_owned()],
+                extensions: Default::default(),
+            }];
+            state.capabilities.controls.stop = StopSupport::Confirmed;
+            state.speak_results.extend([
+                Ok(()),
+                Err(proc_driver::Error::Rpc {
+                    code: -32602,
+                    message: "rejected".to_owned(),
+                    data: String::new(),
+                }
+                .into()),
+                Ok(()),
+            ]);
+        }
+        harness.push_driver(Arc::clone(&host));
+        let handle = harness.supervisor.handle();
+        let mut driver = BoundedAsyncDriver::new(harness.supervisor).unwrap();
+        driver.start().unwrap();
+
+        let id_a = UtteranceId::new("a");
+        let id_b = UtteranceId::new("b");
+        let id_c = UtteranceId::new("c");
+        driver.speak_utterance(&id_a, "first", false).unwrap();
+        driver.speak_utterance(&id_b, "rejected", false).unwrap();
+        driver.start().unwrap();
+
+        host.lock().unwrap().events.push(SpeechEventNotification {
+            utterance_id: id_a.clone(),
+            sequence: 1,
+            event: SpeechEventPayload {
+                kind: "ended".to_owned(),
+                position: None,
+                reason: Some("completed".to_owned()),
+                message: None,
+                extensions: Default::default(),
+            },
+        });
+
+        // Submitting C drains Ended(A) and attempts B (which rejects). C must
+        // remain queued and advance immediately via `has_runnable_work()`.
+        driver.speak_utterance(&id_c, "third", false).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let calls = host.lock().unwrap().calls.clone();
+            if calls.len() >= 3 {
+                assert_eq!(
+                    calls,
+                    [
+                        Call::Speak("first".to_owned(), false),
+                        Call::Speak("rejected".to_owned(), false),
+                        Call::Speak("third".to_owned(), false),
+                    ]
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for C after B rejection (calls={calls:?})"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let reader_events = handle.take_reader_events();
+        assert!(
+            reader_events
+                .iter()
+                .any(|ev| ev.utterance_id == id_a && ev.kind == ReaderSpeechEventKind::Ended)
+        );
+        assert!(handle.take_events().is_empty());
         driver.shutdown();
     }
 }
