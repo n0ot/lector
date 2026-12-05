@@ -360,6 +360,9 @@ impl SpeechManager {
             return self.start(host, utterance, false);
         }
         self.enqueue(utterance);
+        if self.has_runnable_work() {
+            self.start_due(host, now)?;
+        }
         Ok(())
     }
 
@@ -895,11 +898,21 @@ impl SpeechManager {
 
     fn enqueue(&mut self, utterance: Utterance) {
         let utterance_bytes = utterance.queue_bytes();
+        let mut evicted_front = false;
         while self.pending_bytes.saturating_add(utterance_bytes) > MAX_PENDING_BYTES {
             let Some(stale) = self.pending.pop_front() else {
                 break;
             };
             self.pending_bytes = self.pending_bytes.saturating_sub(stale.queue_bytes());
+            evicted_front = true;
+        }
+        if evicted_front
+            && matches!(
+                self.deferred_start,
+                Some(DeferredStart::ParagraphDelay { .. })
+            )
+        {
+            self.deferred_start = None;
         }
         self.pending_bytes = self.pending_bytes.saturating_add(utterance_bytes);
         self.pending.push_back(utterance);
@@ -2502,5 +2515,117 @@ mod tests {
             manager.poll(&mut host).unwrap();
         }
         assert_eq!(host.calls.last(), Some(&Call::Speak(c, tail)));
+    }
+
+    #[test]
+    fn evicting_deferred_paragraph_head_restarts_immediate_or_rearms_paragraph_successor() {
+        // Case 1: Evicting a ParagraphDelay front reveals an Immediate successor -> starts immediately.
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let a = UtteranceId::new("a");
+        manager
+            .submit(&mut host, a.clone(), "a".to_owned(), false)
+            .unwrap();
+
+        let item_bytes = Utterance {
+            id: UtteranceId::new("b0"),
+            text: String::new(),
+            boundary: UtteranceBoundary::Immediate,
+            cues: SpeechCues::None,
+        }
+        .queue_bytes();
+        let chunk_len = (MAX_PENDING_BYTES / 4 - item_bytes).min(MAX_UTTERANCE_TEXT_BYTES);
+        let chunk = "x".repeat(chunk_len);
+        manager
+            .submit_with_boundary(
+                &mut host,
+                UtteranceId::new("b0"),
+                chunk.clone(),
+                false,
+                UtteranceBoundary::Paragraph(Duration::from_millis(500)),
+            )
+            .unwrap();
+        for index in 1..4 {
+            manager
+                .submit(
+                    &mut host,
+                    UtteranceId::new(format!("b{index}")),
+                    chunk.clone(),
+                    false,
+                )
+                .unwrap();
+        }
+
+        // `Ended(a)` arms `ParagraphDelay` for `b0`. Submitting `c` evicts `b0`,
+        // clearing `b0`'s stale deadline so immediate `b1` starts right away.
+        host.events.push(FakeHost::ended(&a, 1));
+        manager.poll(&mut host).unwrap();
+        assert!(manager.next_deadline().is_some());
+
+        let c = UtteranceId::new("c");
+        manager
+            .submit(&mut host, c.clone(), "y".repeat(chunk_len), false)
+            .unwrap();
+        assert_eq!(manager.next_deadline(), None);
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(a.clone(), "a".to_owned()),
+                Call::Speak(UtteranceId::new("b1"), chunk.clone()),
+            ]
+        );
+
+        // Case 2: Evicting a 500ms ParagraphDelay head reveals a shorter 50ms Paragraph successor
+        // -> clears stale 500ms deadline and rearms the fresh 50ms deadline for the new head.
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        manager
+            .submit(&mut host, a.clone(), "a".to_owned(), false)
+            .unwrap();
+        manager
+            .submit_with_boundary(
+                &mut host,
+                UtteranceId::new("p0"),
+                chunk.clone(),
+                false,
+                UtteranceBoundary::Paragraph(Duration::from_millis(500)),
+            )
+            .unwrap();
+        manager
+            .submit_with_boundary(
+                &mut host,
+                UtteranceId::new("p1"),
+                chunk.clone(),
+                false,
+                UtteranceBoundary::Paragraph(Duration::from_millis(50)),
+            )
+            .unwrap();
+        for index in 2..4 {
+            manager
+                .submit(
+                    &mut host,
+                    UtteranceId::new(format!("p{index}")),
+                    chunk.clone(),
+                    false,
+                )
+                .unwrap();
+        }
+
+        host.events.push(FakeHost::ended(&a, 1));
+        manager.poll(&mut host).unwrap();
+        let stale_deadline = manager
+            .next_deadline()
+            .expect("p0 armed a 500 ms paragraph delay");
+
+        manager
+            .submit(&mut host, c, "z".repeat(chunk_len), false)
+            .unwrap();
+        let refreshed_deadline = manager
+            .next_deadline()
+            .expect("evicting p0 must rearm p1's shorter paragraph deadline");
+        assert!(
+            refreshed_deadline + Duration::from_millis(200) <= stale_deadline,
+            "stale 500ms deadline should be replaced by p1's 50ms deadline"
+        );
     }
 }

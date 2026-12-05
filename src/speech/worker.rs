@@ -1311,6 +1311,14 @@ fn record_worker_error(failures: &mut u64, event_name: &'static str, error: &any
     }
 }
 
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 fn set_nonblocking_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
     use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
     let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?;
@@ -1328,6 +1336,27 @@ fn set_nonblocking_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn create_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    use nix::fcntl::OFlag;
+    nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).map_err(std::io::Error::from)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 fn create_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (rx, tx) = nix::unistd::pipe().map_err(std::io::Error::from)?;
     set_nonblocking_cloexec(&rx)?;
@@ -3174,10 +3203,12 @@ mod tests {
         let retry_deadline = Instant::now() + Duration::from_secs(1);
         let mut last_attempt = first;
         for _ in 0..2 {
-            let attempt = attempt_rx
-                .recv_timeout(retry_deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
+            let Some(remaining) = retry_deadline.checked_duration_since(Instant::now()) else {
+                panic!("fallback registration did not emit retries before deadline");
+            };
+            let attempt = attempt_rx.recv_timeout(remaining).unwrap();
             assert_eq!((attempt.generation, attempt.succeeded), (1, false));
+            assert!(attempt.at <= retry_deadline);
             last_attempt = attempt;
         }
         assert!(
@@ -3213,13 +3244,21 @@ mod tests {
         fail_registration.store(false, super::Ordering::SeqCst);
         let recovery_deadline = Instant::now() + Duration::from_secs(1);
         loop {
-            let remaining = recovery_deadline.saturating_duration_since(Instant::now());
+            let Some(remaining) = recovery_deadline.checked_duration_since(Instant::now()) else {
+                panic!("fallback did not recover to Registered on gen 2 before deadline");
+            };
             match attempt_rx.recv_timeout(remaining) {
                 Ok(Attempt {
                     generation: 2,
                     succeeded: true,
-                    ..
-                }) => break,
+                    at,
+                }) => {
+                    assert!(
+                        at <= recovery_deadline,
+                        "gen 2 recovery timestamp exceeded outer deadline"
+                    );
+                    break;
+                }
                 Ok(Attempt {
                     generation: 2,
                     succeeded: false,
