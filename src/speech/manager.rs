@@ -201,6 +201,21 @@ impl SpeechManager {
         }
     }
 
+    /// Whether queued speech can start or arm its boundary delay immediately.
+    #[must_use]
+    pub fn has_runnable_work(&self) -> bool {
+        self.active.is_none()
+            && self.paused_restart.is_none()
+            && self.deferred_start.is_none()
+            && !self.pending.is_empty()
+    }
+
+    /// Whether validated reader events are buffered and awaiting publication.
+    #[must_use]
+    pub fn has_pending_reader_events(&self) -> bool {
+        !self.reader_events.is_empty()
+    }
+
     pub fn submit(
         &mut self,
         host: &mut dyn Host,
@@ -897,6 +912,7 @@ mod tests {
         pause_result: PauseResult,
         fail_pause: bool,
         fail_resume: bool,
+        fail_next_speak: bool,
         legacy: bool,
         standalone_pair: bool,
         program_status_cue: bool,
@@ -946,6 +962,7 @@ mod tests {
                 },
                 fail_pause: false,
                 fail_resume: false,
+                fail_next_speak: false,
                 legacy: false,
                 standalone_pair: false,
                 program_status_cue: false,
@@ -994,6 +1011,10 @@ mod tests {
 
         fn speak(&mut self, id: &UtteranceId, text: &str, _: bool) -> Result<()> {
             self.calls.push(Call::Speak(id.clone(), text.to_owned()));
+            if self.fail_next_speak {
+                self.fail_next_speak = false;
+                return Err(anyhow!("rejected utterance"));
+            }
             Ok(())
         }
 
@@ -2217,5 +2238,45 @@ mod tests {
 
         manager.cancel(&mut host).unwrap();
         assert_eq!(manager.next_deadline(), None);
+        assert!(!manager.has_runnable_work());
+    }
+
+    #[test]
+    fn rejected_queued_utterance_exposes_remaining_queue_as_runnable_work() {
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let first = UtteranceId::new("first");
+        let rejected = UtteranceId::new("rejected");
+        let third = UtteranceId::new("third");
+
+        manager
+            .submit(&mut host, first.clone(), "first".to_owned(), false)
+            .unwrap();
+        manager
+            .submit(&mut host, rejected.clone(), "rejected".to_owned(), false)
+            .unwrap();
+        manager
+            .submit(&mut host, third.clone(), "third".to_owned(), false)
+            .unwrap();
+        assert!(!manager.has_runnable_work());
+
+        host.fail_next_speak = true;
+        host.events.push(FakeHost::ended(&first, 1));
+
+        assert!(manager.poll(&mut host).is_err());
+        assert!(manager.has_pending_reader_events());
+        assert!(manager.has_runnable_work());
+        assert_eq!(manager.next_deadline(), None);
+
+        manager.poll(&mut host).unwrap();
+        assert!(!manager.has_runnable_work());
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(first, "first".to_owned()),
+                Call::Speak(rejected, "rejected".to_owned()),
+                Call::Speak(third, "third".to_owned()),
+            ]
+        );
     }
 }

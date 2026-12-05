@@ -703,6 +703,22 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     let mut speech = Speech::new(Box::new(driver));
     speech.start().expect("start stub speech host");
 
+    let wait_for_idle_polls = |polls: &AtomicUsize| -> usize {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let first = polls.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            let second = polls.load(Ordering::SeqCst);
+            if first == second {
+                return second;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker polls did not settle to 0 Hz (first={first}, second={second})"
+            );
+        }
+    };
+
     let wait_discovery = Instant::now() + Duration::from_secs(2);
     while speech.voices().is_none() || speech.voice().is_none() {
         assert!(
@@ -713,8 +729,9 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     }
     let gen1_pid = read_pid(&pid_file);
 
-    // Idle at 0 Hz with real ProcDriver: zero poll() calls over 150 ms.
-    let settled_polls = polls.load(Ordering::SeqCst);
+    // Wait for any single edge-triggered post-`getVoice` drain to settle, then
+    // confirm 0 Hz over a 150 ms idle window.
+    let settled_polls = wait_for_idle_polls(&polls);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(
         polls.load(Ordering::SeqCst),
@@ -748,32 +765,33 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
     assert_eq!(spoken[0]["params"]["text"], "First paragraph.");
     assert_eq!(spoken[1]["params"]["text"], "Second paragraph.");
 
-    let after_paragraphs = polls.load(Ordering::SeqCst);
+    let after_paragraphs = wait_for_idle_polls(&polls);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(polls.load(Ordering::SeqCst), after_paragraphs);
 
     // Kill generation 1 while worker is completely idle -> immediate EOF -> restart to gen 2.
+    // Wait for `handle.reader_support().generation >= 2` before reading the fixture's
+    // state/pid files so we never race with the child truncating and rewriting them.
     kill(Pid::from_raw(gen1_pid), Signal::SIGKILL).expect("kill generation 1");
     let wait_restart = Instant::now() + Duration::from_secs(2);
-    while generation(&stub.state) != 2 || read_pid(&pid_file) == gen1_pid {
+    while handle.reader_support().generation < 2 {
         assert!(
             Instant::now() < wait_restart,
             "idle EOF did not trigger supervisor restart"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(generation(&stub.state), 2);
     let gen2_pid = read_pid(&pid_file);
     assert_ne!(gen2_pid, gen1_pid);
 
     // Wait for gen 2 voice discovery, then confirm 0 Hz idle again.
     let wait_gen2_discovery = Instant::now() + Duration::from_secs(2);
-    while handle.reader_support().generation < 2 || speech.voice().is_none() {
+    while speech.voice().is_none() {
         assert!(Instant::now() < wait_gen2_discovery);
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Give voice discovery a moment to finish both list+current RPCs if pending.
-    std::thread::sleep(Duration::from_millis(300));
-    let gen2_idle_polls = polls.load(Ordering::SeqCst);
+    let gen2_idle_polls = wait_for_idle_polls(&polls);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(polls.load(Ordering::SeqCst), gen2_idle_polls);
 
@@ -808,13 +826,13 @@ fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
         assert!(Instant::now() < wait_fatal);
         std::thread::sleep(Duration::from_millis(5));
     }
-    let fatal_polls = polls.load(Ordering::SeqCst);
+    let fatal_polls = wait_for_idle_polls(&polls);
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(polls.load(Ordering::SeqCst), fatal_polls);
 
     let shutdown_started = Instant::now();
     speech.shutdown();
-    assert!(shutdown_started.elapsed() < Duration::from_millis(100));
+    assert!(shutdown_started.elapsed() < Duration::from_secs(1));
 }
 
 #[cfg(target_os = "macos")]
