@@ -18,7 +18,9 @@ macro_rules! add_callbacks_common {
         set_binding = $set_binding:expr,
         get_binding = $get_binding:expr,
         get_symbol = $get_symbol:expr,
+        get_symbols_snapshot = $get_symbols_snapshot:expr,
         replace_symbols = $replace_symbols:expr,
+        get_pairs_metamethod = $get_pairs_metamethod:expr,
         set_hook = $set_hook:expr,
         get_hook = $get_hook:expr,
         get_clipboard_text = $get_clipboard_text:expr,
@@ -35,7 +37,9 @@ macro_rules! add_callbacks_common {
         $tbl.set("set_binding", $set_binding)?;
         $tbl.set("get_binding", $get_binding)?;
         $tbl.set("get_symbol", $get_symbol)?;
+        $tbl.set("get_symbols_snapshot", $get_symbols_snapshot)?;
         $tbl.set("replace_symbols", $replace_symbols)?;
+        $tbl.set("get_pairs_metamethod", $get_pairs_metamethod)?;
         $tbl.set("set_hook", $set_hook)?;
         $tbl.set("get_hook", $get_hook)?;
         $tbl.set("get_clipboard_text", $get_clipboard_text)?;
@@ -116,23 +120,45 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
                 Ok(sr.speech().symbol(&key).map(|symbol| {
                     (
                         symbol.replacement.clone(),
-                        symbol.level.to_string(),
-                        symbol.include_original.to_string(),
+                        symbol.level,
+                        symbol.include_original,
                         symbol.repeat,
                     )
                 }))
             })?;
             match symbol {
                 Some((replacement, level, include_original, repeat)) => {
-                    let table = lua.create_table()?;
-                    table.set(1, replacement)?;
-                    table.set(2, level)?;
-                    table.set(3, include_original)?;
-                    table.set(4, repeat)?;
-                    Ok(Value::Table(table))
+                    symbol_desc_to_lua(lua, &replacement, level, include_original, repeat)
+                        .map(Value::Table)
                 }
                 None => Ok(Value::Nil),
             }
+        }
+    })?;
+    let get_symbols_snapshot = lua.create_function({
+        let access = access.clone();
+        move |lua, ()| {
+            let entries = access.with(|sr| {
+                Ok(sr
+                    .speech()
+                    .symbols()
+                    .map(|(key, symbol)| {
+                        (
+                            key.to_owned(),
+                            symbol.replacement.clone(),
+                            symbol.level,
+                            symbol.include_original,
+                            symbol.repeat,
+                        )
+                    })
+                    .collect::<Vec<_>>())
+            })?;
+            let snapshot = lua.create_table_with_capacity(0, entries.len())?;
+            for (key, replacement, level, include_original, repeat) in entries {
+                let table = symbol_desc_to_lua(lua, &replacement, level, include_original, repeat)?;
+                snapshot.raw_set(key, table)?;
+            }
+            Ok(snapshot)
         }
     })?;
     let replace_symbols = lua.create_function({
@@ -158,6 +184,20 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
                 Ok(())
             })
         }
+    })?;
+    let get_pairs_metamethod = lua.create_function(|_, value: Value| match value {
+        Value::Table(table) => match table.metatable() {
+            Some(metatable) => Ok((metatable.raw_get::<Value>("__pairs")?, false)),
+            None => Ok((Value::Nil, false)),
+        },
+        Value::UserData(userdata) => match userdata.metatable() {
+            Ok(metatable) => Ok((metatable.get::<Value>("__pairs")?, false)),
+            // LuaJIT `newproxy(true)` creates plain Lua userdata without an
+            // `mlua` type registration; let Lua inspect its visible metatable.
+            Err(Error::UserDataTypeMismatch) => Ok((Value::Nil, true)),
+            Err(_) => Ok((Value::Nil, false)),
+        },
+        _ => Ok((Value::Nil, false)),
     })?;
     let set_hook = lua.create_function({
         let access = access.clone();
@@ -235,7 +275,9 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
         set_binding = set_binding,
         get_binding = get_binding,
         get_symbol = get_symbol,
+        get_symbols_snapshot = get_symbols_snapshot,
         replace_symbols = replace_symbols,
+        get_pairs_metamethod = get_pairs_metamethod,
         set_hook = set_hook,
         get_hook = get_hook,
         get_clipboard_text = get_clipboard_text,
@@ -245,6 +287,21 @@ fn add_callbacks_static(lua: &Lua, tbl_callbacks: &Table, access: ReaderAccess) 
         get_clipboard_index = get_clipboard_index,
         set_clipboard_index = set_clipboard_index,
     )
+}
+
+fn symbol_desc_to_lua(
+    lua: &Lua,
+    replacement: &str,
+    level: symbols::Level,
+    include_original: symbols::IncludeOriginal,
+    repeat: bool,
+) -> Result<Table> {
+    let table = lua.create_table_with_capacity(4, 0)?;
+    table.raw_set(1, replacement)?;
+    table.raw_set(2, level.as_str())?;
+    table.raw_set(3, include_original.as_str())?;
+    table.raw_set(4, repeat)?;
+    Ok(table)
 }
 
 fn parse_symbol_value(
