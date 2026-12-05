@@ -1270,6 +1270,64 @@ mod tests {
         assert!(footer_mid.contains_row(9));
         assert!(!footer_mid.contains_row(10));
         assert!(ReviewTable::detect(&footer_doc, HistoryPosition { row: 11, col: 0 }).is_none());
+
+        let numeric_text_doc = document_crlf(&["12  34", "123 ab", "456 cd", "Done running job"]);
+        let num_text_table =
+            ReviewTable::detect(&numeric_text_doc, HistoryPosition { row: 0, col: 0 })
+                .expect("numeric plus aligned text in review");
+        assert_eq!(num_text_table.dimensions(), (3, 2));
+        assert!(!num_text_table.contains_row(3));
+        assert_eq!(
+            num_text_table.text(
+                num_text_table
+                    .cell_at(HistoryPosition { row: 1, col: 4 })
+                    .expect("row 1 col 1")
+            ),
+            "ab"
+        );
+        assert_eq!(
+            num_text_table.text(
+                num_text_table
+                    .cell_at(HistoryPosition { row: 2, col: 4 })
+                    .expect("row 2 col 1")
+            ),
+            "cd"
+        );
+
+        let footer_adjacent_doc = document_crlf(&[
+            "Name   Val",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "---",
+            "Code  Qty",
+            "item  123",
+        ]);
+        let adj0 = ReviewTable::detect(&footer_adjacent_doc, HistoryPosition { row: 0, col: 0 })
+            .expect("first table from row 0");
+        let adj9 = ReviewTable::detect(&footer_adjacent_doc, HistoryPosition { row: 9, col: 0 })
+            .expect("first table from row 9");
+        assert_eq!(adj0.dimensions(), (9, 2));
+        assert_eq!(adj9.dimensions(), (9, 2));
+        assert!(adj9.contains_row(9));
+        assert!(!adj9.contains_row(11));
+        let adj12 = ReviewTable::detect(&footer_adjacent_doc, HistoryPosition { row: 12, col: 0 })
+            .expect("second table from row 12");
+        assert_eq!(adj12.dimensions(), (1, 2));
+        assert_eq!(
+            adj12.label(
+                adj12
+                    .cell_at(HistoryPosition { row: 12, col: 0 })
+                    .expect("second table cell")
+            ),
+            "Code"
+        );
     }
 
     #[test]

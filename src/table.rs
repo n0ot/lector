@@ -1213,6 +1213,50 @@ mod tests {
         assert_eq!(deep7.bottom(), 9);
         assert!(detect(&footer_deep, 11).is_none());
 
+        let numeric_plus_text =
+            view_with_lines(4, 24, &["12  34", "123 ab", "456 cd", "Done running job"]);
+        let num_text_model =
+            detect(&numeric_plus_text, 0).expect("detect numeric table with aligned text");
+        assert_eq!(num_text_model.top(), 0);
+        assert_eq!(num_text_model.bottom(), 2);
+        assert_eq!(num_text_model.header_row(), None);
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 1, 0), "123");
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 1, 1), "ab");
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 2, 0), "456");
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 2, 1), "cd");
+
+        let footer_adjacent = view_with_lines(
+            13,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "---",
+                "Code  Qty",
+                "item  123",
+            ],
+        );
+        let adj0 = detect(&footer_adjacent, 0).expect("enter first table at row 0");
+        let adj9 = detect(&footer_adjacent, 9).expect("enter first table at row 9");
+        assert_eq!(adj0.top(), 0);
+        assert_eq!(adj0.bottom(), 9);
+        assert_eq!(adj9.top(), 0);
+        assert_eq!(adj9.bottom(), 9);
+        assert_eq!(adj9.header_row(), Some(0));
+        let adj11 = detect(&footer_adjacent, 11).expect("enter second table at row 11");
+        let adj12 = detect(&footer_adjacent, 12).expect("enter second table at row 12");
+        assert_eq!(adj11.header_row(), Some(11));
+        assert_eq!(adj12.header_row(), Some(11));
+        assert_eq!(adj12.bottom(), 12);
+
         let deep_single = view_with_lines(
             6,
             24,

@@ -904,14 +904,22 @@ fn detect_fixed_width<S: TableSource + ?Sized>(
         return None;
     }
 
-    if let Some(anchor) = nearest_row(cache, anchor_row, ANCHOR_RADIUS, |cache, row| {
+    let nearby = nearest_row(cache, anchor_row, ANCHOR_RADIUS, |cache, row| {
         row_is_fixed_width_candidate(cache, row)
-    }) && let Some(table) = detect_fixed_width_from_anchor(cache, anchor_row, anchor, false)
+    })
+    .and_then(|anchor| detect_fixed_width_from_anchor(cache, anchor_row, anchor, false));
+
+    if let Some(ref table) = nearby
+        && (table.top..=table.bottom).contains(&anchor_row)
     {
-        return Some(table);
+        return nearby;
     }
 
-    find_block_fixed_width_table(cache, anchor_row)
+    if let Some(containing) = find_block_fixed_width_table(cache, anchor_row) {
+        return Some(containing);
+    }
+
+    nearby
 }
 
 fn find_block_fixed_width_table<S: TableSource + ?Sized>(
@@ -1258,10 +1266,21 @@ fn single_structural_row_aligned<S: TableSource + ?Sized>(
     }
     let cached = cache.get(row);
     !cached.has_letters
-        || (structural_has_letters && edge_letter_row_aligns(cached, columns, strict_starts))
+        || edge_letter_row_aligns(cached, columns, structural_has_letters, strict_starts)
 }
 
-fn edge_letter_row_aligns(cached: &CachedRow, columns: &[Column], strict_starts: bool) -> bool {
+fn edge_letter_row_aligns(
+    cached: &CachedRow,
+    columns: &[Column],
+    structural_has_letters: bool,
+    strict_starts: bool,
+) -> bool {
+    if !structural_has_letters {
+        return cached.respects_strict_fixed_width_cuts(columns)
+            && !columns
+                .iter()
+                .any(|col| cached.has_internal_blank_in(col.start, col.end));
+    }
     if cached.respects_strict_fixed_width_cuts(columns) {
         return true;
     }
@@ -1297,8 +1316,12 @@ fn expand_fixed_width_edges<S: TableSource + ?Sized>(
                 && !cached.is_separator
                 && !cached.has_fixed_width_columns
                 && (!cached.has_letters
-                    || (structural_has_letters
-                        && edge_letter_row_aligns(cached, columns, strict_starts)))
+                    || edge_letter_row_aligns(
+                        cached,
+                        columns,
+                        structural_has_letters,
+                        strict_starts,
+                    ))
         };
         eligible && row_is_aligned_fixed_width_row(cache, row, columns)
     };
@@ -2081,6 +2104,52 @@ mod tests {
         }
         assert!(detect_for_source(&footer_single_struct, 10).is_none());
         assert!(detect_for_source(&footer_single_struct, 11).is_none());
+
+        let numeric_to_alpha = super::super::tests::view_with_lines(
+            4,
+            24,
+            &["12  34", "123 ab", "456 cd", "Done running job"],
+        );
+        let two_row_alpha = super::super::tests::view_with_lines(3, 24, &["12  34", "123 ab", ""]);
+        let num_two = detect_for_source(&two_row_alpha, 0).expect("numeric plus aligned text");
+        assert_eq!(num_two.top, 0);
+        assert_eq!(num_two.bottom, 1);
+        assert_eq!(num_two.header_row, None);
+        let num_three =
+            detect_for_source(&numeric_to_alpha, 0).expect("numeric plus multiple text");
+        assert_eq!(num_three.top, 0);
+        assert_eq!(num_three.bottom, 2);
+        assert_eq!(num_three.header_row, None);
+
+        let footer_adjacent = super::super::tests::view_with_lines(
+            13,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "---",
+                "Code  Qty",
+                "item  123",
+            ],
+        );
+        for row in [0, 7, 8, 9] {
+            let first = detect_for_source(&footer_adjacent, row).expect("enter first table");
+            assert_eq!(first.top, 0, "wrong top from row {row}");
+            assert_eq!(first.bottom, 9, "wrong bottom from row {row}");
+        }
+        for row in [11, 12] {
+            let second = detect_for_source(&footer_adjacent, row).expect("enter second table");
+            assert_eq!(second.header_row, Some(11));
+            assert_eq!(second.bottom, 12);
+        }
 
         let long_single_struct = super::super::tests::view_with_lines(
             6,
