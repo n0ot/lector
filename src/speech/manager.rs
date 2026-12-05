@@ -246,6 +246,20 @@ impl SpeechManager {
         boundary: UtteranceBoundary,
         cues: SpeechCues,
     ) -> Result<()> {
+        self.submit_with_cues_at(host, id, text, interrupt, boundary, cues, Instant::now())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_with_cues_at(
+        &mut self,
+        host: &mut dyn Host,
+        id: UtteranceId,
+        text: String,
+        interrupt: bool,
+        boundary: UtteranceBoundary,
+        cues: SpeechCues,
+        now: Instant,
+    ) -> Result<()> {
         let standalone = matches!(
             cues,
             SpeechCues::Standalone(_) | SpeechCues::StandaloneDirectionAndBlank(_)
@@ -259,7 +273,6 @@ impl SpeechManager {
             ));
         }
         anyhow::ensure!(cues.valid_for(&text), "invalid speech cue offsets");
-        let now = Instant::now();
         if let UtteranceBoundary::Paragraph(pause) = boundary
             && now.checked_add(pause).is_none()
         {
@@ -2611,21 +2624,30 @@ mod tests {
                 .unwrap();
         }
 
+        let base = Instant::now();
         host.events.push(FakeHost::ended(&a, 1));
-        manager.poll(&mut host).unwrap();
-        let stale_deadline = manager
-            .next_deadline()
-            .expect("p0 armed a 500 ms paragraph delay");
+        manager.poll_at(&mut host, base).unwrap();
+        assert_eq!(
+            manager.next_deadline(),
+            Some(base + Duration::from_millis(500)),
+            "p0 should arm a 500 ms paragraph delay"
+        );
 
         manager
-            .submit(&mut host, c, "z".repeat(chunk_len), false)
+            .submit_with_cues_at(
+                &mut host,
+                c,
+                "z".repeat(chunk_len),
+                false,
+                UtteranceBoundary::Immediate,
+                SpeechCues::None,
+                base + Duration::from_millis(10),
+            )
             .unwrap();
-        let refreshed_deadline = manager
-            .next_deadline()
-            .expect("evicting p0 must rearm p1's shorter paragraph deadline");
-        assert!(
-            refreshed_deadline + Duration::from_millis(200) <= stale_deadline,
-            "stale 500ms deadline should be replaced by p1's 50ms deadline"
+        assert_eq!(
+            manager.next_deadline(),
+            Some(base + Duration::from_millis(60)),
+            "evicting p0 must rearm p1's shorter 50 ms paragraph deadline relative to submission time"
         );
     }
 }
