@@ -1225,6 +1225,51 @@ mod tests {
         assert!(
             ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 5, col: 0 }).is_none()
         );
+
+        let multiword_doc =
+            document_crlf(&["Name  Val", "alpha 100", "bravo two words", "gamma 300"]);
+        let multiword_table =
+            ReviewTable::detect(&multiword_doc, HistoryPosition { row: 0, col: 0 })
+                .expect("single-structural multiword cell in review");
+        assert_eq!(multiword_table.dimensions(), (3, 2));
+        assert_eq!(
+            multiword_table.text(
+                multiword_table
+                    .cell_at(HistoryPosition { row: 2, col: 6 })
+                    .expect("multiword cell")
+            ),
+            "two words"
+        );
+
+        let leading_doc = document_crlf(&["$ ps aux", "Name  Val", "alpha 100", "bravo 200"]);
+        let leading_table = ReviewTable::detect(&leading_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("trim leading prose in review");
+        assert_eq!(leading_table.dimensions(), (2, 2));
+        assert!(!leading_table.contains_row(0));
+
+        let footer_doc = document_crlf(&[
+            "Name   Val",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "---",
+            "Done running job",
+        ]);
+        let footer_top = ReviewTable::detect(&footer_doc, HistoryPosition { row: 0, col: 0 })
+            .expect("footer table from row 0");
+        let footer_mid = ReviewTable::detect(&footer_doc, HistoryPosition { row: 7, col: 0 })
+            .expect("footer table from row 7");
+        assert_eq!(footer_top.dimensions(), (9, 2));
+        assert_eq!(footer_mid.dimensions(), (9, 2));
+        assert!(footer_mid.contains_row(9));
+        assert!(!footer_mid.contains_row(10));
+        assert!(ReviewTable::detect(&footer_doc, HistoryPosition { row: 11, col: 0 }).is_none());
     }
 
     #[test]

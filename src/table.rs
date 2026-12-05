@@ -1165,6 +1165,54 @@ mod tests {
         assert_eq!(strict_model.top(), 0);
         assert_eq!(strict_model.bottom(), 2);
 
+        let multiword_single = view_with_lines(
+            4,
+            24,
+            &["Name  Val", "alpha 100", "bravo two words", "gamma 300"],
+        );
+        let multiword_model = detect(&multiword_single, 0).expect("detect multiword aligned cell");
+        assert_eq!(multiword_model.top(), 0);
+        assert_eq!(multiword_model.bottom(), 3);
+        assert_eq!(multiword_model.cell_text(&multiword_single, 2, 0), "bravo");
+        assert_eq!(
+            multiword_model.cell_text(&multiword_single, 2, 1),
+            "two words"
+        );
+        assert_eq!(multiword_model.cell_text(&multiword_single, 3, 1), "300");
+
+        let leading_prose =
+            view_with_lines(4, 24, &["$ ps aux", "Name  Val", "alpha 100", "bravo 200"]);
+        let lead_model = detect(&leading_prose, 1).expect("trim leading prose");
+        assert_eq!(lead_model.top(), 1);
+        assert_eq!(lead_model.bottom(), 3);
+        assert_eq!(lead_model.header_row(), Some(1));
+
+        let footer_deep = view_with_lines(
+            12,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "---",
+                "Done running job",
+            ],
+        );
+        let deep0 = detect(&footer_deep, 0).expect("enter deep footer table row 0");
+        let deep7 = detect(&footer_deep, 7).expect("enter deep footer table row 7");
+        assert_eq!(deep0.top(), 0);
+        assert_eq!(deep0.bottom(), 9);
+        assert_eq!(deep7.top(), 0);
+        assert_eq!(deep7.bottom(), 9);
+        assert!(detect(&footer_deep, 11).is_none());
+
         let deep_single = view_with_lines(
             6,
             24,

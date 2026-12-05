@@ -904,14 +904,81 @@ fn detect_fixed_width<S: TableSource + ?Sized>(
         return None;
     }
 
-    let (anchor, require_contains_anchor) = if let Some(anchor) =
-        nearest_row(cache, anchor_row, ANCHOR_RADIUS, |cache, row| {
-            row_is_fixed_width_candidate(cache, row)
-        }) {
-        (anchor, false)
-    } else {
-        (find_block_fixed_width_candidate(cache, anchor_row)?, true)
-    };
+    if let Some(anchor) = nearest_row(cache, anchor_row, ANCHOR_RADIUS, |cache, row| {
+        row_is_fixed_width_candidate(cache, row)
+    }) && let Some(table) = detect_fixed_width_from_anchor(cache, anchor_row, anchor, false)
+    {
+        return Some(table);
+    }
+
+    find_block_fixed_width_table(cache, anchor_row)
+}
+
+fn find_block_fixed_width_table<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    anchor_row: usize,
+) -> Option<DetectedTable> {
+    let row_count = cache.row_count();
+    if anchor_row >= row_count || cache.is_soft_wrapped_part(anchor_row) {
+        return None;
+    }
+    {
+        let cached = cache.get(anchor_row);
+        if cached.is_blank || cached.is_separator {
+            return None;
+        }
+    }
+
+    let mut stop_up = false;
+    let mut stop_down = false;
+    for offset in 1..row_count {
+        if !stop_up {
+            if let Some(up) = anchor_row.checked_sub(offset) {
+                if cache.is_soft_wrapped_part(up) || cache.get(up).is_blank {
+                    stop_up = true;
+                } else if row_is_fixed_width_structural(cache, up) {
+                    if let Some(table) = detect_fixed_width_from_anchor(cache, anchor_row, up, true)
+                    {
+                        return Some(table);
+                    }
+                    stop_up = true;
+                }
+            } else {
+                stop_up = true;
+            }
+        }
+        if !stop_down {
+            let down = anchor_row.saturating_add(offset);
+            if down < row_count {
+                if cache.is_soft_wrapped_part(down) || cache.get(down).is_blank {
+                    stop_down = true;
+                } else if row_is_fixed_width_structural(cache, down) {
+                    if let Some(table) =
+                        detect_fixed_width_from_anchor(cache, anchor_row, down, true)
+                    {
+                        return Some(table);
+                    }
+                    stop_down = true;
+                }
+            } else {
+                stop_down = true;
+            }
+        }
+        if stop_up && stop_down {
+            break;
+        }
+    }
+    None
+}
+
+fn detect_fixed_width_from_anchor<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    anchor_row: usize,
+    anchor: usize,
+    require_contains_anchor: bool,
+) -> Option<DetectedTable> {
+    let row_count = cache.row_count();
+    let cols = cache.col_count();
 
     let mut top = anchor;
     while top > 0 && row_is_fixed_width_candidate(cache, top - 1) {
@@ -1021,15 +1088,25 @@ fn detect_fixed_width<S: TableSource + ?Sized>(
         let strict_starts = cache
             .get(header_hint)
             .respects_strict_fixed_width_cuts(&columns);
-        while top < bottom && !row_is_aligned_fixed_width_row(cache, top, &columns) {
+        while top < bottom
+            && !single_structural_row_aligned(
+                cache,
+                top,
+                &columns,
+                structural_has_letters,
+                strict_starts,
+            )
+        {
             top += 1;
         }
         while bottom > top
-            && (!row_is_aligned_fixed_width_row(cache, bottom, &columns)
-                || (!row_is_fixed_width_structural(cache, bottom) && {
-                    let cached = cache.get(bottom);
-                    cached.has_letters && !edge_letter_row_aligns(cached, &columns, strict_starts)
-                }))
+            && !single_structural_row_aligned(
+                cache,
+                bottom,
+                &columns,
+                structural_has_letters,
+                strict_starts,
+            )
         {
             bottom -= 1;
         }
@@ -1166,56 +1243,29 @@ fn row_is_fixed_width_candidate<S: TableSource + ?Sized>(
     row_is_fixed_width_continuation(cache, row)
 }
 
-fn find_block_fixed_width_candidate<S: TableSource + ?Sized>(
+fn single_structural_row_aligned<S: TableSource + ?Sized>(
     cache: &mut RowCache<'_, S>,
-    anchor_row: usize,
-) -> Option<usize> {
-    let row_count = cache.row_count();
-    if anchor_row >= row_count || cache.is_soft_wrapped_part(anchor_row) {
-        return None;
+    row: usize,
+    columns: &[Column],
+    structural_has_letters: bool,
+    strict_starts: bool,
+) -> bool {
+    if !row_is_aligned_fixed_width_row(cache, row, columns) {
+        return false;
     }
-    {
-        let cached = cache.get(anchor_row);
-        if cached.is_blank || cached.is_separator {
-            return None;
-        }
+    if row_is_fixed_width_structural(cache, row) {
+        return true;
     }
-
-    let mut stop_up = false;
-    let mut stop_down = false;
-    for offset in 1..row_count {
-        if !stop_up {
-            if let Some(up) = anchor_row.checked_sub(offset) {
-                if cache.is_soft_wrapped_part(up) || cache.get(up).is_blank {
-                    stop_up = true;
-                } else if row_is_fixed_width_candidate(cache, up) {
-                    return Some(up);
-                }
-            } else {
-                stop_up = true;
-            }
-        }
-        if !stop_down {
-            let down = anchor_row.saturating_add(offset);
-            if down < row_count {
-                if cache.is_soft_wrapped_part(down) || cache.get(down).is_blank {
-                    stop_down = true;
-                } else if row_is_fixed_width_candidate(cache, down) {
-                    return Some(down);
-                }
-            } else {
-                stop_down = true;
-            }
-        }
-        if stop_up && stop_down {
-            break;
-        }
-    }
-    None
+    let cached = cache.get(row);
+    !cached.has_letters
+        || (structural_has_letters && edge_letter_row_aligns(cached, columns, strict_starts))
 }
 
 fn edge_letter_row_aligns(cached: &CachedRow, columns: &[Column], strict_starts: bool) -> bool {
-    (!strict_starts || cached.respects_strict_fixed_width_cuts(columns))
+    if cached.respects_strict_fixed_width_cuts(columns) {
+        return true;
+    }
+    !strict_starts
         && !columns
             .iter()
             .any(|col| cached.has_internal_blank_in(col.start, col.end))
@@ -1974,6 +2024,63 @@ mod tests {
         let single_clean = detect_for_source(&single_struct_prose, 0).expect("single structural");
         assert_eq!(single_clean.top, 0);
         assert_eq!(single_clean.bottom, 2);
+
+        let single_multiword = super::super::tests::view_with_lines(
+            4,
+            24,
+            &["Name  Val", "alpha 100", "bravo two words", "gamma 300"],
+        );
+        let multiword_table =
+            detect_for_source(&single_multiword, 0).expect("single structural multiword cell");
+        assert_eq!(multiword_table.top, 0);
+        assert_eq!(multiword_table.bottom, 3);
+
+        for lead in ["$ ps aux", "Done running job"] {
+            let leading_prose = super::super::tests::view_with_lines(
+                4,
+                24,
+                &[lead, "Name  Val", "alpha 100", "bravo 200"],
+            );
+            let trimmed = detect_for_source(&leading_prose, 1).expect("trim leading prose");
+            assert_eq!(trimmed.top, 1, "leading prose `{lead}` leaked");
+            assert_eq!(trimmed.bottom, 3);
+        }
+
+        let leading_cmd_arg = super::super::tests::view_with_lines(
+            4,
+            24,
+            &["$ cmd arg", "Name   Val", "alpha1 100", "alpha2 200"],
+        );
+        let trimmed_arg = detect_for_source(&leading_cmd_arg, 1).expect("trim leading cmd arg");
+        assert_eq!(trimmed_arg.top, 1);
+        assert_eq!(trimmed_arg.bottom, 3);
+
+        let footer_single_struct = super::super::tests::view_with_lines(
+            12,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "---",
+                "Done running job",
+            ],
+        );
+        for row in [0, 7, 8, 9] {
+            let detected = detect_for_source(&footer_single_struct, row)
+                .expect("enter deep table with footer");
+            assert_eq!(detected.top, 0);
+            assert_eq!(detected.bottom, 9);
+        }
+        assert!(detect_for_source(&footer_single_struct, 10).is_none());
+        assert!(detect_for_source(&footer_single_struct, 11).is_none());
 
         let long_single_struct = super::super::tests::view_with_lines(
             6,
