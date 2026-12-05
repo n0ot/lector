@@ -190,30 +190,50 @@ define_class!(
     }
 );
 
-/// Precomputed UTF-16 code-unit index to UTF-8 byte-offset table for one text.
-/// Trailing surrogate code units map to `None` so positions inside a surrogate
-/// pair are rejected in O(1).
+/// Sentinel offset marking the trailing code unit of a UTF-16 surrogate pair.
+/// Valid UTF-8 byte offsets are bounded by `isize::MAX`, so `usize::MAX` is
+/// never a valid char boundary.
+const TRAILING_SURROGATE_OFFSET: usize = usize::MAX;
+
+/// Precomputed UTF-16 code-unit index to UTF-8 byte-offset mapping for one text.
+/// ASCII utterances map 1:1 with zero heap allocation; non-ASCII utterances
+/// store one `usize` per UTF-16 code unit (plus the terminal length), using
+/// `TRAILING_SURROGATE_OFFSET` so positions inside a surrogate pair are rejected
+/// in O(1).
 #[derive(Debug)]
-pub(crate) struct Utf16Offsets(Vec<Option<usize>>);
+pub(crate) enum Utf16Offsets {
+    Ascii(usize),
+    Table(Vec<usize>),
+}
 
 impl Utf16Offsets {
     pub(crate) fn new(text: &str) -> Self {
-        let mut offsets = Vec::with_capacity(text.len() + 1);
+        if text.is_ascii() {
+            return Self::Ascii(text.len());
+        }
+        let utf16_len: usize = text.chars().map(char::len_utf16).sum();
+        let mut offsets = Vec::with_capacity(utf16_len + 1);
         for (offset, character) in text.char_indices() {
-            offsets.push(Some(offset));
+            offsets.push(offset);
             if character.len_utf16() == 2 {
-                offsets.push(None);
+                offsets.push(TRAILING_SURROGATE_OFFSET);
             }
         }
-        offsets.push(Some(text.len()));
-        Self(offsets)
+        offsets.push(text.len());
+        Self::Table(offsets)
     }
 
     pub(crate) fn range(&self, location: usize, length: usize) -> Option<(usize, usize)> {
         let end = location.checked_add(length)?;
-        let start = (*self.0.get(location)?)?;
-        let end = (*self.0.get(end)?)?;
-        Some((start, end))
+        match self {
+            Self::Ascii(len) => (end <= *len).then_some((location, end)),
+            Self::Table(offsets) => {
+                let start = *offsets.get(location)?;
+                let end = *offsets.get(end)?;
+                (start != TRAILING_SURROGATE_OFFSET && end != TRAILING_SURROGATE_OFFSET)
+                    .then_some((start, end))
+            }
+        }
     }
 }
 
@@ -296,6 +316,79 @@ mod range_tests {
         let empty = Utf16Offsets::new("");
         assert_eq!(empty.range(0, 0), Some((0, 0)));
         assert_eq!(empty.range(0, 1), None);
+    }
+
+    #[test]
+    fn ascii_utterances_use_inline_length_and_match_reference() {
+        for text in ["", "a", "abc", "one two"] {
+            let offsets = Utf16Offsets::new(text);
+            assert!(
+                matches!(offsets, Utf16Offsets::Ascii(len) if len == text.len()),
+                "expected Ascii({}) for {text:?}, got {offsets:?}",
+                text.len()
+            );
+            for start in 0..=text.len() + 2 {
+                for length in 0..=text.len() + 2 {
+                    assert_eq!(
+                        offsets.range(start, length),
+                        reference_utf16_range_to_utf8(text, start, length),
+                        "mismatch for {text:?} at ({start}, {length})"
+                    );
+                }
+            }
+            for (start, length) in [
+                (usize::MAX, 0),
+                (usize::MAX, 1),
+                (1, usize::MAX),
+                (text.len(), usize::MAX),
+                (usize::MAX, usize::MAX),
+            ] {
+                assert_eq!(
+                    offsets.range(start, length),
+                    reference_utf16_range_to_utf8(text, start, length),
+                    "overflow mismatch for {text:?} at ({start}, {length})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_ascii_tables_size_to_utf16_units_and_match_reference() {
+        for text in ["é", "aé€ z", "🙂", "a🙂é🚀€ z"] {
+            let utf16_len: usize = text.chars().map(char::len_utf16).sum();
+            let offsets = Utf16Offsets::new(text);
+            assert!(
+                matches!(
+                    &offsets,
+                    Utf16Offsets::Table(table)
+                        if table.len() == utf16_len + 1 && table.capacity() == utf16_len + 1
+                ),
+                "expected exact Table({}) for {text:?}, got {offsets:?}",
+                utf16_len + 1
+            );
+            for start in 0..=utf16_len + 2 {
+                for length in 0..=utf16_len + 2 {
+                    assert_eq!(
+                        offsets.range(start, length),
+                        reference_utf16_range_to_utf8(text, start, length),
+                        "mismatch for {text:?} at ({start}, {length})"
+                    );
+                }
+            }
+            for (start, length) in [
+                (usize::MAX, 0),
+                (usize::MAX, 1),
+                (1, usize::MAX),
+                (utf16_len, usize::MAX),
+                (usize::MAX, usize::MAX),
+            ] {
+                assert_eq!(
+                    offsets.range(start, length),
+                    reference_utf16_range_to_utf8(text, start, length),
+                    "overflow mismatch for {text:?} at ({start}, {length})"
+                );
+            }
+        }
     }
 
     #[test]
