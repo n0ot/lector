@@ -1066,17 +1066,111 @@ mod tests {
         assert!(!table.is_structural_row(1));
         assert!(table.is_structural_row(2));
 
+        let mid_col0 = table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("row 1 col 0");
         let mid_col1 = table
             .cell_at(HistoryPosition { row: 1, col: 4 })
             .expect("row 1 col 1");
+        let mid_col2 = table
+            .cell_at(HistoryPosition { row: 1, col: 7 })
+            .expect("row 1 col 2");
+        assert_eq!(table.row_number(mid_col0), Some(2));
+        assert_eq!(table.text(mid_col0), "400");
         assert_eq!(table.row_number(mid_col1), Some(2));
         assert_eq!(table.text(mid_col1), "50");
+        assert_eq!(table.row_number(mid_col2), Some(2));
+        assert_eq!(table.text(mid_col2), "600");
 
         let last_col0 = table
             .cell_at(HistoryPosition { row: 3, col: 0 })
             .expect("row 3 col 0");
         assert_eq!(table.row_number(last_col0), Some(3));
         assert_eq!(table.text(last_col0), "70");
+
+        let edge_doc = document_crlf(&[
+            "$ ps aux",
+            "400 50 600",
+            "10  20  30",
+            "70  80  90",
+            "400 50 600",
+            "Done running job",
+        ]);
+        let edge_table = ReviewTable::detect(&edge_doc, HistoryPosition { row: 2, col: 0 })
+            .expect("blank-detected table with leading/trailing single-space rows");
+        assert_eq!(edge_table.dimensions(), (4, 3));
+        assert!(!edge_table.contains_row(0));
+        assert!(!edge_table.contains_row(5));
+        let first_c0 = edge_table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("leading single-space col 0");
+        let first_c2 = edge_table
+            .cell_at(HistoryPosition { row: 1, col: 7 })
+            .expect("leading single-space col 2");
+        let last_c0 = edge_table
+            .cell_at(HistoryPosition { row: 4, col: 0 })
+            .expect("trailing single-space col 0");
+        let last_c2 = edge_table
+            .cell_at(HistoryPosition { row: 4, col: 7 })
+            .expect("trailing single-space col 2");
+        assert_eq!(edge_table.text(first_c0), "400");
+        assert_eq!(edge_table.text(first_c2), "600");
+        assert_eq!(edge_table.text(last_c0), "400");
+        assert_eq!(edge_table.text(last_c2), "600");
+    }
+
+    #[test]
+    fn empty_multi_column_pipe_rows_and_banners_preserve_table_boundaries_in_review() {
+        for rows in [
+            ["| a | 1 |", "|   |   |", "| b | 2 |"],
+            ["│ a │ 1 │", "│   │   │", "│ b │ 2 │"],
+        ] {
+            let doc = document_crlf(&rows);
+            let table = ReviewTable::detect(&doc, HistoryPosition { row: 0, col: 2 })
+                .expect("detect pipe table with empty row");
+            assert_eq!(table.dimensions(), (3, 2));
+            assert!(!table.is_structural_row(1));
+            let row1_c0 = table
+                .cell_at(HistoryPosition { row: 1, col: 2 })
+                .expect("row 1 col 0");
+            assert_eq!(table.row_number(row1_c0), Some(2));
+            assert_eq!(table.label(row1_c0), "column 1");
+        }
+
+        let separated = document_crlf(&[
+            "| H1 | V1 |",
+            "| -- | -- |",
+            "| a1 | 10 |",
+            "| Summary |",
+            "| H2 | V2 |",
+            "| -- | -- |",
+            "| b1 | 20 |",
+        ]);
+        let first = ReviewTable::detect(&separated, HistoryPosition { row: 2, col: 2 })
+            .expect("first pipe table");
+        assert_eq!(first.dimensions(), (1, 2));
+        assert!(!first.contains_row(4));
+        assert_eq!(
+            first.label(
+                first
+                    .cell_at(HistoryPosition { row: 2, col: 2 })
+                    .expect("first data cell")
+            ),
+            "H1"
+        );
+
+        let second = ReviewTable::detect(&separated, HistoryPosition { row: 6, col: 2 })
+            .expect("second pipe table");
+        assert_eq!(second.dimensions(), (1, 2));
+        assert!(!second.contains_row(2));
+        assert_eq!(
+            second.label(
+                second
+                    .cell_at(HistoryPosition { row: 6, col: 2 })
+                    .expect("second data cell")
+            ),
+            "H2"
+        );
     }
 
     #[test]

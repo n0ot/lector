@@ -1003,10 +1003,10 @@ mod tests {
         assert_eq!(view.review_cursor_position().0, 4);
         assert_eq!(output.borrow().as_slice(), ["2"]);
 
-        // Manual setup over all-single-space rows navigates every data row and column.
+        // Manual setup over single-space rows stops before trailing prose crossing a tabstop.
         let (mut sr, output) = screen_reader();
-        let mut view = View::new(4, 16);
-        view.process_changes(b"ID Val Tag\r\na1 100 ok\r\nb2 200 go");
+        let mut view = View::new(5, 16);
+        view.process_changes(b"ID Val Tag\r\na1 100 ok\r\nb2 200 go\r\n$ done");
         view.set_review_cursor_position((0, 0));
         super::start_setup(&mut sr, &mut view).unwrap();
         view.set_review_cursor_position((0, 3));
@@ -1031,5 +1031,10 @@ mod tests {
         row_move(&mut sr, &mut view, RowMove::Next).unwrap();
         assert_eq!(view.review_cursor_position().0, 2);
         assert_eq!(output.borrow().as_slice(), ["200"]);
+
+        output.borrow_mut().clear();
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 2);
+        assert_eq!(output.borrow().as_slice(), ["bottom"]);
     }
 }

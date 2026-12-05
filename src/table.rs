@@ -764,15 +764,33 @@ mod tests {
     #[test]
     fn separator_rows_accept_table_punctuation_but_reject_content() {
         let view = view_with_lines(
-            4,
+            6,
             16,
-            &["---+===|___:::", " - = + | _ : ", "", "-- data --"],
+            &[
+                "---+===|___:::",
+                " - = + | _ : ",
+                "",
+                "-- data --",
+                "|   |   |",
+                "│   │   │",
+            ],
         );
 
         assert!(is_separator_row(&view, 0));
         assert!(is_separator_row(&view, 1));
         assert!(!is_separator_row(&view, 2));
         assert!(!is_separator_row(&view, 3));
+        assert!(!is_separator_row(&view, 4));
+        assert!(!is_separator_row(&view, 5));
+
+        let empty_pipe = view_with_lines(3, 16, &["| a | 1 |", "|   |   |", "| b | 2 |"]);
+        let model = detect(&empty_pipe, 0).expect("detect pipe table with empty bordered row");
+        assert_eq!(model.header_row(), None);
+        assert_eq!(model.top(), 0);
+        assert_eq!(model.bottom(), 2);
+        assert!(!model.is_skippable_row(&empty_pipe, 1));
+        assert_eq!(model.next_data_row(&empty_pipe, 0), Some(1));
+        assert_eq!(model.next_data_row(&empty_pipe, 1), Some(2));
     }
 
     #[test]
@@ -1015,33 +1033,98 @@ mod tests {
         assert!(!model.is_skippable_row(&view, 1));
         assert!(model.is_skippable_row(&view, 2));
         assert!(!model.is_skippable_row(&view, 3));
+        assert_eq!(model.cell_text(&view, 1, 0), "400");
+        assert_eq!(model.cell_text(&view, 1, 1), "50");
+        assert_eq!(model.cell_text(&view, 1, 2), "600");
         assert_eq!(model.next_data_row(&view, 0), Some(1));
         assert_eq!(model.next_data_row(&view, 1), Some(3));
         assert_eq!(model.prev_data_row(&view, 3), Some(1));
+
+        let edge_rows = view_with_lines(
+            6,
+            24,
+            &[
+                "$ ps aux",
+                "400 50 600",
+                "10  20  30",
+                "70  80  90",
+                "400 50 600",
+                "Done running job",
+            ],
+        );
+        let edge_model = detect(&edge_rows, 2).expect("detect table with edge single-space rows");
+        assert_eq!(edge_model.top(), 1);
+        assert_eq!(edge_model.bottom(), 4);
+        assert_eq!(edge_model.cell_text(&edge_rows, 1, 0), "400");
+        assert_eq!(edge_model.cell_text(&edge_rows, 1, 1), "50");
+        assert_eq!(edge_model.cell_text(&edge_rows, 1, 2), "600");
+        assert_eq!(edge_model.cell_text(&edge_rows, 4, 0), "400");
+        assert_eq!(edge_model.cell_text(&edge_rows, 4, 1), "50");
+        assert_eq!(edge_model.cell_text(&edge_rows, 4, 2), "600");
+
+        let unaligned_prose = view_with_lines(3, 16, &["10  20", "alpha beta", "30  40"]);
+        let prose_model = detect(&unaligned_prose, 0).expect("detect table around prose");
+        assert!(prose_model.is_skippable_row(&unaligned_prose, 1));
+    }
+
+    #[test]
+    fn single_cell_banner_keeps_two_headed_pipe_tables_separate_in_live_mode() {
+        let view = view_with_lines(
+            7,
+            24,
+            &[
+                "| H1 | V1 |",
+                "| -- | -- |",
+                "| a1 | 10 |",
+                "| Summary |",
+                "| H2 | V2 |",
+                "| -- | -- |",
+                "| b1 | 20 |",
+            ],
+        );
+        let first = detect(&view, 0).expect("first table");
+        assert_eq!(first.top(), 0);
+        assert_eq!(first.bottom(), 2);
+        assert_eq!(first.header_row(), Some(0));
+
+        let second = detect(&view, 6).expect("second table");
+        assert_eq!(second.top(), 4);
+        assert_eq!(second.bottom(), 6);
+        assert_eq!(second.header_row(), Some(4));
     }
 
     #[test]
     fn manual_tabstop_tables_support_single_space_and_packed_rows_in_live_mode() {
-        let single_space =
-            view_with_lines(5, 16, &["ID Val Tag", "a1 100 ok", "b2 200 go", "$ ", ""]);
-        let model = detect_manual_from_header(&single_space, 0, &[3, 7])
+        let single_space = view_with_lines(
+            6,
+            16,
+            &[
+                "$ cmd",
+                "ID Val Tag",
+                "a1 100 ok",
+                "b2 200 go",
+                "$ done",
+                "$ ",
+            ],
+        );
+        let model = detect_manual_from_header(&single_space, 1, &[3, 7])
             .expect("detect single-space manual table");
-        assert_eq!(model.top(), 0);
-        assert_eq!(model.bottom(), 2);
-        assert_eq!(model.header_row(), Some(0));
+        assert_eq!(model.top(), 1);
+        assert_eq!(model.bottom(), 3);
+        assert_eq!(model.header_row(), Some(1));
         assert_eq!(model.column_count(), 3);
-        assert!(!model.is_skippable_row(&single_space, 0));
         assert!(!model.is_skippable_row(&single_space, 1));
         assert!(!model.is_skippable_row(&single_space, 2));
-        assert_eq!(model.next_data_row(&single_space, 0), Some(1));
+        assert!(!model.is_skippable_row(&single_space, 3));
         assert_eq!(model.next_data_row(&single_space, 1), Some(2));
-        assert_eq!(model.next_data_row(&single_space, 2), None);
-        assert_eq!(model.cell_text(&single_space, 1, 0), "a1");
-        assert_eq!(model.cell_text(&single_space, 1, 1), "100");
-        assert_eq!(model.cell_text(&single_space, 1, 2), "ok");
-        assert_eq!(model.cell_text(&single_space, 2, 0), "b2");
-        assert_eq!(model.cell_text(&single_space, 2, 1), "200");
-        assert_eq!(model.cell_text(&single_space, 2, 2), "go");
+        assert_eq!(model.next_data_row(&single_space, 2), Some(3));
+        assert_eq!(model.next_data_row(&single_space, 3), None);
+        assert_eq!(model.cell_text(&single_space, 2, 0), "a1");
+        assert_eq!(model.cell_text(&single_space, 2, 1), "100");
+        assert_eq!(model.cell_text(&single_space, 2, 2), "ok");
+        assert_eq!(model.cell_text(&single_space, 3, 0), "b2");
+        assert_eq!(model.cell_text(&single_space, 3, 1), "200");
+        assert_eq!(model.cell_text(&single_space, 3, 2), "go");
 
         let packed = view_with_lines(
             4,
@@ -1059,6 +1142,22 @@ mod tests {
         assert_eq!(packed_model.cell_text(&packed, 1, 0), "20261205");
         assert_eq!(packed_model.cell_text(&packed, 1, 1), "IN");
         assert_eq!(packed_model.cell_text(&packed, 1, 2), "ok");
+
+        let packed_three = view_with_lines(
+            3,
+            16,
+            &["DATE    LVL MSG", "20261205INFok", "20261206WRNgo"],
+        );
+        let packed_three_model = detect_manual_from_header(&packed_three, 0, &[8, 11])
+            .expect("detect mixed packed manual table");
+        assert_eq!(packed_three_model.top(), 0);
+        assert_eq!(packed_three_model.bottom(), 2);
+        assert_eq!(
+            packed_three_model.cell_text(&packed_three, 1, 0),
+            "20261205"
+        );
+        assert_eq!(packed_three_model.cell_text(&packed_three, 1, 1), "INF");
+        assert_eq!(packed_three_model.cell_text(&packed_three, 1, 2), "ok");
     }
 
     #[test]
