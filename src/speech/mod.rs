@@ -240,6 +240,25 @@ pub trait Driver {
         Ok(())
     }
 
+    /// Borrow a nonblocking OS descriptor whose readability signals idle
+    /// backend activity or EOF, paired with a monotonic generation ID so
+    /// workers detect replacement even if the OS reuses an fd number.
+    fn event_source(&self) -> Option<(u64, std::os::fd::BorrowedFd<'_>)> {
+        None
+    }
+
+    /// Whether buffered backend notifications or deferred failures are ready
+    /// to consume immediately without waiting on `event_source`.
+    fn has_pending_events(&self) -> bool {
+        false
+    }
+
+    /// Earliest scheduled deadline at which idle `poll()` work should run, or
+    /// `None` when completely idle without active timers.
+    fn next_poll_deadline(&self) -> Option<Instant> {
+        None
+    }
+
     /// Whether separate non-interrupting submissions have an evidence-backed
     /// ordering mechanism. False is the conservative default: callers can
     /// still speak, but must keep one announcement in one utterance.

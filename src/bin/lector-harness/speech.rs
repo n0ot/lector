@@ -15,7 +15,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct State {
@@ -30,6 +30,7 @@ struct State {
     sound_cues: bool,
     resumable_pause: bool,
     hold_active: bool,
+    complete_after: Option<Duration>,
     generation: u64,
     identity: String,
     crash_speak: bool,
@@ -39,6 +40,7 @@ struct State {
     rpc_error_methods: BTreeSet<String>,
     initialized: bool,
     notifications: VecDeque<ServerNotification>,
+    pending_completions: VecDeque<(Instant, UtteranceId)>,
 }
 
 #[derive(Default)]
@@ -49,6 +51,7 @@ struct Options {
     sound_cues: bool,
     resumable_pause: bool,
     hold_active: bool,
+    complete_after: Option<Duration>,
     speech_log: Option<PathBuf>,
     rpc_log: Option<PathBuf>,
     lifecycle_state: Option<PathBuf>,
@@ -69,6 +72,13 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--sound-cues" => options.sound_cues = true,
             "--resumable-pause" => options.resumable_pause = true,
             "--hold-active" => options.hold_active = true,
+            "--complete-after-ms" => {
+                let raw = required_arg(&mut args, "--complete-after-ms")?;
+                let ms = raw.parse::<u64>().map_err(|error| {
+                    anyhow::anyhow!("invalid --complete-after-ms {raw:?}: {error}")
+                })?;
+                options.complete_after = Some(Duration::from_millis(ms));
+            }
             "--adversary" => {
                 options.adversary = Some(required_arg(&mut args, "--adversary")?);
             }
@@ -180,6 +190,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         sound_cues: options.sound_cues,
         resumable_pause: options.resumable_pause,
         hold_active: options.hold_active,
+        complete_after: options.complete_after,
         generation,
         identity: options.identity,
         crash_speak: options.crash_speak_generations.contains(&generation),
@@ -191,11 +202,12 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         rpc_error_methods: options.rpc_error_methods,
         initialized: false,
         notifications: VecDeque::new(),
+        pending_completions: VecDeque::new(),
     };
     let state = RefCell::new(state);
     run_server_with_tick(
         |req| handle_request(req, &mut state.borrow_mut()),
-        || state.borrow_mut().notifications.drain(..).collect(),
+        || drain_tick_notifications(&mut state.borrow_mut()),
     )?;
     Ok(())
 }
@@ -502,28 +514,55 @@ fn stub_capabilities(sound_cues: bool, resumable_pause: bool) -> SpeechCapabilit
 }
 
 fn queue_stub_lifecycle(state: &mut State, utterance_id: UtteranceId, include_ended: bool) {
-    let mut events = vec![(0, "started", None)];
-    if include_ended {
-        events.push((1, "ended", Some("completed".to_owned())));
+    push_stub_event(state, &utterance_id, 0, "started", None);
+    if let Some(delay) = state.complete_after {
+        state
+            .pending_completions
+            .push_back((Instant::now() + delay, utterance_id));
+    } else if include_ended {
+        push_stub_event(state, &utterance_id, 1, "ended", Some("completed"));
     }
-    for (sequence, kind, reason) in events {
-        let event = SpeechEventNotification {
-            utterance_id: utterance_id.clone(),
-            sequence,
-            event: SpeechEventPayload {
-                kind: kind.to_owned(),
-                position: None,
-                reason,
-                message: None,
-                extensions: BTreeMap::new(),
-            },
-        };
-        if let Ok(params) = serde_json::to_value(event) {
-            state
-                .notifications
-                .push_back(ServerNotification::new("speech.event", params));
-        }
+}
+
+fn push_stub_event(
+    state: &mut State,
+    utterance_id: &UtteranceId,
+    sequence: u64,
+    kind: &str,
+    reason: Option<&str>,
+) {
+    let event = SpeechEventNotification {
+        utterance_id: utterance_id.clone(),
+        sequence,
+        event: SpeechEventPayload {
+            kind: kind.to_owned(),
+            position: None,
+            reason: reason.map(ToOwned::to_owned),
+            message: None,
+            extensions: BTreeMap::new(),
+        },
+    };
+    if let Ok(params) = serde_json::to_value(event) {
+        state
+            .notifications
+            .push_back(ServerNotification::new("speech.event", params));
     }
+}
+
+fn drain_tick_notifications(state: &mut State) -> Vec<ServerNotification> {
+    let now = Instant::now();
+    while state
+        .pending_completions
+        .front()
+        .is_some_and(|(ready_at, _)| now >= *ready_at)
+    {
+        let (_, utterance_id) = state
+            .pending_completions
+            .pop_front()
+            .expect("checked pending completion");
+        push_stub_event(state, &utterance_id, 1, "ended", Some("completed"));
+    }
+    state.notifications.drain(..).collect()
 }
 
 fn stub_log_error(error: io::Error) -> RpcError {

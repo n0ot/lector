@@ -190,6 +190,14 @@ impl ResponseFrames {
         Ok(None)
     }
 
+    fn has_ready_work(&self) -> bool {
+        self.pending.len() >= MAX_RPC_FRAME_BYTES
+            || self
+                .pending
+                .get(self.scanned..)
+                .is_some_and(|rest| rest.contains(&b'\n'))
+    }
+
     /// Returns false when the nonblocking pipe has no more readable bytes.
     /// EOF, including a truncated final frame, remains a transport failure.
     fn read_from(&mut self, reader: &mut impl Read, operation: &'static str) -> Result<bool> {
@@ -215,6 +223,14 @@ struct EventInbox {
 }
 
 impl EventInbox {
+    fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.deferred_error.is_none()
+    }
+
+    fn has_deferred_error(&self) -> bool {
+        self.deferred_error.is_some()
+    }
+
     fn push(&mut self, event: SpeechEventNotification) {
         self.pending.push_back(event);
     }
@@ -946,8 +962,19 @@ impl Host for ProcDriver {
         self.deserialize_result("speech.setVoice", result)
     }
 
+    fn event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        (!self.unavailable).then(|| self.stdout.as_fd())
+    }
+
+    fn has_pending_events(&self) -> bool {
+        self.unavailable || !self.event_inbox.is_empty() || self.response_buf.has_ready_work()
+    }
+
     fn take_events(&mut self) -> DriverResult<Vec<SpeechEventNotification>> {
-        if let Some(result) = self.event_inbox.take_ready() {
+        if (self.event_inbox.has_deferred_error()
+            || (self.unavailable && !self.event_inbox.pending.is_empty()))
+            && let Some(result) = self.event_inbox.take_ready()
+        {
             return result.map_err(Into::into);
         }
         if self.unavailable {
@@ -1414,5 +1441,44 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(error, Error::Rpc { code: -1, .. }));
+    }
+
+    #[test]
+    fn buffered_frames_and_inbox_state_report_pending_work_without_spinning() {
+        let mut frames = ResponseFrames::default();
+        assert!(!frames.has_ready_work());
+
+        let mut partial = b"{\"jsonrpc\":\"2.0\"".as_slice();
+        assert!(frames.read_from(&mut partial, "simulated read").unwrap());
+        assert!(!frames.has_ready_work());
+        assert!(frames.next_frame().unwrap().is_none());
+        assert!(!frames.has_ready_work());
+
+        let mut rest = b",\"method\":\"speech.event\"}\n".as_slice();
+        assert!(frames.read_from(&mut rest, "simulated read").unwrap());
+        assert!(frames.has_ready_work());
+        assert!(frames.next_frame().unwrap().is_some());
+        assert!(!frames.has_ready_work());
+
+        let oversized = vec![b'x'; MAX_RPC_FRAME_BYTES];
+        let mut oversized_slice = oversized.as_slice();
+        while !oversized_slice.is_empty() {
+            assert!(
+                frames
+                    .read_from(&mut oversized_slice, "simulated read")
+                    .unwrap()
+            );
+        }
+        assert!(frames.has_ready_work());
+
+        let mut inbox = EventInbox::default();
+        assert!(inbox.is_empty());
+        assert!(!inbox.has_deferred_error());
+        inbox.defer_error(Error::Closed);
+        assert!(!inbox.is_empty());
+        assert!(inbox.has_deferred_error());
+        assert!(matches!(inbox.take_ready(), Some(Err(Error::Closed))));
+        assert!(inbox.is_empty());
+        assert!(!inbox.has_deferred_error());
     }
 }

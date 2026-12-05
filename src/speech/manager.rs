@@ -100,6 +100,19 @@ pub trait Host {
         Err(anyhow!("speech host cannot select voices"))
     }
     fn take_events(&mut self) -> Result<Vec<SpeechEventNotification>>;
+
+    /// Borrow the nonblocking OS descriptor whose readability signals
+    /// asynchronous host events or EOF, if this host is backed by one.
+    fn event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        None
+    }
+
+    /// Whether buffered notifications, complete frames, or a deferred
+    /// transport failure can be drained immediately without waiting on
+    /// `event_fd`.
+    fn has_pending_events(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,6 +190,15 @@ impl SpeechManager {
     /// matched the active utterance and passed sequence validation enter it.
     pub fn take_reader_events(&mut self) -> Vec<ReaderSpeechEvent> {
         self.reader_events.drain(..).collect()
+    }
+
+    /// Return the next timer deadline requiring idle polling, if any.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        match self.deferred_start {
+            Some(DeferredStart::ParagraphDelay { ready_at }) => Some(ready_at),
+            Some(DeferredStart::PausedBeforeNext) | None => None,
+        }
     }
 
     pub fn submit(
@@ -2137,5 +2159,63 @@ mod tests {
 
         manager.poll(&mut host).unwrap();
         assert_eq!(host.calls, [Call::Speak(one, "one".to_owned())]);
+    }
+
+    #[test]
+    fn next_deadline_tracks_paragraph_delay_pause_and_cancellation() {
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let first = UtteranceId::new("first");
+        let second = UtteranceId::new("second");
+        let base = Instant::now();
+
+        assert_eq!(manager.next_deadline(), None);
+        manager
+            .submit(&mut host, first.clone(), "first".to_owned(), false)
+            .unwrap();
+        manager
+            .submit_with_boundary(
+                &mut host,
+                second.clone(),
+                "second".to_owned(),
+                false,
+                UtteranceBoundary::Paragraph(PARAGRAPH_PAUSE),
+            )
+            .unwrap();
+        assert_eq!(manager.next_deadline(), None);
+
+        host.events.push(FakeHost::ended(&first, 1));
+        manager.poll_at(&mut host, base).unwrap();
+        assert_eq!(manager.next_deadline(), Some(base + PARAGRAPH_PAUSE));
+
+        manager.pause(&mut host).unwrap();
+        assert_eq!(manager.next_deadline(), None);
+
+        manager.resume(&mut host).unwrap();
+        assert_eq!(manager.next_deadline(), None);
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(first.clone(), "first".to_owned()),
+                Call::Speak(second.clone(), "second".to_owned()),
+            ]
+        );
+
+        let third = UtteranceId::new("third");
+        manager
+            .submit_with_boundary(
+                &mut host,
+                third,
+                "third".to_owned(),
+                false,
+                UtteranceBoundary::Paragraph(PARAGRAPH_PAUSE),
+            )
+            .unwrap();
+        host.events.push(FakeHost::ended(&second, 1));
+        manager.poll_at(&mut host, base + PARAGRAPH_PAUSE).unwrap();
+        assert_eq!(manager.next_deadline(), Some(base + PARAGRAPH_PAUSE * 2));
+
+        manager.cancel(&mut host).unwrap();
+        assert_eq!(manager.next_deadline(), None);
     }
 }
