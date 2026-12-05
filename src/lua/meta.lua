@@ -3,12 +3,34 @@ local callbacks = ...
 -- LuaJIT 2.1 builds without 5.2 compat ignore __pairs in stock pairs(), so
 -- wrap global pairs() while leaving next() raw for proxy tables.
 local orig_pairs = pairs
+local orig_getmetatable = getmetatable
+local rawequal = rawequal
+local rawget = rawget
+local select = select
+local type = type
+local tbl_lector_symbols_mt
+local tbl_lector_symbols
+
+local function resolve_pairs_metamethod(value)
+    local value_type = type(value)
+    if value_type ~= "table" and value_type ~= "userdata" then
+        return nil
+    end
+    if orig_getmetatable(value) == nil then
+        return nil
+    end
+    if rawequal(value, tbl_lector_symbols) then
+        return rawget(tbl_lector_symbols_mt, "__pairs")
+    end
+    return callbacks.get_pairs_metamethod(value)
+end
+
 local function pairs_with_metamethod(...)
     if select("#", ...) == 0 then
         return orig_pairs()
     end
     local value = ...
-    local metamethod = callbacks.get_pairs_metamethod(value)
+    local metamethod = resolve_pairs_metamethod(value)
     if metamethod ~= nil then
         return metamethod(value)
     end
@@ -50,7 +72,7 @@ local function set_binding(key, binding_def)
     callbacks.set_binding(key, binding_def)
 end
 
-local tbl_lector_symbols_mt = {
+tbl_lector_symbols_mt = {
     __index = function(_, k)
         if type(k) ~= "string" then
             error("symbol name must be a string for indexing", 2)
@@ -64,7 +86,7 @@ local tbl_lector_symbols_mt = {
         return orig_pairs(callbacks.get_symbols_snapshot())
     end,
 }
-local tbl_lector_symbols = setmetatable({}, tbl_lector_symbols_mt)
+tbl_lector_symbols = setmetatable({}, tbl_lector_symbols_mt)
 
 local tbl_lector_bindings_mt = {
     __index = function(_, k)
@@ -378,16 +400,21 @@ local tbl_lector_mt = {
             if type(v) ~= "table" then
                 error("lector.symbols must be assigned a table", 2)
             end
-            if v == tbl_lector_symbols then
+            if rawequal(v, tbl_lector_symbols) then
                 return
             end
 
             local entries = v
-            if callbacks.get_pairs_metamethod(v) ~= nil then
+            local iter, state, init
+            local metamethod = resolve_pairs_metamethod(v)
+            if metamethod ~= nil then
                 entries = {}
+                iter, state, init = metamethod(v)
+            else
+                iter, state, init = orig_pairs(v)
             end
 
-            for symbol, replacement_def in pairs_with_metamethod(v) do
+            for symbol, replacement_def in iter, state, init do
                 if type(symbol) ~= "string" then
                     error("lector.symbols table keys must be strings. Found key of type: " .. type(symbol), 2)
                 end
@@ -396,8 +423,13 @@ local tbl_lector_mt = {
                         "lector.symbols table values must be tables of format {replacement, level, include_original, repeat}. Error at key: '" ..
                         tostring(symbol) .. "'", 2)
                 end
-                if entries ~= v then
-                    entries[symbol] = replacement_def
+                if not rawequal(entries, v) then
+                    entries[symbol] = {
+                        replacement_def[1],
+                        replacement_def[2],
+                        replacement_def[3],
+                        replacement_def[4],
+                    }
                 end
             end
 

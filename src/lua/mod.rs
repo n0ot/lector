@@ -1997,49 +1997,302 @@ mod tests {
                 end
                 assert(sum == 3)
 
-                -- Protected metatable without __pairs still falls back to raw next().
-                local locked_plain = setmetatable({ x = 10 }, { __metatable = "locked" })
-                local lx, lv = pairs(locked_plain)(locked_plain, nil)
-                assert(lx == "x" and lv == 10)
+                    -- Protected metatable without __pairs still falls back to raw next().
+                    local locked_plain = setmetatable({ x = 10 }, { __metatable = "locked" })
+                    local lx, lv = pairs(locked_plain)(locked_plain, nil)
+                    assert(lx == "x" and lv == 10)
 
-                -- Protected metatable with __pairs still invokes __pairs.
-                local locked_custom = setmetatable({}, {
-                    __metatable = "locked",
-                    __pairs = function()
-                        local done = false
-                        return function()
-                            if not done then
-                                done = true
-                                return "k", "v"
+                    -- __metatable = false without __pairs falls back to raw next().
+                    local false_locked_plain = setmetatable({ x = 11 }, { __metatable = false })
+                    local flx, flv = pairs(false_locked_plain)(false_locked_plain, nil)
+                    assert(flx == "x" and flv == 11)
+
+                    -- __metatable = false with __pairs still invokes real __pairs.
+                    local false_locked_custom = setmetatable({}, {
+                        __metatable = false,
+                        __pairs = function()
+                            return next, { real = 1 }, nil
+                        end,
+                    })
+                    local fiter, fstate, finit = pairs(false_locked_custom)
+                    local fk, fv = fiter(fstate, finit)
+                    assert(fk == "real" and fv == 1)
+
+                    -- __metatable = { __pairs = decoy } or { __metatable = getmetatable(lector.symbols) }
+                    -- cannot spoof __pairs when real __pairs is absent or distinct.
+                    local decoy_called = false
+                    local decoy = function()
+                        decoy_called = true
+                        return next, { spoofed = 1 }, nil
+                    end
+                    local decoy_only = setmetatable({ raw = 2 }, {
+                        __metatable = { __pairs = decoy },
+                    })
+                    local diter, dstate, dinit = pairs(decoy_only)
+                    local dk, dv = diter(dstate, dinit)
+                    assert(not decoy_called and dk == "raw" and dv == 2)
+
+                    local symbols_mt_spoof = setmetatable({ raw = 5 }, {
+                        __metatable = getmetatable(lector.symbols),
+                    })
+                    local siter, sstate, sinit = pairs(symbols_mt_spoof)
+                    local sk, sv = siter(sstate, sinit)
+                    assert(sk == "raw" and sv == 5)
+
+                    local decoy_with_real = setmetatable({ raw = 2 }, {
+                        __metatable = { __pairs = decoy },
+                        __pairs = function()
+                            return next, { real = 3 }, nil
+                        end,
+                    })
+                    local riter, rstate, rinit = pairs(decoy_with_real)
+                    local rk, rv = riter(rstate, rinit)
+                    assert(not decoy_called and rk == "real" and rv == 3)
+
+                    -- Non-callable __pairs raises an error instead of falling back to next().
+                    local bad_pairs = setmetatable({ raw = 1 }, { __pairs = false })
+                    assert(not pcall(function() pairs(bad_pairs) end))
+
+                    -- Protected metatable with __pairs still invokes __pairs.
+                    local locked_custom = setmetatable({}, {
+                        __metatable = "locked",
+                        __pairs = function()
+                            local done = false
+                            return function()
+                                if not done then
+                                    done = true
+                                    return "k", "v"
+                                end
                             end
-                        end
-                    end,
-                })
-                local out = {}
-                for k, v in pairs(locked_custom) do
-                    out[k] = v
-                end
-                assert(out.k == "v")
+                        end,
+                    })
+                    local out = {}
+                    for k, v in pairs(locked_custom) do
+                        out[k] = v
+                    end
+                    assert(out.k == "v")
 
-                -- Callable table as __pairs works.
-                local callable_mt = setmetatable({}, {
-                    __call = function(_, tbl)
-                        return next, { z = tbl.hidden }, nil
-                    end,
-                })
-                local custom = setmetatable({ hidden = 42 }, { __pairs = callable_mt })
-                local kz, vz = pairs(custom)
-                local key, val = kz(vz, nil)
-                assert(key == "z" and val == 42)
+                    -- Custom __pairs passes through (iter, state, init) and 4 return values.
+                    local multi_ret = setmetatable({}, {
+                        __pairs = function()
+                            return function(state, prev)
+                                local next_idx = prev + 1
+                                if state[next_idx] ~= nil then
+                                    return next_idx, state[next_idx]
+                                end
+                            end, { "first", "second" }, 0, "extra"
+                        end,
+                    })
+                    local r1, r2, r3, r4 = pairs(multi_ret)
+                    assert(type(r1) == "function" and type(r2) == "table" and r3 == 0 and r4 == "extra")
+                    local collected = {}
+                    for idx, val in pairs(multi_ret) do
+                        collected[idx] = val
+                    end
+                    assert(collected[1] == "first" and collected[2] == "second")
 
-                -- Invalid inputs preserve standard LuaJIT pairs() errors.
-                assert(not pcall(function() pairs() end))
-                assert(not pcall(function() pairs(nil) end))
-                assert(not pcall(function() pairs(123) end))
-                assert(not pcall(function() pairs("abc") end))
-            "#,
+                    -- Callable table as __pairs works.
+                    local callable_mt = setmetatable({}, {
+                        __call = function(_, tbl)
+                            return next, { z = tbl.hidden }, nil
+                        end,
+                    })
+                    local custom = setmetatable({ hidden = 42 }, { __pairs = callable_mt })
+                    local kz, vz = pairs(custom)
+                    local key, val = kz(vz, nil)
+                    assert(key == "z" and val == 42)
+
+                    -- debug library stays hidden from Lua scripts.
+                    assert(debug == nil)
+                    assert(package.loaded.debug == nil)
+                    assert(not pcall(require, "debug"))
+
+                    -- newproxy(true) userdata with __pairs works (including protected metatable
+                    -- and decoy protection), and newproxy(false) fails like stock pairs().
+                    assert(type(newproxy) == "function")
+                    assert(not pcall(function() pairs(newproxy(false)) end))
+                    local proxy_ud = newproxy(true)
+                    local proxy_mt = getmetatable(proxy_ud)
+                    proxy_mt.__pairs = function()
+                        return next, { ud_key = "ud_val" }, nil
+                    end
+                    proxy_mt.__metatable = { __pairs = decoy }
+                    local ud_out = {}
+                    for k, v in pairs(proxy_ud) do
+                        ud_out[k] = v
+                    end
+                    assert(not decoy_called and ud_out.ud_key == "ud_val")
+
+                    -- Invalid inputs preserve standard LuaJIT pairs() errors.
+                    assert(not pcall(function() pairs() end))
+                    assert(not pcall(function() pairs(nil) end))
+                    assert(not pcall(function() pairs(123) end))
+                    assert(not pcall(function() pairs("abc") end))
+                "#,
         )
+        .set_name("pairs_test.lua")
         .exec()
         .unwrap();
+    }
+
+    #[test]
+    fn symbols_assignment_handles_eq_metamethods_reused_descriptors_and_error_lines() {
+        let mut reader = screen_reader();
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r##"
+                    -- Distinct table whose __eq returns true must not skip replacement.
+                    local shared_eq = function()
+                        return true
+                    end
+                    getmetatable(lector.symbols).__eq = shared_eq
+                    local eq_spoof = setmetatable({
+                        ["*"] = { "star", "all", "never", false },
+                    }, {
+                        __eq = shared_eq,
+                    })
+                    assert(eq_spoof == lector.symbols)
+                    lector.symbols = eq_spoof
+                    getmetatable(lector.symbols).__eq = nil
+                    assert(lector.symbols["*"][1] == "star")
+                    assert(lector.symbols["!"] == nil)
+
+                    -- Reused/mutated descriptor table in __pairs snapshots each yield.
+                    local shared_desc = { "alpha", "all", "never", false }
+                    local reused_proxy = setmetatable({}, {
+                        __pairs = function()
+                            local step = 0
+                            return function()
+                                step = step + 1
+                                if step == 1 then
+                                    shared_desc[1] = "alpha"
+                                    shared_desc[2] = "all"
+                                    shared_desc[3] = "never"
+                                    shared_desc[4] = false
+                                    return "a", shared_desc
+                                elseif step == 2 then
+                                    shared_desc[1] = "beta"
+                                    shared_desc[2] = "some"
+                                    shared_desc[3] = "after"
+                                    shared_desc[4] = true
+                                    return "b", shared_desc
+                                end
+                            end
+                        end,
+                    })
+                    lector.symbols = reused_proxy
+                    shared_desc[1] = "mutated_after"
+                    assert(lector.symbols["a"][1] == "alpha")
+                    assert(lector.symbols["a"][2] == "all")
+                    assert(lector.symbols["a"][3] == "never")
+                    assert(lector.symbols["a"][4] == false)
+                    assert(lector.symbols["b"][1] == "beta")
+                    assert(lector.symbols["b"][2] == "some")
+                    assert(lector.symbols["b"][3] == "after")
+                    assert(lector.symbols["b"][4] == true)
+
+                    -- Invalid first yield followed by valid second yield on the same table is rejected atomically.
+                    local invalid_first_proxy = setmetatable({}, {
+                        __pairs = function()
+                            local step = 0
+                            return function()
+                                step = step + 1
+                                if step == 1 then
+                                    shared_desc[1] = true
+                                    shared_desc[2] = "all"
+                                    shared_desc[3] = "never"
+                                    shared_desc[4] = false
+                                    return "c", shared_desc
+                                elseif step == 2 then
+                                    shared_desc[1] = "gamma"
+                                    return "d", shared_desc
+                                end
+                            end
+                        end,
+                    })
+                    assert(not pcall(function() lector.symbols = invalid_first_proxy end))
+                    assert(lector.symbols["a"][1] == "alpha")
+                    assert(lector.symbols["b"][1] == "beta")
+                    assert(lector.symbols["c"] == nil)
+                    assert(lector.symbols["d"] == nil)
+
+                    -- Non-callable __pairs on assignment fails without partial mutation.
+                    local non_callable_proxy = setmetatable({
+                        ["c"] = { "gamma", "all", "never", false },
+                    }, {
+                        __pairs = false,
+                    })
+                    assert(not pcall(function() lector.symbols = non_callable_proxy end))
+                    assert(lector.symbols["a"][1] == "alpha")
+                    assert(lector.symbols["c"] == nil)
+
+                    -- Non-nil init passed directly as control variable works too.
+                    local numeric_init_proxy = setmetatable({}, {
+                        __pairs = function()
+                            local step = 0
+                            return function(limit, prev)
+                                assert(prev ~= nil)
+                                step = step + 1
+                                if step <= limit then
+                                    return "k" .. step, { "v" .. step, "all", "never", false }
+                                end
+                            end, 2, "start"
+                        end,
+                    })
+                    lector.symbols = numeric_init_proxy
+                    assert(lector.symbols["k1"][1] == "v1")
+                    assert(lector.symbols["k2"][1] == "v2")
+
+                    -- Empty __pairs proxy clears active symbols.
+                    local empty_proxy = setmetatable({
+                        ["z"] = { "zed", "all", "never", false },
+                    }, {
+                        __pairs = function()
+                            return next, {}, nil
+                        end,
+                    })
+                    lector.symbols = empty_proxy
+                    local remaining = 0
+                    for _ in pairs(lector.symbols) do
+                        remaining = remaining + 1
+                    end
+                    assert(remaining == 0)
+                "##,
+            )
+            .set_name("eq_test.lua")
+            .exec()?;
+
+            // Verify error(..., 2) attributes errors to the caller chunk and line, not meta.lua.
+            let cases = [
+                ("lector.symbols = 'bad'", 1),
+                ("local ok = 1\nlector.symbols = { [1] = { 'a', 'all', 'never', false } }", 2),
+                ("local a = 1\nlocal b = 2\nlector.symbols = { a = 'bad' }", 3),
+                ("lector.symbols[1] = { 'a', 'all', 'never', false }", 1),
+                ("local a = 1\nlector.symbols['a'] = 'bad'", 2),
+                ("local a = 1\npairs()", 2),
+                ("local a = 1\npairs(123)", 2),
+            ];
+            for (source, expected_line) in cases {
+                let err = lua
+                    .load(source)
+                    .set_name("@caller.lua")
+                    .exec()
+                    .unwrap_err()
+                    .to_string();
+                let expected = format!("caller.lua:{expected_line}:");
+                let first_line = err.lines().next().unwrap_or("");
+                assert!(
+                    first_line.contains(&expected),
+                    "expected error header to blame {expected}, got: {err}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(reader.speech().symbols().count(), 0);
     }
 }
