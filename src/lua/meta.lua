@@ -20,7 +20,7 @@ local function resolve_pairs_metamethod(value)
     if visible_mt == nil then
         return nil
     end
-    if rawequal(value, tbl_lector_symbols) then
+    if rawequal(value, tbl_lector_symbols) and rawequal(visible_mt, tbl_lector_symbols_mt) then
         return rawget(tbl_lector_symbols_mt, "__pairs")
     end
     local metamethod, check_visible_ud_mt = callbacks.get_pairs_metamethod(value)

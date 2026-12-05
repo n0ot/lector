@@ -2167,6 +2167,57 @@ mod tests {
     }
 
     #[test]
+    fn replacing_symbols_proxy_metatable_updates_pairs_resolution() {
+        let mut reader = screen_reader();
+        let lua = Lua::new();
+        setup_repl(&lua).unwrap();
+
+        super::enter(&lua, &mut reader, || {
+            lua.load(
+                r#"
+                    -- Verify initial proxy metatable yields startup symbols.
+                    local initial_count = 0
+                    for _ in pairs(lector.symbols) do
+                        initial_count = initial_count + 1
+                    end
+                    assert(initial_count > 0)
+
+                    -- Removing __pairs via an empty metatable stops yielding stale entries.
+                    setmetatable(lector.symbols, {})
+                    local empty_count = 0
+                    for _ in pairs(lector.symbols) do
+                        empty_count = empty_count + 1
+                    end
+                    assert(empty_count == 0)
+
+                    -- Removing the metatable completely also yields empty.
+                    setmetatable(lector.symbols, nil)
+                    local nil_count = 0
+                    for _ in pairs(lector.symbols) do
+                        nil_count = nil_count + 1
+                    end
+                    assert(nil_count == 0)
+
+                    -- Setting a replacement __pairs metamethod invokes the new metamethod.
+                    setmetatable(lector.symbols, {
+                        __pairs = function()
+                            return next, { custom_key = "custom_val" }, nil
+                        end,
+                    })
+                    local custom_seen = {}
+                    for k, v in pairs(lector.symbols) do
+                        custom_seen[k] = v
+                    end
+                    assert(custom_seen.custom_key == "custom_val")
+                    assert(custom_seen["!"] == nil)
+                "#,
+            )
+            .exec()
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn symbols_assignment_handles_eq_metamethods_reused_descriptors_and_error_lines() {
         let mut reader = screen_reader();
         let lua = Lua::new();
