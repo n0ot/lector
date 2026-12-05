@@ -583,3 +583,12 @@ fn render_state_row_cursor_allows_sequential_exclusive_iteration() {
 fn allocation_failure_probe_succeeds() {
     crate::allocation_failure_probe().expect("allocation failure probe");
 }
+
+#[test]
+fn default_terminal_cursor_style_matches_style_snapshot_default() {
+    let terminal = crate::handles::TerminalHandle::new(1, 1).expect("create handle");
+    assert_eq!(
+        terminal.cursor_style().expect("cursor style"),
+        crate::StyleSnapshot::default()
+    );
+}

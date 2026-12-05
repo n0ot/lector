@@ -28,7 +28,7 @@ pub use snapshot::{
 };
 pub use terminal::Terminal;
 
-use std::{fmt, mem::MaybeUninit};
+use std::fmt;
 
 /// An error reported by the Ghostty C ABI or by validation at the Rust boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +81,8 @@ impl TryFrom<i32> for OptimizeMode {
 
 /// Compile-time information reported by the linked official Ghostty archive.
 pub mod build_info {
-    use super::{Error, OptimizeMode, ffi, query, query_string};
+    use super::{Error, OptimizeMode, ffi, result_from_code};
+    use std::mem::MaybeUninit;
 
     pub fn supports_simd() -> Result<bool, Error> {
         query(ffi::BUILD_INFO_SIMD)
@@ -122,31 +123,32 @@ pub mod build_info {
     pub fn build_version() -> Result<&'static str, Error> {
         query_string(ffi::BUILD_INFO_VERSION_BUILD)
     }
-}
 
-fn query<T>(tag: ffi::BuildInfo) -> Result<T, Error> {
-    let mut value = MaybeUninit::<T>::uninit();
-    // SAFETY: Every caller is private to this crate and pairs each official
-    // build-info tag with the output type documented by Ghostty's C header.
-    let result = unsafe { ffi::ghostty_build_info(tag, value.as_mut_ptr().cast()) };
-    result_from_code(result)?;
-    // SAFETY: Ghostty promises to initialize the correctly typed output after
-    // returning SUCCESS.
-    Ok(unsafe { value.assume_init() })
-}
+    fn query<T>(tag: ffi::BuildInfo) -> Result<T, Error> {
+        let mut value = MaybeUninit::<T>::uninit();
+        // SAFETY: Every caller in `build_info` pairs each official build-info
+        // tag with the output type documented by Ghostty's C header.
+        let result = unsafe { ffi::ghostty_build_info(tag, value.as_mut_ptr().cast()) };
+        result_from_code(result)?;
+        // SAFETY: Ghostty promises to initialize the correctly typed output
+        // after returning SUCCESS.
+        Ok(unsafe { value.assume_init() })
+    }
 
-fn query_string(tag: ffi::BuildInfo) -> Result<&'static str, Error> {
-    let value = query::<ffi::GhosttyString>(tag)?;
-    if value.len == 0 {
-        return Ok("");
+    fn query_string(tag: ffi::BuildInfo) -> Result<&'static str, Error> {
+        let value = query::<ffi::GhosttyString>(tag)?;
+        if value.len == 0 {
+            return Ok("");
+        }
+        if value.ptr.is_null() {
+            return Err(Error::NullString);
+        }
+        // SAFETY: Ghostty documents build-info strings as immutable for the
+        // process lifetime. Non-empty strings were checked for a non-null
+        // pointer.
+        let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len) };
+        std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
     }
-    if value.ptr.is_null() {
-        return Err(Error::NullString);
-    }
-    // SAFETY: Ghostty documents build-info strings as immutable for the
-    // process lifetime. Non-empty strings were checked for a non-null pointer.
-    let bytes = unsafe { std::slice::from_raw_parts(value.ptr, value.len) };
-    std::str::from_utf8(bytes).map_err(|_| Error::InvalidUtf8)
 }
 
 pub(crate) fn result_from_code(code: ffi::ResultCode) -> Result<(), Error> {

@@ -8,6 +8,30 @@ use crate::snapshot::{
 use crate::{Error, ffi, result_from_code};
 use std::{borrow::Cow, ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, rc::Rc};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GridPointTag {
+    Viewport,
+    Screen,
+    History,
+}
+
+impl GridPointTag {
+    fn to_ffi(self) -> ffi::PointTag {
+        match self {
+            Self::Viewport => ffi::POINT_TAG_VIEWPORT,
+            Self::Screen => ffi::POINT_TAG_SCREEN,
+            Self::History => ffi::POINT_TAG_HISTORY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderDirtyState {
+    Clean,
+    Partial,
+    Full,
+}
+
 pub(crate) struct EffectCallbacks {
     pub(crate) write_pty: extern "C" fn(ffi::Terminal, *mut c_void, *const u8, usize),
     pub(crate) bell: extern "C" fn(ffi::Terminal, *mut c_void),
@@ -243,7 +267,7 @@ impl TerminalHandle {
         unsafe { ffi::ghostty_terminal_vt_write(self.as_ptr(), bytes.as_ptr(), bytes.len()) };
     }
 
-    pub(crate) fn cursor_style(&self) -> Result<ffi::Style, Error> {
+    pub(crate) fn cursor_style(&self) -> Result<StyleSnapshot, Error> {
         let mut style = ffi::Style::init();
         // SAFETY: the terminal is valid and the sized GhosttyStyle output is
         // initialized according to the official C API contract.
@@ -254,7 +278,7 @@ impl TerminalHandle {
                 (&mut style as *mut ffi::Style).cast(),
             )
         })?;
-        Ok(style)
+        normalize_style(style)
     }
 
     pub(crate) fn total_rows(&self) -> Result<usize, Error> {
@@ -317,7 +341,13 @@ impl TerminalHandle {
         terminal_has_continuation(self)
     }
 
-    pub(crate) fn track_grid_ref(&self, point: ffi::Point) -> Result<TrackedGridRef, Error> {
+    pub(crate) fn track_grid_ref(
+        &self,
+        tag: GridPointTag,
+        col: u16,
+        row: u32,
+    ) -> Result<TrackedGridRef, Error> {
+        let point = ffi::Point::coordinate(tag.to_ffi(), col, row);
         let mut handle = std::ptr::null_mut();
         // SAFETY: the terminal and output pointers are valid and callers
         // bounds-check the point in the selected coordinate system.
@@ -344,11 +374,11 @@ impl TerminalHandle {
 
     pub(crate) fn grid_ref(
         &self,
-        tag: ffi::PointTag,
+        tag: GridPointTag,
         col: u16,
         row: u32,
     ) -> Result<GridRef<'_>, Error> {
-        let point = ffi::Point::coordinate(tag, col, row);
+        let point = ffi::Point::coordinate(tag.to_ffi(), col, row);
         let mut reference = ffi::GridRef {
             node: std::ptr::null_mut(),
             x: 0,
@@ -664,8 +694,13 @@ impl RenderStateHandle {
         })
     }
 
-    pub(crate) fn dirty(&self) -> Result<ffi::RenderStateDirty, Error> {
-        render_query(self, ffi::RENDER_STATE_DATA_DIRTY)
+    pub(crate) fn dirty(&self) -> Result<RenderDirtyState, Error> {
+        match render_query::<ffi::RenderStateDirty>(self, ffi::RENDER_STATE_DATA_DIRTY)? {
+            ffi::RENDER_STATE_DIRTY_FALSE => Ok(RenderDirtyState::Clean),
+            ffi::RENDER_STATE_DIRTY_PARTIAL => Ok(RenderDirtyState::Partial),
+            ffi::RENDER_STATE_DIRTY_FULL => Ok(RenderDirtyState::Full),
+            _ => Err(Error::InvalidValue),
+        }
     }
 
     pub(crate) fn rows(&self) -> Result<u16, Error> {
@@ -689,14 +724,19 @@ impl RenderStateHandle {
         }
     }
 
-    pub(crate) fn set_dirty(&mut self, dirty: ffi::RenderStateDirty) -> Result<(), Error> {
+    pub(crate) fn set_dirty(&mut self, dirty: RenderDirtyState) -> Result<(), Error> {
+        let raw_dirty = match dirty {
+            RenderDirtyState::Clean => ffi::RENDER_STATE_DIRTY_FALSE,
+            RenderDirtyState::Partial => ffi::RENDER_STATE_DIRTY_PARTIAL,
+            RenderDirtyState::Full => ffi::RENDER_STATE_DIRTY_FULL,
+        };
         // SAFETY: the render state is live and the option's documented value
         // type is `GhosttyRenderStateDirty` (a header-checked C enum).
         result_from_code(unsafe {
             ffi::ghostty_render_state_set(
                 self.as_ptr(),
                 ffi::RENDER_STATE_OPTION_DIRTY,
-                (&dirty as *const ffi::RenderStateDirty).cast(),
+                (&raw_dirty as *const ffi::RenderStateDirty).cast(),
             )
         })
     }
@@ -885,7 +925,7 @@ impl RenderRowCells<'_, '_> {
             .map_err(|_| Error::InvalidUtf8)
     }
 
-    pub(crate) fn style(&self) -> Result<ffi::Style, Error> {
+    fn raw_style(&self) -> Result<ffi::Style, Error> {
         let mut style = ffi::Style::init();
         // SAFETY: the iterator is positioned on a live cell and `style` is a
         // correctly initialized sized GhosttyStyle output.
@@ -897,6 +937,14 @@ impl RenderRowCells<'_, '_> {
             )
         })?;
         Ok(style)
+    }
+
+    pub(crate) fn style(&self) -> Result<StyleSnapshot, Error> {
+        normalize_style(self.raw_style()?)
+    }
+
+    pub(crate) fn cell_style(&self, cell: ffi::Cell) -> Result<StyleSnapshot, Error> {
+        normalize_cell_style(cell, self.raw_style()?)
     }
 }
 
@@ -1326,10 +1374,7 @@ fn render_query_into<T>(
 
 // Ghostty stores erased cells' backgrounds in their content payload rather
 // than their style ID. Both viewport and history readers must combine the two.
-pub(crate) fn normalize_cell_style(
-    cell: ffi::Cell,
-    style: ffi::Style,
-) -> Result<StyleSnapshot, Error> {
+fn normalize_cell_style(cell: ffi::Cell, style: ffi::Style) -> Result<StyleSnapshot, Error> {
     let mut style = normalize_style(style)?;
     match cell_content(cell)? {
         CellContent::Codepoint(_) | CellContent::Grapheme => {}
@@ -1343,7 +1388,7 @@ pub(crate) fn normalize_cell_style(
     Ok(style)
 }
 
-pub(crate) fn normalize_style(style: ffi::Style) -> Result<StyleSnapshot, Error> {
+fn normalize_style(style: ffi::Style) -> Result<StyleSnapshot, Error> {
     Ok(StyleSnapshot {
         foreground: normalize_style_color(style.fg_color)?,
         background: normalize_style_color(style.bg_color)?,

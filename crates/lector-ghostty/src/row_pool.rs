@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::ffi;
-use crate::handles::{CellContent, cell_content, cell_wide, normalize_style};
+use crate::handles::{CellContent, cell_content, cell_wide};
 use crate::snapshot::{CellSnapshot, ColorSnapshot, StyleSnapshot};
 use std::{borrow::Cow, sync::Arc};
 
@@ -178,7 +178,7 @@ pub(crate) fn decode_plain_cells(
     raw: &[ffi::Cell],
     donor: Option<(&[ffi::Cell], &[CellSnapshot])>,
 ) -> Result<Option<Vec<CellSnapshot>>, Error> {
-    let default_style = normalize_style(ffi::Style::init())?;
+    let default_style = StyleSnapshot::default();
     let mut cells: Vec<CellSnapshot> = Vec::with_capacity(raw.len());
     let mut previous: Option<ffi::Cell> = None;
     for (col, &cell) in raw.iter().enumerate() {

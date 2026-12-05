@@ -4,9 +4,9 @@ use crate::Error;
 use crate::effects::{EffectSink, EffectTerminal, register_effects};
 use crate::ffi;
 use crate::handles::{
-    KittyPlacementIteratorHandle, RenderRowCursor, RenderStateHandle, RowCellsHandle,
-    RowIteratorHandle, SnapshotDecoderHandle, TerminalHandle, TrackedGridRef, cell_has_hyperlink,
-    cell_wide, normalize_cell_style, normalize_style, row_has_grapheme, row_has_hyperlink,
+    GridPointTag, KittyPlacementIteratorHandle, RenderDirtyState, RenderRowCursor,
+    RenderStateHandle, RowCellsHandle, RowIteratorHandle, SnapshotDecoderHandle, TerminalHandle,
+    TrackedGridRef, cell_has_hyperlink, cell_wide, row_has_grapheme, row_has_hyperlink,
     row_is_styled, row_is_wrapped,
 };
 use crate::observer::{
@@ -670,7 +670,7 @@ impl Terminal {
 
     /// The current SGR pen applied to the next printed grapheme.
     pub fn cursor_style(&self) -> Result<StyleSnapshot, Error> {
-        normalize_style(self.terminal.cursor_style()?)
+        self.terminal.cursor_style()
     }
 
     /// The currently active OSC 8 URI applied to subsequently printed cells.
@@ -858,18 +858,17 @@ impl Terminal {
         if row >= total_rows || col >= cols {
             return Err(Error::InvalidValue);
         }
-        self.track_position(ffi::POINT_TAG_SCREEN, row, col)
+        self.track_position(GridPointTag::Screen, row, col)
     }
 
     fn track_position(
         &self,
-        tag: ffi::PointTag,
+        tag: GridPointTag,
         row: usize,
         col: u16,
     ) -> Result<TrackedGridRef, Error> {
         let row = u32::try_from(row).map_err(|_| Error::LimitExceeded)?;
-        let point = ffi::Point::coordinate(tag, col, row);
-        self.terminal.track_grid_ref(point)
+        self.terminal.track_grid_ref(tag, col, row)
     }
 
     /// Inspect the submitted B..C range at C, before command output can
@@ -893,7 +892,7 @@ impl Terminal {
             for col in first..last {
                 let text = if row < history {
                     let reference = self.terminal.grid_ref(
-                        ffi::POINT_TAG_HISTORY,
+                        GridPointTag::History,
                         col,
                         u32::try_from(row).map_err(|_| Error::LimitExceeded)?,
                     )?;
@@ -1055,7 +1054,7 @@ impl Terminal {
         let global_dirty = self.render_state.dirty()?;
         let rows = self.render_state.rows()?;
         let cols = self.render_state.cols()?;
-        let mut can_reuse_rows = global_dirty != ffi::RENDER_STATE_DIRTY_FULL
+        let mut can_reuse_rows = global_dirty != RenderDirtyState::Full
             && self.snapshot.rows.len() == usize::from(rows)
             && self
                 .snapshot
@@ -1104,7 +1103,7 @@ impl Terminal {
         if cursor.next() {
             return Err(Error::InvalidValue);
         }
-        if global_dirty == ffi::RENDER_STATE_DIRTY_PARTIAL && dirty_ranges.is_empty() {
+        if global_dirty == RenderDirtyState::Partial && dirty_ranges.is_empty() {
             // A partial frame without row flags violates Ghostty's two-layer
             // contract. Re-read the full viewport so the safe full-damage
             // interpretation below also has an authoritative snapshot.
@@ -1129,7 +1128,7 @@ impl Terminal {
                 normalized_rows[row] = replacement;
             }
         }
-        self.render_state.set_dirty(ffi::RENDER_STATE_DIRTY_FALSE)?;
+        self.render_state.set_dirty(RenderDirtyState::Clean)?;
 
         let alternate_screen = self.terminal.alternate_screen()?;
         let title = self.terminal.title()?.or_else(|| {
@@ -1172,19 +1171,19 @@ impl Terminal {
             semantic_marks: Vec::new(),
         };
         match global_dirty {
-            ffi::RENDER_STATE_DIRTY_FULL => Ok(RenderDamageSnapshot::Full),
-            ffi::RENDER_STATE_DIRTY_PARTIAL if dirty_ranges.is_empty() => {
+            RenderDirtyState::Full => Ok(RenderDamageSnapshot::Full),
+            RenderDirtyState::Partial if dirty_ranges.is_empty() => {
                 // A partial frame without row flags violates Ghostty's
                 // two-layer contract. Full damage is the safe interpretation.
                 Ok(RenderDamageSnapshot::Full)
             }
-            ffi::RENDER_STATE_DIRTY_PARTIAL | ffi::RENDER_STATE_DIRTY_FALSE
-                if !dirty_ranges.is_empty() =>
-            {
-                Ok(RenderDamageSnapshot::Rows(dirty_ranges))
+            RenderDirtyState::Partial | RenderDirtyState::Clean => {
+                if dirty_ranges.is_empty() {
+                    Ok(RenderDamageSnapshot::None)
+                } else {
+                    Ok(RenderDamageSnapshot::Rows(dirty_ranges))
+                }
             }
-            ffi::RENDER_STATE_DIRTY_FALSE => Ok(RenderDamageSnapshot::None),
-            _ => Err(Error::InvalidValue),
         }
     }
 
@@ -1269,7 +1268,7 @@ impl Terminal {
             if !row_cells.next() {
                 return Err(Error::NoValue);
             }
-            styles.push(normalize_style(row_cells.style()?)?);
+            styles.push(row_cells.style()?);
         }
         let cells = if let Some(previous) = ctx.pool.find_styled(index, raw, &styles) {
             Some(previous)
@@ -1331,9 +1330,9 @@ impl Terminal {
             grapheme: row_cells.grapheme()?,
             width,
             continuation,
-            style: normalize_cell_style(raw_cell, row_cells.style()?)?,
+            style: row_cells.cell_style(raw_cell)?,
             hyperlink: if cell_has_hyperlink(raw_cell)? {
-                let reference = terminal.grid_ref(ffi::POINT_TAG_VIEWPORT, col, u32::from(row))?;
+                let reference = terminal.grid_ref(GridPointTag::Viewport, col, u32::from(row))?;
                 reference.hyperlink()?
             } else {
                 None
@@ -1387,7 +1386,7 @@ impl Terminal {
                 .saturating_add(logical_history)
                 .saturating_add(visible_rows),
         );
-        let reference = self.track_position(ffi::POINT_TAG_VIEWPORT, 0, 0)?;
+        let reference = self.track_position(GridPointTag::Viewport, 0, 0)?;
         self.primary_history_anchor = Some(HistoryLineageAnchor {
             reference,
             absolute_row: self.primary_history_origin.saturating_add(logical_history),
@@ -1408,7 +1407,7 @@ impl Terminal {
         self.history_row_reads
             .set(self.history_row_reads.get().saturating_add(1));
         let row = u32::try_from(row).map_err(|_| Error::LimitExceeded)?;
-        let row_reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, 0, row)?;
+        let row_reference = self.terminal.grid_ref(GridPointTag::History, 0, row)?;
         let raw_row = row_reference.query_row()?;
         let wrapped = row_is_wrapped(raw_row)?;
         #[cfg(test)]
@@ -1422,7 +1421,7 @@ impl Terminal {
         {
             raw.clear();
             for col in 0..cols {
-                let reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, col, row)?;
+                let reference = self.terminal.grid_ref(GridPointTag::History, col, row)?;
                 raw.push(reference.query_cell()?);
             }
             if let Some(cells) = decode_plain_cells(raw, None)? {
@@ -1434,7 +1433,7 @@ impl Terminal {
         }
         let mut cells = Vec::with_capacity(usize::from(cols));
         for col in 0..cols {
-            let reference = self.terminal.grid_ref(ffi::POINT_TAG_HISTORY, col, row)?;
+            let reference = self.terminal.grid_ref(GridPointTag::History, col, row)?;
             cells.push(reference.read_cell()?);
         }
         Ok(RowSnapshot {

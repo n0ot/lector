@@ -220,11 +220,13 @@ extern "C" fn effect_enquiry(
     };
     sink.events
         .push(EffectSnapshot::Query(QuerySnapshot::Enquiry));
-    // SAFETY: `sink` is heap-allocated by `EffectTerminal` at a stable address,
-    // and `sink.terminal_profile` is never mutated during `vt_write` callbacks.
-    // Ghostty consumes the returned `GhosttyString` bytes synchronously before
-    // this callback (and the enclosing `vt_write`) returns, so the borrowed
-    // pointer and length remain valid for the entire consumption lifetime.
+    // SAFETY: `sink` is heap-allocated at a stable address inside
+    // `EffectTerminal`, and `sink.terminal_profile.enquiry` lives in its own
+    // heap buffer which is never mutated, reallocated, or dropped while
+    // `EffectTerminal` is exclusively borrowed (`&mut EffectTerminal`). Ghostty
+    // consumes the returned `GhosttyString` bytes synchronously after this
+    // callback returns during the enclosing `vt_write` call, so the pointer and
+    // length remain valid for the entire consumption lifetime.
     ffi::GhosttyString {
         ptr: sink.terminal_profile.enquiry.as_ptr(),
         len: sink.terminal_profile.enquiry.len(),
@@ -241,11 +243,13 @@ extern "C" fn effect_xtversion(
     };
     sink.events
         .push(EffectSnapshot::Query(QuerySnapshot::XtVersion));
-    // SAFETY: `sink` is heap-allocated by `EffectTerminal` at a stable address,
-    // and `sink.terminal_profile` is never mutated during `vt_write` callbacks.
-    // Ghostty consumes the returned `GhosttyString` bytes synchronously before
-    // this callback (and the enclosing `vt_write`) returns, so the borrowed
-    // pointer and length remain valid for the entire consumption lifetime.
+    // SAFETY: `sink` is heap-allocated at a stable address inside
+    // `EffectTerminal`, and `sink.terminal_profile.version` lives in its own
+    // heap buffer which is never mutated, reallocated, or dropped while
+    // `EffectTerminal` is exclusively borrowed (`&mut EffectTerminal`). Ghostty
+    // consumes the returned `GhosttyString` bytes synchronously after this
+    // callback returns during the enclosing `vt_write` call, so the pointer and
+    // length remain valid for the entire consumption lifetime.
     ffi::GhosttyString {
         ptr: sink.terminal_profile.version.as_ptr(),
         len: sink.terminal_profile.version.len(),
