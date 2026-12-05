@@ -348,8 +348,19 @@ impl SpeechManager {
                 "speech host cannot sequence another utterance without reliable terminal events"
             ));
         }
+        if let Err(error) = self.start_due(host, now) {
+            self.enqueue(utterance);
+            return Err(error);
+        }
+        if self.active.is_none()
+            && self.paused_restart.is_none()
+            && self.deferred_start.is_none()
+            && self.pending.is_empty()
+        {
+            return self.start(host, utterance, false);
+        }
         self.enqueue(utterance);
-        self.start_due(host, now)
+        Ok(())
     }
 
     /// Stop the active host utterance and discard every retained or queued
@@ -2431,5 +2442,65 @@ mod tests {
         assert!(manager.start_due(&mut host, Instant::now()).is_err());
         assert!(!manager.has_runnable_work());
         assert_eq!(manager.next_deadline(), None);
+    }
+
+    #[test]
+    fn noninterrupting_submit_starts_ready_queued_item_before_checking_pending_byte_budget() {
+        let mut manager = SpeechManager::default();
+        let mut host = FakeHost::full();
+        let a = UtteranceId::new("a");
+        manager
+            .submit(&mut host, a.clone(), "a".to_owned(), false)
+            .unwrap();
+
+        let item_bytes = Utterance {
+            id: UtteranceId::new("b0"),
+            text: String::new(),
+            boundary: UtteranceBoundary::Immediate,
+            cues: SpeechCues::None,
+        }
+        .queue_bytes();
+        let chunk_len = (MAX_PENDING_BYTES / 4 - item_bytes).min(MAX_UTTERANCE_TEXT_BYTES);
+        let chunk = "x".repeat(chunk_len);
+        for index in 0..4 {
+            manager
+                .submit(
+                    &mut host,
+                    UtteranceId::new(format!("b{index}")),
+                    chunk.clone(),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(manager.pending.len(), 4);
+
+        let c = UtteranceId::new("c");
+        let tail = "y".repeat(chunk_len);
+        host.events.push(FakeHost::ended(&a, 1));
+        manager
+            .submit(&mut host, c.clone(), tail.clone(), false)
+            .unwrap();
+
+        // `Ended(a)` must start `b0` cleanly before `c` enters `pending`, never evicting `b0`.
+        assert_eq!(
+            host.calls,
+            [
+                Call::Speak(a, "a".to_owned()),
+                Call::Speak(UtteranceId::new("b0"), chunk.clone()),
+            ]
+        );
+        let queued_ids: Vec<&str> = manager
+            .pending
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(queued_ids, ["b1", "b2", "b3", "c"]);
+
+        for (index, seq) in [("b0", 2u64), ("b1", 3), ("b2", 4), ("b3", 5)] {
+            host.events
+                .push(FakeHost::ended(&UtteranceId::new(index), seq));
+            manager.poll(&mut host).unwrap();
+        }
+        assert_eq!(host.calls.last(), Some(&Call::Speak(c, tail)));
     }
 }
