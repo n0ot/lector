@@ -1003,10 +1003,10 @@ mod tests {
         assert_eq!(view.review_cursor_position().0, 4);
         assert_eq!(output.borrow().as_slice(), ["2"]);
 
-        // Manual setup over single-space rows stops before trailing prose crossing a tabstop.
+        // Manual setup accepts full-width packed rows after spaced data while stopping before `$ done`.
         let (mut sr, output) = screen_reader();
         let mut view = View::new(5, 16);
-        view.process_changes(b"ID Val Tag\r\na1 100 ok\r\nb2 200 go\r\n$ done");
+        view.process_changes(b"ID VAL TAG\r\na1 100 ok\r\nabc1234xyz\r\n$ done");
         view.set_review_cursor_position((0, 0));
         super::start_setup(&mut sr, &mut view).unwrap();
         view.set_review_cursor_position((0, 3));
@@ -1025,12 +1025,12 @@ mod tests {
 
         output.borrow_mut().clear();
         super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
-        assert_eq!(output.borrow().as_slice(), ["Val", "100"]);
+        assert_eq!(output.borrow().as_slice(), ["VAL", "100"]);
 
         output.borrow_mut().clear();
         row_move(&mut sr, &mut view, RowMove::Next).unwrap();
         assert_eq!(view.review_cursor_position().0, 2);
-        assert_eq!(output.borrow().as_slice(), ["200"]);
+        assert_eq!(output.borrow().as_slice(), ["1234"]);
 
         output.borrow_mut().clear();
         row_move(&mut sr, &mut view, RowMove::Next).unwrap();

@@ -1055,6 +1055,41 @@ mod tests {
         let bob = table.move_cell(row2_qty, CellMove::Next, 1).expect("bob");
         assert_eq!(table.row_number(bob), Some(3));
         assert_eq!(table.text(bob), "Bob");
+
+        let row2_col0_start = table
+            .cell_at(HistoryPosition { row: 3, col: 1 })
+            .expect("sparse continuation col 0 start");
+        assert_eq!(table.row_number(row2_col0_start), Some(2));
+        assert_eq!(row2_col0_start.column, 0);
+        assert_eq!(table.text(row2_col0_start), "");
+
+        let row2_col1_start = table
+            .cell_at(HistoryPosition { row: 3, col: 10 })
+            .expect("sparse continuation col 1 start");
+        assert_eq!(table.row_number(row2_col1_start), Some(2));
+        assert_eq!(row2_col1_start.column, 1);
+        assert_eq!(table.text(row2_col1_start), "42");
+
+        let multiline = document_crlf(&[
+            "| Key | Note     |",
+            "| --- | -------- |",
+            "| k1  | line one |",
+            "|     | line two |",
+        ]);
+        let multi_table = ReviewTable::detect(&multiline, HistoryPosition { row: 3, col: 1 })
+            .expect("multi-line sparse pipe table");
+        assert_eq!(multi_table.dimensions(), (2, 2));
+        let cont_c0 = multi_table
+            .cell_at(HistoryPosition { row: 3, col: 1 })
+            .expect("continuation row col 0 start");
+        assert_eq!(cont_c0.column, 0);
+        assert_eq!(multi_table.row_number(cont_c0), Some(2));
+        assert_eq!(multi_table.text(cont_c0), "");
+        let cont_c1 = multi_table
+            .cell_at(HistoryPosition { row: 3, col: 7 })
+            .expect("continuation row col 1 start");
+        assert_eq!(cont_c1.column, 1);
+        assert_eq!(multi_table.text(cont_c1), "line two");
     }
 
     #[test]
@@ -1117,6 +1152,60 @@ mod tests {
         assert_eq!(edge_table.text(first_c2), "600");
         assert_eq!(edge_table.text(last_c0), "400");
         assert_eq!(edge_table.text(last_c2), "600");
+
+        let consecutive_doc = document_crlf(&[
+            "$ ps aux",
+            "700 80",
+            "500 60",
+            "10  20",
+            "30  40",
+            "500 60",
+            "700 80",
+            "Done running job",
+        ]);
+        let consec_table =
+            ReviewTable::detect(&consecutive_doc, HistoryPosition { row: 3, col: 0 })
+                .expect("consecutive edge rows in review");
+        assert_eq!(consec_table.dimensions(), (6, 2));
+        assert!(!consec_table.contains_row(0));
+        assert!(!consec_table.contains_row(7));
+        assert_eq!(
+            consec_table.text(
+                consec_table
+                    .cell_at(HistoryPosition { row: 1, col: 0 })
+                    .expect("row 1 col 0")
+            ),
+            "700"
+        );
+        assert_eq!(
+            consec_table.text(
+                consec_table
+                    .cell_at(HistoryPosition { row: 6, col: 4 })
+                    .expect("row 6 col 1")
+            ),
+            "80"
+        );
+
+        let offset_doc = document_crlf(&["100 20", "10  20", "30  40", "30 400", "50 600"]);
+        let offset_table = ReviewTable::detect(&offset_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("opposite gutter offsets in review");
+        assert_eq!(offset_table.dimensions(), (5, 2));
+        for (row, left, right) in [
+            (0, "100", "20"),
+            (1, "10", "20"),
+            (2, "30", "40"),
+            (3, "30", "400"),
+            (4, "50", "600"),
+        ] {
+            let c0 = offset_table
+                .cell_at(HistoryPosition { row, col: 0 })
+                .expect("offset left cell");
+            let c1 = offset_table
+                .cell_at(HistoryPosition { row, col: 3 })
+                .expect("offset right cell");
+            assert_eq!(offset_table.text(c0), left);
+            assert_eq!(offset_table.text(c1), right);
+        }
     }
 
     #[test]

@@ -557,7 +557,7 @@ fn nearest_matching_column(
 mod tests {
     use super::*;
 
-    fn view_with_lines(rows: u16, cols: u16, lines: &[&str]) -> View {
+    pub(super) fn view_with_lines(rows: u16, cols: u16, lines: &[&str]) -> View {
         let mut view = View::new(rows, cols);
         let mut data = String::new();
         for (idx, line) in lines.iter().enumerate() {
@@ -992,6 +992,33 @@ mod tests {
         assert_eq!(model.cell_text(&two_col, 2, 1), "");
         assert_eq!(model.cell_text(&two_col, 3, 0), "");
         assert_eq!(model.cell_text(&two_col, 3, 1), "42");
+        assert_eq!(
+            model.cell_bounds_for_row(3, 0).map(|span| span.start),
+            Some(1)
+        );
+        assert_eq!(model.matched_column_for_row_col(3, 1), Some(0));
+        assert_eq!(model.matched_column_for_row_col(3, 10), Some(1));
+
+        let continuation = view_with_lines(
+            4,
+            24,
+            &[
+                "| Key | Note     |",
+                "| --- | -------- |",
+                "| k1  | line one |",
+                "|     | line two |",
+            ],
+        );
+        let cont_model = detect(&continuation, 3).expect("detect multi-line continuation");
+        assert_eq!(cont_model.bottom(), 3);
+        assert_eq!(
+            cont_model.cell_bounds_for_row(3, 0).map(|span| span.start),
+            Some(1)
+        );
+        assert_eq!(cont_model.matched_column_for_row_col(3, 1), Some(0));
+        assert_eq!(cont_model.matched_column_for_row_col(3, 7), Some(1));
+        assert_eq!(cont_model.cell_text(&continuation, 3, 0), "");
+        assert_eq!(cont_model.cell_text(&continuation, 3, 1), "line two");
 
         let three_col = view_with_lines(
             5,
@@ -1065,6 +1092,68 @@ mod tests {
         let unaligned_prose = view_with_lines(3, 16, &["10  20", "alpha beta", "30  40"]);
         let prose_model = detect(&unaligned_prose, 0).expect("detect table around prose");
         assert!(prose_model.is_skippable_row(&unaligned_prose, 1));
+
+        let consecutive = view_with_lines(
+            8,
+            20,
+            &[
+                "$ ps aux",
+                "700 80",
+                "500 60",
+                "10  20",
+                "30  40",
+                "500 60",
+                "700 80",
+                "Done running job",
+            ],
+        );
+        let consec_model = detect(&consecutive, 3).expect("detect consecutive single-space edges");
+        assert_eq!(consec_model.top(), 1);
+        assert_eq!(consec_model.bottom(), 6);
+        assert_eq!(consec_model.cell_text(&consecutive, 1, 0), "700");
+        assert_eq!(consec_model.cell_text(&consecutive, 1, 1), "80");
+        assert_eq!(consec_model.cell_text(&consecutive, 2, 0), "500");
+        assert_eq!(consec_model.cell_text(&consecutive, 2, 1), "60");
+        assert_eq!(consec_model.cell_text(&consecutive, 5, 0), "500");
+        assert_eq!(consec_model.cell_text(&consecutive, 5, 1), "60");
+        assert_eq!(consec_model.cell_text(&consecutive, 6, 0), "700");
+        assert_eq!(consec_model.cell_text(&consecutive, 6, 1), "80");
+
+        let opposite_offsets = view_with_lines(
+            6,
+            16,
+            &["100 20", "10  20", "30  40", "30 400", "50 600", ""],
+        );
+        let offset_model = detect(&opposite_offsets, 1).expect("detect opposite gutter offsets");
+        assert_eq!(offset_model.top(), 0);
+        assert_eq!(offset_model.bottom(), 4);
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 0, 0), "100");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 0, 1), "20");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 3, 0), "30");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 3, 1), "400");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 4, 0), "50");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 4, 1), "600");
+
+        let single_header = view_with_lines(
+            5,
+            20,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "beta22 200",
+                "gamma3 300",
+                "Done running job",
+            ],
+        );
+        let single_header_model =
+            detect(&single_header, 0).expect("detect single-structural-row table");
+        assert_eq!(single_header_model.top(), 0);
+        assert_eq!(single_header_model.bottom(), 3);
+        assert_eq!(
+            single_header_model.cell_text(&single_header, 3, 0),
+            "gamma3"
+        );
+        assert_eq!(single_header_model.cell_text(&single_header, 3, 1), "300");
     }
 
     #[test]
@@ -1158,6 +1247,18 @@ mod tests {
         );
         assert_eq!(packed_three_model.cell_text(&packed_three, 1, 1), "INF");
         assert_eq!(packed_three_model.cell_text(&packed_three, 1, 2), "ok");
+
+        let mixed = view_with_lines(4, 24, &["ID VAL TAG", "a1 100 ok", "abc1234xyz", "$ done"]);
+        let mixed_model =
+            detect_manual_from_header(&mixed, 0, &[3, 7]).expect("detect packed after spaced");
+        assert_eq!(mixed_model.top(), 0);
+        assert_eq!(mixed_model.bottom(), 2);
+        assert_eq!(mixed_model.cell_text(&mixed, 1, 0), "a1");
+        assert_eq!(mixed_model.cell_text(&mixed, 1, 1), "100");
+        assert_eq!(mixed_model.cell_text(&mixed, 1, 2), "ok");
+        assert_eq!(mixed_model.cell_text(&mixed, 2, 0), "abc");
+        assert_eq!(mixed_model.cell_text(&mixed, 2, 1), "1234");
+        assert_eq!(mixed_model.cell_text(&mixed, 2, 2), "xyz");
     }
 
     #[test]
