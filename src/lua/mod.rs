@@ -2176,6 +2176,7 @@ mod tests {
             lua.load(
                 r#"
                     -- Verify initial proxy metatable yields startup symbols.
+                    local saved_orig_mt = getmetatable(lector.symbols)
                     local initial_count = 0
                     for _ in pairs(lector.symbols) do
                         initial_count = initial_count + 1
@@ -2210,9 +2211,42 @@ mod tests {
                     end
                     assert(custom_seen.custom_key == "custom_val")
                     assert(custom_seen["!"] == nil)
+
+                    -- Replacing metatable with __metatable = saved_orig_mt and custom __pairs
+                    -- invokes custom __pairs rather than stale saved_orig_mt.__pairs.
+                    setmetatable(lector.symbols, {
+                        __metatable = saved_orig_mt,
+                        __pairs = function()
+                            return next, { shadowed = true }, nil
+                        end,
+                    })
+                    local shadow_seen = {}
+                    for k, v in pairs(lector.symbols) do
+                        shadow_seen[k] = v
+                    end
+                    assert(shadow_seen.shadowed == true and shadow_seen["!"] == nil)
                 "#,
             )
             .exec()
+        })
+        .unwrap();
+
+        let lua_disguised = Lua::new();
+        setup_repl(&lua_disguised).unwrap();
+        super::enter(&lua_disguised, &mut reader, || {
+            lua_disguised
+                .load(
+                    r#"
+                        local saved_orig_mt = getmetatable(lector.symbols)
+                        setmetatable(lector.symbols, { __metatable = saved_orig_mt })
+                        local disguised_empty_count = 0
+                        for _ in pairs(lector.symbols) do
+                            disguised_empty_count = disguised_empty_count + 1
+                        end
+                        assert(disguised_empty_count == 0)
+                    "#,
+                )
+                .exec()
         })
         .unwrap();
     }

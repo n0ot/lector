@@ -8,8 +8,6 @@ local rawequal = rawequal
 local rawget = rawget
 local select = select
 local type = type
-local tbl_lector_symbols_mt
-local tbl_lector_symbols
 
 local function resolve_pairs_metamethod(value)
     local value_type = type(value)
@@ -19,9 +17,6 @@ local function resolve_pairs_metamethod(value)
     local visible_mt = orig_getmetatable(value)
     if visible_mt == nil then
         return nil
-    end
-    if rawequal(value, tbl_lector_symbols) and rawequal(visible_mt, tbl_lector_symbols_mt) then
-        return rawget(tbl_lector_symbols_mt, "__pairs")
     end
     local metamethod, check_visible_ud_mt = callbacks.get_pairs_metamethod(value)
     if metamethod ~= nil then
@@ -80,7 +75,7 @@ local function set_binding(key, binding_def)
     callbacks.set_binding(key, binding_def)
 end
 
-tbl_lector_symbols_mt = {
+local tbl_lector_symbols_mt = {
     __index = function(_, k)
         if type(k) ~= "string" then
             error("symbol name must be a string for indexing", 2)
@@ -94,7 +89,7 @@ tbl_lector_symbols_mt = {
         return orig_pairs(callbacks.get_symbols_snapshot())
     end,
 }
-tbl_lector_symbols = setmetatable({}, tbl_lector_symbols_mt)
+local tbl_lector_symbols = setmetatable({}, tbl_lector_symbols_mt)
 
 local tbl_lector_bindings_mt = {
     __index = function(_, k)
