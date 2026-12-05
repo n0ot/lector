@@ -1,16 +1,23 @@
 use lector::speech::{
-    Driver, SpeechServerSpec,
-    protocol::PROTOCOL_MAX_MINOR,
+    Driver, Speech, SpeechCues, SpeechServerSpec, UtteranceBoundary,
+    protocol::{PROTOCOL_MAX_MINOR, UtteranceId},
     supervisor::{Supervisor, SupervisorEvent},
+    worker::BoundedAsyncDriver,
+};
+use nix::{
+    sys::signal::{Signal, kill},
+    unistd::Pid,
 };
 use serde_json::Value;
-#[cfg(target_os = "macos")]
-use std::time::{Duration, Instant};
 use std::{
     fs,
+    os::fd::BorrowedFd,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -575,6 +582,307 @@ fn well_formed_rpc_errors_do_not_trigger_supervisor_recovery() {
         assert!(handle.take_events().is_empty());
         assert_eq!(supervisor.get_rate(), 50.0);
     }
+}
+
+#[test]
+fn real_process_worker_idles_at_zero_hz_and_wakes_on_pipe_deadlines_and_eof() {
+    struct CountingSupervisor {
+        inner: Supervisor,
+        polls: Arc<AtomicUsize>,
+        idle_checks: Arc<AtomicUsize>,
+        last_revision: Arc<AtomicU64>,
+    }
+
+    impl Driver for CountingSupervisor {
+        fn speak(&mut self, text: &str, interrupt: bool) -> anyhow::Result<()> {
+            self.inner.speak(text, interrupt)
+        }
+
+        fn speak_utterance(
+            &mut self,
+            id: &UtteranceId,
+            text: &str,
+            interrupt: bool,
+        ) -> anyhow::Result<()> {
+            self.inner.speak_utterance(id, text, interrupt)
+        }
+
+        fn speak_utterance_with_boundary(
+            &mut self,
+            id: &UtteranceId,
+            text: &str,
+            interrupt: bool,
+            boundary: UtteranceBoundary,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .speak_utterance_with_boundary(id, text, interrupt, boundary)
+        }
+
+        fn speak_utterance_with_cues(
+            &mut self,
+            id: &UtteranceId,
+            text: &str,
+            interrupt: bool,
+            boundary: UtteranceBoundary,
+            cues: SpeechCues,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .speak_utterance_with_cues(id, text, interrupt, boundary, cues)
+        }
+
+        fn stop(&mut self) -> anyhow::Result<()> {
+            self.inner.stop()
+        }
+
+        fn poll(&mut self) -> anyhow::Result<()> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            self.inner.poll()
+        }
+
+        fn event_source(&self) -> Option<(u64, BorrowedFd<'_>)> {
+            self.inner.event_source()
+        }
+
+        fn has_pending_events(&self) -> bool {
+            self.inner.has_pending_events()
+        }
+
+        fn next_poll_deadline(&self) -> Option<Instant> {
+            self.idle_checks.fetch_add(1, Ordering::SeqCst);
+            self.inner.next_poll_deadline()
+        }
+
+        fn supports_ordered_utterances(&self) -> bool {
+            self.inner.supports_ordered_utterances()
+        }
+
+        fn get_rate(&self) -> f32 {
+            self.inner.get_rate()
+        }
+
+        fn set_rate(&mut self, rate: f32) -> anyhow::Result<()> {
+            self.inner.set_rate(rate)
+        }
+
+        fn option_state(&self) -> lector::speech::OptionState {
+            self.inner.option_state()
+        }
+
+        fn option_state_snapshot(&self) -> Arc<lector::speech::OptionState> {
+            self.inner.option_state_snapshot()
+        }
+
+        fn option_state_revision(&self) -> Option<u64> {
+            let revision = self.inner.option_state_revision();
+            if let Some(rev) = revision {
+                self.last_revision.store(rev, Ordering::Release);
+            }
+            revision
+        }
+
+        fn start(&mut self) -> anyhow::Result<()> {
+            self.inner.start()
+        }
+
+        fn shutdown(&mut self) {
+            self.inner.shutdown();
+        }
+    }
+
+    let directory = TestDirectory::new("event-driven-worker");
+    let (stub, pid_file) = supervisor_stub_with_flags(
+        &directory,
+        "server",
+        &["--hold-active", "--complete-after-ms", "60"],
+    );
+    let supervisor = Supervisor::new(stub.spec);
+    let handle = supervisor.handle();
+    let polls = Arc::new(AtomicUsize::new(0));
+    let idle_checks = Arc::new(AtomicUsize::new(0));
+    let last_revision = Arc::new(AtomicU64::new(0));
+    let shutdown_handle = handle.clone();
+    let driver = BoundedAsyncDriver::new_with_shutdown(
+        CountingSupervisor {
+            inner: supervisor,
+            polls: Arc::clone(&polls),
+            idle_checks: Arc::clone(&idle_checks),
+            last_revision: Arc::clone(&last_revision),
+        },
+        move || shutdown_handle.terminate(),
+    )
+    .expect("start bounded speech worker");
+    let mut speech = Speech::new(Box::new(driver));
+    speech.start().expect("start stub speech host");
+
+    let wait_for_idle_settle = |polls: &AtomicUsize, idle_checks: &AtomicUsize| -> (usize, usize) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let first = (
+                polls.load(Ordering::SeqCst),
+                idle_checks.load(Ordering::SeqCst),
+            );
+            std::thread::sleep(Duration::from_millis(30));
+            let second = (
+                polls.load(Ordering::SeqCst),
+                idle_checks.load(Ordering::SeqCst),
+            );
+            if first == second && second.1 > 0 {
+                return second;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not settle to 0 Hz (first={first:?}, second={second:?})"
+            );
+        }
+    };
+
+    let has_get_voice = |gen_id: u64| {
+        records(&stub.log)
+            .iter()
+            .any(|record| record["generation"] == gen_id && record["method"] == "speech.getVoice")
+    };
+
+    let wait_discovery = Instant::now() + Duration::from_secs(2);
+    while speech.voices().is_none() || speech.voice().is_none() || !has_get_voice(1) {
+        assert!(
+            Instant::now() < wait_discovery,
+            "voice discovery did not complete on schedule"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gen1_revision = last_revision.load(Ordering::Acquire);
+    let gen1_pid = read_pid(&pid_file);
+
+    // Wait for any single edge-triggered post-`getVoice` drain to settle, then
+    // confirm 0 Hz (neither `poll()` nor idle loop wakeups) over a 150 ms idle window.
+    let settled = wait_for_idle_settle(&polls, &idle_checks);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        settled,
+        "idle ProcDriver-backed worker must perform zero periodic polls or idle wakeups"
+    );
+
+    // Multi-paragraph utterance exercises pipe completion + ParagraphDelay deadline.
+    let submitted_at = Instant::now();
+    speech
+        .speak("First paragraph.\n\nSecond paragraph.", false)
+        .expect("submit multi-paragraph utterance");
+    let mut ended_count = 0usize;
+    let wait_paragraphs = Instant::now() + Duration::from_secs(2);
+    while ended_count < 2 {
+        assert!(
+            Instant::now() < wait_paragraphs,
+            "multi-paragraph speech did not finish in time (ended_count={ended_count})"
+        );
+        for event in handle.take_reader_events() {
+            if event.kind == lector::speech::ReaderSpeechEventKind::Ended {
+                ended_count += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // 60ms first utterance + 100ms paragraph pause + 60ms second utterance.
+    assert!(submitted_at.elapsed() >= Duration::from_millis(140));
+    let spoken = speech_records(&stub.log);
+    assert_eq!(spoken.len(), 2);
+    assert_eq!(spoken[0]["params"]["text"], "First paragraph.");
+    assert_eq!(spoken[1]["params"]["text"], "Second paragraph.");
+
+    let after_paragraphs = wait_for_idle_settle(&polls, &idle_checks);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        after_paragraphs
+    );
+
+    // Kill generation 1 while worker is completely idle -> immediate EOF -> restart to gen 2.
+    // Wait for `handle.reader_support().generation >= 2` before reading the fixture's
+    // state/pid files so we never race with the child truncating and rewriting them.
+    kill(Pid::from_raw(gen1_pid), Signal::SIGKILL).expect("kill generation 1");
+    let wait_restart = Instant::now() + Duration::from_secs(2);
+    while handle.reader_support().generation < 2 {
+        assert!(
+            Instant::now() < wait_restart,
+            "idle EOF did not trigger supervisor restart"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(generation(&stub.state), 2);
+    let gen2_pid = read_pid(&pid_file);
+    assert_ne!(gen2_pid, gen1_pid);
+
+    // Wait for gen 2's refreshed option snapshot (`clear_active` + `getVoice`), not gen 1's cache,
+    // then confirm 0 Hz idle again.
+    let wait_gen2_discovery = Instant::now() + Duration::from_secs(2);
+    while last_revision.load(Ordering::Acquire) < gen1_revision + 2
+        || speech.voices().is_none()
+        || speech.voice().is_none()
+        || !has_get_voice(2)
+    {
+        assert!(Instant::now() < wait_gen2_discovery);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gen2_idle = wait_for_idle_settle(&polls, &idle_checks);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        gen2_idle
+    );
+
+    speech
+        .speak("After restart", true)
+        .expect("speak on restarted generation 2");
+    let wait_gen2_end = Instant::now() + Duration::from_secs(2);
+    loop {
+        if handle
+            .take_reader_events()
+            .iter()
+            .any(|event| event.kind == lector::speech::ReaderSpeechEventKind::Ended)
+        {
+            break;
+        }
+        assert!(Instant::now() < wait_gen2_end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Second kill within 30s -> fatal EOF without busy-spinning.
+    kill(Pid::from_raw(gen2_pid), Signal::SIGKILL).expect("kill generation 2");
+    let wait_fatal = Instant::now() + Duration::from_secs(2);
+    loop {
+        let events = handle.take_events();
+        if !events.is_empty() {
+            assert!(matches!(
+                events.as_slice(),
+                [SupervisorEvent::Fatal(message)] if message.contains("within 30 seconds")
+            ));
+            break;
+        }
+        assert!(Instant::now() < wait_fatal);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let fatal_idle = wait_for_idle_settle(&polls, &idle_checks);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        (
+            polls.load(Ordering::SeqCst),
+            idle_checks.load(Ordering::SeqCst),
+        ),
+        fatal_idle
+    );
+
+    let shutdown_started = Instant::now();
+    speech.shutdown();
+    assert!(shutdown_started.elapsed() < Duration::from_secs(1));
 }
 
 #[cfg(target_os = "macos")]

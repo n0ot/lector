@@ -402,14 +402,20 @@ pub struct Supervisor {
     handle: SupervisorHandle,
     next_generation: u64,
     factory: Box<dyn ProcessFactory>,
-    now: Box<dyn Fn() -> Instant + Send>,
+    clock: SupervisorClock,
+}
+
+enum SupervisorClock {
+    Real,
+    #[cfg(test)]
+    Custom(Box<dyn Fn() -> Instant + Send>),
 }
 
 impl Supervisor {
     /// Create a deferred supervisor for `spec` without spawning it.
     #[must_use]
     pub fn new(spec: SpeechServerSpec) -> Self {
-        Self::new_inner(spec, Box::new(ProcFactory), Box::new(Instant::now))
+        Self::new_with_clock(spec, Box::new(ProcFactory), SupervisorClock::Real)
     }
 
     /// Return the nonblocking event-loop/shutdown handle.
@@ -424,10 +430,10 @@ impl Supervisor {
         &self.spec
     }
 
-    fn new_inner(
+    fn new_with_clock(
         spec: SpeechServerSpec,
         factory: Box<dyn ProcessFactory>,
-        now: Box<dyn Fn() -> Instant + Send>,
+        clock: SupervisorClock,
     ) -> Self {
         Self {
             spec,
@@ -458,7 +464,24 @@ impl Supervisor {
             handle: SupervisorHandle::new(),
             next_generation: 1,
             factory,
-            now,
+            clock,
+        }
+    }
+
+    #[cfg(test)]
+    fn new_inner(
+        spec: SpeechServerSpec,
+        factory: Box<dyn ProcessFactory>,
+        now: Box<dyn Fn() -> Instant + Send>,
+    ) -> Self {
+        Self::new_with_clock(spec, factory, SupervisorClock::Custom(now))
+    }
+
+    fn now(&self) -> Instant {
+        match &self.clock {
+            SupervisorClock::Real => Instant::now(),
+            #[cfg(test)]
+            SupervisorClock::Custom(now) => now(),
         }
     }
 
@@ -708,9 +731,10 @@ impl Supervisor {
             }
         }
         state.voice_list_pending = capabilities.voices.list;
+        let now = self.now();
         self.voice_discovery =
             (capabilities.voices.list || capabilities.voices.current).then(|| VoiceDiscovery {
-                after: (self.now)() + VOICE_DISCOVERY_QUIET,
+                after: now + VOICE_DISCOVERY_QUIET,
                 current: capabilities.voices.current,
             });
         self.set_option_state(state);
@@ -719,10 +743,11 @@ impl Supervisor {
 
     /// Return to queued speech and controls between the two metadata RPCs.
     fn discover_next_voice_option(&mut self) -> DriverResult<()> {
+        let now = self.now();
         let Some(discovery) = &mut self.voice_discovery else {
             return Ok(());
         };
-        if (self.now)() < discovery.after {
+        if now < discovery.after {
             return Ok(());
         }
         let list = self.option_state.voice_list_pending;
@@ -923,6 +948,7 @@ impl Supervisor {
             let process = self.active.as_mut().expect("active checked above");
             call(manager, process.host.as_mut())
         };
+        self.publish_reader_state();
         let Err(error) = result else {
             return Ok(());
         };
@@ -941,7 +967,7 @@ impl Supervisor {
     }
 
     fn recover_after_transport_failure(&mut self, failure: String) -> DriverResult<()> {
-        let now = (self.now)();
+        let now = self.now();
         let may_restart = restart_allowed(self.last_crash, now);
         self.discard_rate_feedback();
         self.manager.host_lost();
@@ -1096,8 +1122,9 @@ impl Driver for Supervisor {
             self.pending_speech_bytes = 0;
             self.pending_speech_paused = false;
         }
+        let now = self.now();
         if let Some(discovery) = &mut self.voice_discovery {
-            discovery.after = (self.now)() + VOICE_DISCOVERY_QUIET;
+            discovery.after = now + VOICE_DISCOVERY_QUIET;
         }
         self.call_managed("speak", |manager, host| {
             manager.submit_with_cues(host, id.clone(), text.to_owned(), interrupt, boundary, cues)
@@ -1172,10 +1199,53 @@ impl Driver for Supervisor {
         if !self.started || self.active.is_none() {
             return Ok(());
         }
-        let result = self.call_managed("event", SpeechManager::poll);
-        self.publish_reader_state();
-        result?;
+        self.call_managed("event", SpeechManager::poll)?;
         self.discover_next_voice_option()
+    }
+
+    fn event_source(&self) -> Option<(u64, std::os::fd::BorrowedFd<'_>)> {
+        if !self.started {
+            return None;
+        }
+        self.active.as_ref().and_then(|process| {
+            process
+                .host
+                .event_fd()
+                .map(|fd| (process._ownership.generation, fd))
+        })
+    }
+
+    fn has_pending_events(&self) -> bool {
+        self.started
+            && self.active.as_ref().is_some_and(|process| {
+                process.host.has_pending_events()
+                    || self.manager.has_runnable_work()
+                    || self.manager.has_pending_reader_events()
+            })
+    }
+
+    fn next_poll_deadline(&self) -> Option<Instant> {
+        if !self.started || self.active.is_none() {
+            return None;
+        }
+        let manager_deadline = self.manager.next_deadline();
+        let discovery_deadline = self
+            .voice_discovery
+            .as_ref()
+            .map(|discovery| match &self.clock {
+                SupervisorClock::Real => discovery.after,
+                #[cfg(test)]
+                SupervisorClock::Custom(now) => {
+                    let remaining = discovery.after.saturating_duration_since(now());
+                    Instant::now() + remaining
+                }
+            });
+        match (manager_deadline, discovery_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn get_rate(&self) -> f32 {
@@ -2853,5 +2923,865 @@ mod tests {
                 &snap5
             ));
         }
+    }
+
+    #[test]
+    fn supervisor_aggregates_paragraph_delay_and_voice_discovery_deadlines() {
+        use crate::speech::protocol::{DeliveryGuarantee, StopSupport};
+
+        let mut harness = Harness::new();
+        assert_eq!(harness.supervisor.next_poll_deadline(), None);
+
+        let host = fake_state();
+        {
+            let mut state = host.lock().unwrap();
+            state.legacy = false;
+            state.capabilities.lifecycle.terminal.delivery = DeliveryGuarantee::Reliable;
+            state.capabilities.controls.stop = StopSupport::Confirmed;
+            state.capabilities.voices.list = true;
+            state.capabilities.voices.current = false;
+        }
+        harness.push_driver(Arc::clone(&host));
+        harness.supervisor.start().unwrap();
+
+        let discovery_deadline = harness
+            .supervisor
+            .next_poll_deadline()
+            .expect("voice discovery arms a deadline");
+        assert!(discovery_deadline > Instant::now());
+
+        let first = UtteranceId::new("first");
+        let second = UtteranceId::new("second");
+        harness
+            .supervisor
+            .speak_utterance(&first, "first paragraph", false)
+            .unwrap();
+        let pause = Duration::from_millis(60);
+        harness
+            .supervisor
+            .speak_utterance_with_boundary(
+                &second,
+                "second paragraph",
+                false,
+                UtteranceBoundary::Paragraph(pause),
+            )
+            .unwrap();
+        host.lock()
+            .unwrap()
+            .events
+            .push(crate::speech::protocol::SpeechEventNotification {
+                utterance_id: first,
+                sequence: 1,
+                event: crate::speech::protocol::SpeechEventPayload {
+                    kind: "ended".to_owned(),
+                    position: None,
+                    reason: Some("completed".to_owned()),
+                    message: None,
+                    extensions: Default::default(),
+                },
+            });
+        harness.supervisor.poll().unwrap();
+
+        let expected_paragraph_deadline = harness
+            .supervisor
+            .manager
+            .next_deadline()
+            .expect("paragraph delay armed");
+        let aggregated = harness
+            .supervisor
+            .next_poll_deadline()
+            .expect("paragraph deadline is active");
+        assert_eq!(aggregated, expected_paragraph_deadline);
+
+        harness.advance(VOICE_DISCOVERY_QUIET);
+        harness.supervisor.poll().unwrap();
+        assert_eq!(
+            harness.supervisor.next_poll_deadline(),
+            Some(expected_paragraph_deadline)
+        );
+
+        thread::sleep(pause + Duration::from_millis(10));
+        harness.supervisor.poll().unwrap();
+        assert_eq!(harness.supervisor.next_poll_deadline(), None);
+        assert!(
+            host.lock()
+                .unwrap()
+                .calls
+                .contains(&Call::Speak("second paragraph".to_owned(), false))
+        );
+    }
+
+    #[test]
+    fn supervisor_under_worker_wakes_immediately_on_pipe_notification_and_eof_restart() {
+        use crate::speech::{
+            ReaderSpeechEventKind,
+            protocol::{DeliveryGuarantee, SpeechEventNotification, StopSupport},
+            worker::BoundedAsyncDriver,
+        };
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::{
+            fs::File,
+            io::{Read, Write},
+            os::fd::{AsFd, BorrowedFd},
+        };
+
+        struct PipeHost {
+            reader: File,
+            buffer: Vec<u8>,
+            closed: bool,
+            capabilities: crate::speech::protocol::SpeechCapabilities,
+            spoken: Arc<Mutex<Vec<(UtteranceId, String)>>>,
+            spoken_tx: mpsc::Sender<UtteranceId>,
+        }
+
+        impl Host for PipeHost {
+            fn capabilities(&self) -> &crate::speech::protocol::SpeechCapabilities {
+                &self.capabilities
+            }
+
+            fn speak(
+                &mut self,
+                id: &UtteranceId,
+                text: &str,
+                _legacy_interrupt: bool,
+            ) -> DriverResult<()> {
+                self.spoken
+                    .lock()
+                    .unwrap()
+                    .push((id.clone(), text.to_owned()));
+                let _ = self.spoken_tx.send(id.clone());
+                Ok(())
+            }
+
+            fn stop(&mut self, _id: &UtteranceId) -> DriverResult<()> {
+                Ok(())
+            }
+
+            fn pause(
+                &mut self,
+                _id: &UtteranceId,
+            ) -> DriverResult<crate::speech::protocol::PauseResult> {
+                Ok(crate::speech::protocol::PauseResult {
+                    paused: false,
+                    position: None,
+                })
+            }
+
+            fn resume(&mut self, _id: &UtteranceId) -> DriverResult<()> {
+                Ok(())
+            }
+
+            fn set_rate(&mut self, rate: f32) -> DriverResult<f32> {
+                Ok(rate)
+            }
+
+            fn event_fd(&self) -> Option<BorrowedFd<'_>> {
+                (!self.closed).then(|| self.reader.as_fd())
+            }
+
+            fn take_events(&mut self) -> DriverResult<Vec<SpeechEventNotification>> {
+                if self.closed {
+                    return Err(proc_driver::Error::Unavailable.into());
+                }
+                let mut events = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                        let line: Vec<u8> = self.buffer.drain(..=newline).collect();
+                        let notification: SpeechEventNotification = serde_json::from_slice(&line)?;
+                        events.push(notification);
+                    }
+                    match self.reader.read(&mut chunk) {
+                        Ok(0) => {
+                            self.closed = true;
+                            if events.is_empty() {
+                                return Err(proc_driver::Error::Closed.into());
+                            }
+                            return Ok(events);
+                        }
+                        Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            return Ok(events);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+
+        struct PipeFactory {
+            pipes: Mutex<VecDeque<File>>,
+            spoken: Arc<Mutex<Vec<(UtteranceId, String)>>>,
+            spoken_tx: mpsc::Sender<UtteranceId>,
+        }
+
+        impl ProcessFactory for PipeFactory {
+            fn spawn(
+                &mut self,
+                _spec: &SpeechServerSpec,
+                ownership: ChildOwnership,
+            ) -> DriverResult<ManagedProcess> {
+                let reader = self
+                    .pipes
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted pipe reader");
+                let mut capabilities = crate::speech::protocol::SpeechCapabilities::default();
+                capabilities.lifecycle.terminal.delivery = DeliveryGuarantee::Reliable;
+                capabilities.lifecycle.terminal.distinguishes =
+                    vec!["completed".to_owned(), "cancelled".to_owned()];
+                capabilities.progress.modes = vec![crate::speech::protocol::ProgressMode {
+                    kind: "utf8ByteOffset".to_owned(),
+                    granularity: vec!["word".to_owned()],
+                    extensions: Default::default(),
+                }];
+                capabilities.controls.stop = StopSupport::Confirmed;
+                let terminator: Terminator = Arc::new(|| {});
+                ownership.register(Arc::clone(&terminator));
+                Ok(ManagedProcess {
+                    host: Box::new(PipeHost {
+                        reader,
+                        buffer: Vec::new(),
+                        closed: false,
+                        capabilities,
+                        spoken: Arc::clone(&self.spoken),
+                        spoken_tx: self.spoken_tx.clone(),
+                    }),
+                    terminator,
+                    _ownership: ownership,
+                })
+            }
+        }
+
+        struct CountingSupervisor {
+            inner: Supervisor,
+            polls: Arc<AtomicUsize>,
+            polled_tx: mpsc::Sender<usize>,
+        }
+
+        impl Driver for CountingSupervisor {
+            fn speak(&mut self, text: &str, interrupt: bool) -> DriverResult<()> {
+                self.inner.speak(text, interrupt)
+            }
+
+            fn speak_utterance(
+                &mut self,
+                id: &UtteranceId,
+                text: &str,
+                interrupt: bool,
+            ) -> DriverResult<()> {
+                self.inner.speak_utterance(id, text, interrupt)
+            }
+
+            fn speak_utterance_with_boundary(
+                &mut self,
+                id: &UtteranceId,
+                text: &str,
+                interrupt: bool,
+                boundary: UtteranceBoundary,
+            ) -> DriverResult<()> {
+                self.inner
+                    .speak_utterance_with_boundary(id, text, interrupt, boundary)
+            }
+
+            fn speak_utterance_with_cues(
+                &mut self,
+                id: &UtteranceId,
+                text: &str,
+                interrupt: bool,
+                boundary: UtteranceBoundary,
+                cues: SpeechCues,
+            ) -> DriverResult<()> {
+                self.inner
+                    .speak_utterance_with_cues(id, text, interrupt, boundary, cues)
+            }
+
+            fn stop(&mut self) -> DriverResult<()> {
+                self.inner.stop()
+            }
+
+            fn poll(&mut self) -> DriverResult<()> {
+                let count = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = self.polled_tx.send(count);
+                self.inner.poll()
+            }
+
+            fn event_source(&self) -> Option<(u64, BorrowedFd<'_>)> {
+                self.inner.event_source()
+            }
+
+            fn has_pending_events(&self) -> bool {
+                self.inner.has_pending_events()
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                self.inner.next_poll_deadline()
+            }
+
+            fn supports_ordered_utterances(&self) -> bool {
+                self.inner.supports_ordered_utterances()
+            }
+
+            fn get_rate(&self) -> f32 {
+                self.inner.get_rate()
+            }
+
+            fn set_rate(&mut self, rate: f32) -> DriverResult<()> {
+                self.inner.set_rate(rate)
+            }
+
+            fn option_state(&self) -> OptionState {
+                self.inner.option_state()
+            }
+
+            fn option_state_snapshot(&self) -> Arc<OptionState> {
+                self.inner.option_state_snapshot()
+            }
+
+            fn option_state_revision(&self) -> Option<u64> {
+                self.inner.option_state_revision()
+            }
+
+            fn start(&mut self) -> DriverResult<()> {
+                self.inner.start()
+            }
+
+            fn shutdown(&mut self) {
+                self.inner.shutdown();
+            }
+        }
+
+        let make_nonblocking_pipe = || -> (File, File) {
+            let (read_fd, write_fd) = nix::unistd::pipe().expect("create test pipe");
+            let flags = fcntl(&read_fd, FcntlArg::F_GETFL).expect("get pipe flags");
+            fcntl(
+                &read_fd,
+                FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+            )
+            .expect("set pipe nonblocking");
+            (File::from(read_fd), File::from(write_fd))
+        };
+
+        let (read1, mut write1) = make_nonblocking_pipe();
+        let (read2, mut write2) = make_nonblocking_pipe();
+        let spoken = Arc::new(Mutex::new(Vec::new()));
+        let (spoken_tx, spoken_rx) = mpsc::channel();
+        let supervisor = Supervisor::new_with_clock(
+            SpeechServerSpec::Native,
+            Box::new(PipeFactory {
+                pipes: Mutex::new(VecDeque::from([read1, read2])),
+                spoken: Arc::clone(&spoken),
+                spoken_tx,
+            }),
+            SupervisorClock::Real,
+        );
+        let handle = supervisor.handle();
+        let (notified_tx, notified_rx) = mpsc::channel();
+        handle.set_notifier(Arc::new(move || {
+            let _ = notified_tx.send(Instant::now());
+        }));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (polled_tx, polled_rx) = mpsc::channel();
+        let mut driver = BoundedAsyncDriver::new(CountingSupervisor {
+            inner: supervisor,
+            polls: Arc::clone(&polls),
+            polled_tx,
+        })
+        .unwrap();
+
+        driver.start().unwrap();
+        polled_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("initial registration drain");
+        let baseline = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(Ordering::SeqCst), baseline);
+
+        let first_id = UtteranceId::new("first");
+        driver.speak_utterance(&first_id, "one", false).unwrap();
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            first_id
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(Ordering::SeqCst), baseline);
+
+        let sent_at = Instant::now();
+        let mut frame = serde_json::to_string(&serde_json::json!({
+            "utteranceId": "first",
+            "sequence": 1,
+            "event": {"type": "ended", "reason": "completed"}
+        }))
+        .unwrap();
+        frame.push('\n');
+        write1.write_all(frame.as_bytes()).unwrap();
+
+        let _ = sent_at;
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("pipe readability wakes idle worker immediately");
+        let reader_events = handle.take_reader_events();
+        assert_eq!(reader_events.len(), 1);
+        assert_eq!(reader_events[0].utterance_id, first_id);
+        assert_eq!(reader_events[0].kind, ReaderSpeechEventKind::Ended);
+
+        let after_event = polls.load(Ordering::SeqCst);
+        assert_eq!(after_event, baseline + 1);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(Ordering::SeqCst), after_event);
+
+        // Close generation 1's pipe while completely idle -> immediate EOF -> restart to gen 2.
+        drop(write1);
+        let gen2_drain = polled_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("EOF woke idle worker for restart");
+        let _ = gen2_drain;
+        // Wait for gen 2's initial registration drain if it arrived on the next tick.
+        let settle_deadline = Instant::now() + Duration::from_secs(1);
+        while handle.reader_support().generation != 2 {
+            assert!(
+                Instant::now() < settle_deadline,
+                "timed out waiting for gen 2"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(120));
+        let gen2_baseline = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(Ordering::SeqCst), gen2_baseline);
+
+        let second_id = UtteranceId::new("second");
+        driver.speak_utterance(&second_id, "two", true).unwrap();
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            second_id
+        );
+        let mut frame2 = serde_json::to_string(&serde_json::json!({
+            "utteranceId": "second",
+            "sequence": 1,
+            "event": {"type": "ended", "reason": "completed"}
+        }))
+        .unwrap();
+        frame2.push('\n');
+        write2.write_all(frame2.as_bytes()).unwrap();
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("gen 2 pipe wakes worker promptly");
+        assert!(
+            handle
+                .take_reader_events()
+                .iter()
+                .any(|ev| ev.utterance_id == second_id && ev.kind == ReaderSpeechEventKind::Ended)
+        );
+
+        // Second EOF within 30s -> Fatal, fd deregistered, zero EOF busy-spin.
+        drop(write2);
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("second EOF notifies fatal event");
+        assert!(matches!(
+            handle.take_events().as_slice(),
+            [SupervisorEvent::Fatal(message)] if message.contains("within 30 seconds")
+        ));
+        let fatal_polls = polls.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(Ordering::SeqCst), fatal_polls);
+
+        let shutdown_started = Instant::now();
+        driver.shutdown();
+        assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn reader_events_drained_during_queued_command_are_published_without_extra_poll() {
+        use crate::speech::{
+            ReaderSpeechEventKind,
+            protocol::{
+                DeliveryGuarantee, ProgressMode, SpeechEventNotification, SpeechEventPayload,
+                StopSupport,
+            },
+            worker::BoundedAsyncDriver,
+        };
+
+        let harness = Harness::new();
+        let host = fake_state();
+        {
+            let mut state = host.lock().unwrap();
+            state.legacy = false;
+            state.capabilities.lifecycle.terminal.delivery = DeliveryGuarantee::Reliable;
+            state.capabilities.lifecycle.terminal.distinguishes =
+                vec!["completed".to_owned(), "cancelled".to_owned()];
+            state.capabilities.progress.modes = vec![ProgressMode {
+                kind: "utf8ByteOffset".to_owned(),
+                granularity: vec!["word".to_owned()],
+                extensions: Default::default(),
+            }];
+            state.capabilities.controls.stop = StopSupport::Confirmed;
+        }
+        harness.push_driver(Arc::clone(&host));
+        let handle = harness.supervisor.handle();
+        let (notified_tx, notified_rx) = mpsc::channel();
+        handle.set_notifier(Arc::new(move || {
+            let _ = notified_tx.send(());
+        }));
+        let mut driver = BoundedAsyncDriver::new(harness.supervisor).unwrap();
+        driver.start().unwrap();
+
+        let first = UtteranceId::new("first");
+        driver.speak_utterance(&first, "first", false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while host.lock().unwrap().calls.is_empty() {
+            assert!(Instant::now() < deadline, "timed out waiting for speak");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Queue completion on an unpiped 0 Hz host, then submit `pause()`.
+        // `pause()` drains `Ended` inside `call_managed`, which must publish
+        // immediately without waiting for any poll, command, or timer.
+        host.lock().unwrap().events.push(SpeechEventNotification {
+            utterance_id: first.clone(),
+            sequence: 1,
+            event: SpeechEventPayload {
+                kind: "ended".to_owned(),
+                position: None,
+                reason: Some("completed".to_owned()),
+                message: None,
+                extensions: Default::default(),
+            },
+        });
+        driver.pause().unwrap();
+
+        notified_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("reader event published immediately after pause command");
+        let events = handle.take_reader_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].utterance_id, first);
+        assert_eq!(events[0].kind, ReaderSpeechEventKind::Ended);
+        driver.shutdown();
+    }
+
+    #[test]
+    fn rejected_queued_utterance_advances_remaining_queue_without_idle_polling() {
+        use crate::speech::{
+            ReaderSpeechEventKind,
+            protocol::{DeliveryGuarantee, ProgressMode, SpeechEventNotification, StopSupport},
+            worker::BoundedAsyncDriver,
+        };
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::{
+            fs::File,
+            io::{Read, Write},
+            os::fd::{AsFd, BorrowedFd},
+        };
+
+        struct RejectingPipeHost {
+            reader: File,
+            buffer: Vec<u8>,
+            closed: bool,
+            capabilities: crate::speech::protocol::SpeechCapabilities,
+            speak_results: VecDeque<DriverResult<()>>,
+            spoken_tx: mpsc::Sender<UtteranceId>,
+        }
+
+        impl Host for RejectingPipeHost {
+            fn capabilities(&self) -> &crate::speech::protocol::SpeechCapabilities {
+                &self.capabilities
+            }
+
+            fn speak(
+                &mut self,
+                id: &UtteranceId,
+                _text: &str,
+                _legacy_interrupt: bool,
+            ) -> DriverResult<()> {
+                let _ = self.spoken_tx.send(id.clone());
+                self.speak_results.pop_front().unwrap_or(Ok(()))
+            }
+
+            fn stop(&mut self, _id: &UtteranceId) -> DriverResult<()> {
+                Ok(())
+            }
+
+            fn pause(
+                &mut self,
+                _id: &UtteranceId,
+            ) -> DriverResult<crate::speech::protocol::PauseResult> {
+                Ok(crate::speech::protocol::PauseResult {
+                    paused: false,
+                    position: None,
+                })
+            }
+
+            fn resume(&mut self, _id: &UtteranceId) -> DriverResult<()> {
+                Ok(())
+            }
+
+            fn set_rate(&mut self, rate: f32) -> DriverResult<f32> {
+                Ok(rate)
+            }
+
+            fn event_fd(&self) -> Option<BorrowedFd<'_>> {
+                (!self.closed).then(|| self.reader.as_fd())
+            }
+
+            fn take_events(&mut self) -> DriverResult<Vec<SpeechEventNotification>> {
+                if self.closed {
+                    return Err(proc_driver::Error::Unavailable.into());
+                }
+                let mut events = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                        let line: Vec<u8> = self.buffer.drain(..=newline).collect();
+                        let notification: SpeechEventNotification = serde_json::from_slice(&line)?;
+                        events.push(notification);
+                    }
+                    match self.reader.read(&mut chunk) {
+                        Ok(0) => {
+                            self.closed = true;
+                            if events.is_empty() {
+                                return Err(proc_driver::Error::Closed.into());
+                            }
+                            return Ok(events);
+                        }
+                        Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            return Ok(events);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+
+        struct SinglePipeFactory {
+            host: Mutex<Option<RejectingPipeHost>>,
+        }
+
+        impl ProcessFactory for SinglePipeFactory {
+            fn spawn(
+                &mut self,
+                _spec: &SpeechServerSpec,
+                ownership: ChildOwnership,
+            ) -> DriverResult<ManagedProcess> {
+                let host = self.host.lock().unwrap().take().expect("single pipe host");
+                let terminator: Terminator = Arc::new(|| {});
+                ownership.register(terminator.clone());
+                Ok(ManagedProcess {
+                    host: Box::new(host),
+                    terminator,
+                    _ownership: ownership,
+                })
+            }
+        }
+
+        let (read_fd, write_fd) = nix::unistd::pipe().expect("create test pipe");
+        let flags = fcntl(&read_fd, FcntlArg::F_GETFL).expect("get pipe flags");
+        fcntl(
+            &read_fd,
+            FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+        )
+        .expect("set pipe nonblocking");
+        let reader = File::from(read_fd);
+        let mut writer = File::from(write_fd);
+
+        let mut capabilities = crate::speech::protocol::SpeechCapabilities::default();
+        capabilities.lifecycle.terminal.delivery = DeliveryGuarantee::Reliable;
+        capabilities.lifecycle.terminal.distinguishes =
+            vec!["completed".to_owned(), "cancelled".to_owned()];
+        capabilities.progress.modes = vec![ProgressMode {
+            kind: "utf8ByteOffset".to_owned(),
+            granularity: vec!["word".to_owned()],
+            extensions: Default::default(),
+        }];
+        capabilities.controls.stop = StopSupport::Confirmed;
+
+        let (spoken_tx, spoken_rx) = mpsc::channel();
+        let supervisor = Supervisor::new_with_clock(
+            SpeechServerSpec::Native,
+            Box::new(SinglePipeFactory {
+                host: Mutex::new(Some(RejectingPipeHost {
+                    reader,
+                    buffer: Vec::new(),
+                    closed: false,
+                    capabilities,
+                    speak_results: VecDeque::from([
+                        Ok(()),
+                        Err(proc_driver::Error::Rpc {
+                            code: -32602,
+                            message: "rejected".to_owned(),
+                            data: String::new(),
+                        }
+                        .into()),
+                        Ok(()),
+                    ]),
+                    spoken_tx,
+                })),
+            }),
+            SupervisorClock::Real,
+        );
+        let handle = supervisor.handle();
+        let mut driver = BoundedAsyncDriver::new(supervisor).unwrap();
+        driver.start().unwrap();
+
+        let id_a = UtteranceId::new("a");
+        let id_b = UtteranceId::new("b");
+        let id_c = UtteranceId::new("c");
+        driver.speak_utterance(&id_a, "first", false).unwrap();
+        driver.speak_utterance(&id_b, "rejected", false).unwrap();
+        driver.speak_utterance(&id_c, "third", false).unwrap();
+        // `start()` acts as a mailbox barrier after A, B, and C so B and C are
+        // confirmed inside `SpeechManager::pending` before `Ended(A)` arrives.
+        driver.start().unwrap();
+
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            id_a
+        );
+
+        let mut ended_a = serde_json::to_string(&serde_json::json!({
+            "utteranceId": "a",
+            "sequence": 1,
+            "event": {"type": "ended", "reason": "completed"}
+        }))
+        .unwrap();
+        ended_a.push('\n');
+        writer.write_all(ended_a.as_bytes()).unwrap();
+
+        // Worker attempts B (non-transport RPC error) and must advance directly to C.
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            id_b
+        );
+        assert_eq!(
+            spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            id_c
+        );
+        assert!(handle.take_events().is_empty());
+
+        let mut ended_c = serde_json::to_string(&serde_json::json!({
+            "utteranceId": "c",
+            "sequence": 1,
+            "event": {"type": "ended", "reason": "completed"}
+        }))
+        .unwrap();
+        ended_c.push('\n');
+        writer.write_all(ended_c.as_bytes()).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut ended = Vec::new();
+        while ended.len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for A and C completion"
+            );
+            for ev in handle.take_reader_events() {
+                if ev.kind == ReaderSpeechEventKind::Ended {
+                    ended.push(ev.utterance_id);
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(ended, [id_a, id_c]);
+        driver.shutdown();
+    }
+
+    #[test]
+    fn submitting_utterance_that_drains_ended_and_rejects_queued_item_advances_new_submission() {
+        use crate::speech::{
+            ReaderSpeechEventKind,
+            protocol::{
+                DeliveryGuarantee, ProgressMode, SpeechEventNotification, SpeechEventPayload,
+                StopSupport,
+            },
+            worker::BoundedAsyncDriver,
+        };
+
+        let harness = Harness::new();
+        let host = fake_state();
+        {
+            let mut state = host.lock().unwrap();
+            state.legacy = false;
+            state.capabilities.lifecycle.terminal.delivery = DeliveryGuarantee::Reliable;
+            state.capabilities.lifecycle.terminal.distinguishes =
+                vec!["completed".to_owned(), "cancelled".to_owned()];
+            state.capabilities.progress.modes = vec![ProgressMode {
+                kind: "utf8ByteOffset".to_owned(),
+                granularity: vec!["word".to_owned()],
+                extensions: Default::default(),
+            }];
+            state.capabilities.controls.stop = StopSupport::Confirmed;
+            state.speak_results.extend([
+                Ok(()),
+                Err(proc_driver::Error::Rpc {
+                    code: -32602,
+                    message: "rejected".to_owned(),
+                    data: String::new(),
+                }
+                .into()),
+                Ok(()),
+            ]);
+        }
+        harness.push_driver(Arc::clone(&host));
+        let handle = harness.supervisor.handle();
+        let mut driver = BoundedAsyncDriver::new(harness.supervisor).unwrap();
+        driver.start().unwrap();
+
+        let id_a = UtteranceId::new("a");
+        let id_b = UtteranceId::new("b");
+        let id_c = UtteranceId::new("c");
+        driver.speak_utterance(&id_a, "first", false).unwrap();
+        driver.speak_utterance(&id_b, "rejected", false).unwrap();
+        driver.start().unwrap();
+
+        host.lock().unwrap().events.push(SpeechEventNotification {
+            utterance_id: id_a.clone(),
+            sequence: 1,
+            event: SpeechEventPayload {
+                kind: "ended".to_owned(),
+                position: None,
+                reason: Some("completed".to_owned()),
+                message: None,
+                extensions: Default::default(),
+            },
+        });
+
+        // Submitting C drains Ended(A) and attempts B (which rejects). C must
+        // remain queued and advance immediately via `has_runnable_work()`.
+        driver.speak_utterance(&id_c, "third", false).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let calls = host.lock().unwrap().calls.clone();
+            if calls.len() >= 3 {
+                assert_eq!(
+                    calls,
+                    [
+                        Call::Speak("first".to_owned(), false),
+                        Call::Speak("rejected".to_owned(), false),
+                        Call::Speak("third".to_owned(), false),
+                    ]
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for C after B rejection (calls={calls:?})"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        let reader_events = handle.take_reader_events();
+        assert!(
+            reader_events
+                .iter()
+                .any(|ev| ev.utterance_id == id_a && ev.kind == ReaderSpeechEventKind::Ended)
+        );
+        assert!(handle.take_events().is_empty());
+        driver.shutdown();
     }
 }

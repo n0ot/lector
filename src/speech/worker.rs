@@ -9,15 +9,17 @@ use super::{
     apply_rate_adjustment,
 };
 use anyhow::{Result as DriverResult, anyhow};
+use mio::{Events, Interest, Poll, Token, Waker};
 use std::{
     collections::VecDeque,
+    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::SpeechServerSpec;
@@ -26,7 +28,10 @@ const MAX_PENDING_SPEECH_BYTES: usize = 256 * 1024;
 const MAX_SPEECH_ITEM_BYTES: usize = 64 * 1024;
 const MAX_PENDING_RATE_ADJUSTMENTS: usize = 1024;
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(100);
-const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REGISTRATION_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+const WAKER_TOKEN: Token = Token(0);
+const EVENT_SOURCE_TOKEN: Token = Token(1);
+const WAKE_PIPE_TOKEN: Token = Token(2);
 
 enum Request {
     Speak {
@@ -112,14 +117,107 @@ struct MailboxState {
 struct Mailbox {
     state: Mutex<MailboxState>,
     available: Condvar,
+    waker: Option<Arc<Waker>>,
+    wake_pipe_tx: Option<OwnedFd>,
+    wake_failed: AtomicBool,
+    wake_error_logged: AtomicBool,
+    #[cfg(test)]
+    force_wake_error: AtomicBool,
 }
 
 impl Mailbox {
+    #[cfg(test)]
     fn new() -> Self {
         Self {
             state: Mutex::new(MailboxState::default()),
             available: Condvar::new(),
+            waker: None,
+            wake_pipe_tx: None,
+            wake_failed: AtomicBool::new(false),
+            wake_error_logged: AtomicBool::new(false),
+            force_wake_error: AtomicBool::new(false),
         }
+    }
+
+    fn with_waker(waker: Arc<Waker>, wake_pipe_tx: Option<OwnedFd>) -> Self {
+        Self {
+            state: Mutex::new(MailboxState::default()),
+            available: Condvar::new(),
+            waker: Some(waker),
+            wake_pipe_tx,
+            wake_failed: AtomicBool::new(false),
+            wake_error_logged: AtomicBool::new(false),
+            #[cfg(test)]
+            force_wake_error: AtomicBool::new(false),
+        }
+    }
+
+    fn wake_failed(&self) -> bool {
+        self.wake_failed.load(Ordering::Acquire)
+    }
+
+    fn signal_wake_pipe(&self) -> bool {
+        let Some(tx) = &self.wake_pipe_tx else {
+            return false;
+        };
+        loop {
+            match nix::unistd::write(tx, &[1u8]) {
+                Ok(_) | Err(nix::errno::Errno::EAGAIN) => return true,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn wake_worker(&self) {
+        let Some(waker) = &self.waker else {
+            return;
+        };
+        loop {
+            #[cfg(test)]
+            let wake_result = if self.force_wake_error.load(Ordering::Acquire) {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            } else {
+                waker.wake()
+            };
+            #[cfg(not(test))]
+            let wake_result = waker.wake();
+
+            match wake_result {
+                Ok(()) => {
+                    self.wake_failed.store(false, Ordering::Release);
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    // `Poll` lives until `run_worker` exits after `shut_down`.
+                    // Unexpected errors (e.g. `EBADF` during teardown) are logged once.
+                    if !self.wake_error_logged.swap(true, Ordering::Relaxed) {
+                        crate::diagnostics::event(
+                            "speech-worker",
+                            "waker-error",
+                            &format!("error={error}"),
+                        );
+                    }
+                    if self.signal_wake_pipe() {
+                        self.wake_failed.store(false, Ordering::Release);
+                    } else {
+                        self.wake_failed.store(true, Ordering::Release);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
+    fn notify_one(&self) {
+        self.available.notify_one();
+        self.wake_worker();
+    }
+
+    fn notify_all(&self) {
+        self.available.notify_all();
+        self.wake_worker();
     }
 
     fn lock(&self) -> DriverResult<MutexGuard<'_, MailboxState>> {
@@ -227,7 +325,7 @@ impl Mailbox {
         state.requests.push_back(request);
         let dropped_total = state.dropped_speech_items;
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
 
         if dropped != 0 && dropped_total.is_power_of_two() {
             crate::diagnostics::event(
@@ -254,7 +352,7 @@ impl Mailbox {
         });
         state.requests.push_front(Request::Cancel);
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
@@ -277,7 +375,7 @@ impl Mailbox {
             state.requests.push_back(Request::Pause);
         }
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
@@ -297,7 +395,7 @@ impl Mailbox {
             state.requests.push_back(Request::Resume);
         }
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
@@ -317,7 +415,7 @@ impl Mailbox {
         // that speech rather than an apparently idle worker.
         state.requests.push_back(Request::Toggle);
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
@@ -353,7 +451,7 @@ impl Mailbox {
             state.requests.push_front(request);
         }
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(Some(seq))
     }
 
@@ -386,7 +484,7 @@ impl Mailbox {
             seq,
         });
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(Some(seq))
     }
 
@@ -407,7 +505,7 @@ impl Mailbox {
         let seq = state.next_seqs.pitch;
         state.requests.push_front(Request::SetPitch { pitch, seq });
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(Some(seq))
     }
 
@@ -425,7 +523,7 @@ impl Mailbox {
             .requests
             .push_front(Request::SetVolume { volume, seq });
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(Some(seq))
     }
 
@@ -439,7 +537,7 @@ impl Mailbox {
             .retain(|request| !matches!(request, Request::SetVoice(_)));
         state.requests.push_front(Request::SetVoice(voice_id));
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
@@ -453,7 +551,7 @@ impl Mailbox {
             .retain(|request| !matches!(request, Request::ConfigureServer(_)));
         state.requests.push_front(Request::ConfigureServer(spec));
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
@@ -469,10 +567,24 @@ impl Mailbox {
         // observed before this activation fence.
         state.requests.push_back(Request::Start(completed));
         drop(state);
-        self.available.notify_one();
+        self.notify_one();
         Ok(())
     }
 
+    fn try_next_request(&self) -> NextRequest {
+        let Ok(mut state) = self.state.lock() else {
+            return NextRequest::Shutdown;
+        };
+        if state.shutdown {
+            return NextRequest::Shutdown;
+        }
+        match Self::remove_request(&mut state, 0) {
+            Some(request) => NextRequest::Request(request),
+            None => NextRequest::Idle,
+        }
+    }
+
+    #[cfg(test)]
     fn next_request(&self, timeout: Duration) -> NextRequest {
         let Ok(mut state) = self.state.lock() else {
             return NextRequest::Shutdown;
@@ -501,7 +613,7 @@ impl Mailbox {
             state.speech_items = 0;
             state.speech_bytes = 0;
         }
-        self.available.notify_all();
+        self.notify_all();
     }
 
     #[cfg(test)]
@@ -649,6 +761,18 @@ impl BoundedAsyncDriver {
     where
         D: Driver + Send + 'static,
     {
+        Self::new_with_registrar(driver, shutdown_backend, register_event_source)
+    }
+
+    fn new_with_registrar<D, R>(
+        driver: D,
+        shutdown_backend: Option<Box<dyn FnOnce() + Send>>,
+        register_source: R,
+    ) -> std::io::Result<Self>
+    where
+        D: Driver + Send + 'static,
+        R: FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd> + Send + 'static,
+    {
         let initial_rate = driver.get_rate();
         let initial_option_state = driver.option_state_snapshot();
         let initial_revision = driver.option_state_revision();
@@ -656,7 +780,18 @@ impl BoundedAsyncDriver {
         let option_state = Arc::new(Mutex::new(PublishedOptionSlot::new(Arc::clone(
             &initial_option_state,
         ))));
-        let mailbox = Arc::new(Mailbox::new());
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKER_TOKEN)?);
+        let (wake_pipe_rx, wake_pipe_tx) = create_wake_pipe()?;
+        {
+            let raw = wake_pipe_rx.as_raw_fd();
+            poll.registry().register(
+                &mut mio::unix::SourceFd(&raw),
+                WAKE_PIPE_TOKEN,
+                Interest::READABLE,
+            )?;
+        }
+        let mailbox = Arc::new(Mailbox::with_waker(waker, Some(wake_pipe_tx)));
         let worker_mailbox = Arc::clone(&mailbox);
         let worker_ordered_utterances = Arc::clone(&ordered_utterances);
         let worker_option_state = Arc::clone(&option_state);
@@ -670,6 +805,9 @@ impl BoundedAsyncDriver {
                     &worker_option_state,
                     initial_option_state,
                     initial_revision,
+                    poll,
+                    wake_pipe_rx,
+                    register_source,
                 );
             })?;
         Ok(Self {
@@ -975,6 +1113,296 @@ fn maybe_publish_option_state(
     *published_state = PublishedOptionState::Snapshot(snapshot);
 }
 
+fn register_event_source(
+    _generation: u64,
+    poll: &Poll,
+    borrowed_fd: BorrowedFd<'_>,
+) -> std::io::Result<OwnedFd> {
+    let owned_fd = borrowed_fd.try_clone_to_owned()?;
+    let raw = owned_fd.as_raw_fd();
+    poll.registry().register(
+        &mut mio::unix::SourceFd(&raw),
+        EVENT_SOURCE_TOKEN,
+        Interest::READABLE,
+    )?;
+    Ok(owned_fd)
+}
+
+enum EventSourceState {
+    Unattached,
+    Registered {
+        generation: u64,
+        fd: OwnedFd,
+    },
+    Fallback {
+        generation: u64,
+        next_poll_at: Instant,
+    },
+}
+
+impl EventSourceState {
+    fn fallback_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Fallback { next_poll_at, .. } => Some(*next_poll_at),
+            Self::Unattached | Self::Registered { .. } => None,
+        }
+    }
+
+    fn deregister(&mut self, poll: &Poll) {
+        if let Self::Registered { fd, .. } = std::mem::replace(self, Self::Unattached) {
+            let raw = fd.as_raw_fd();
+            let _ = poll.registry().deregister(&mut mio::unix::SourceFd(&raw));
+        }
+    }
+}
+
+fn sync_event_source(
+    driver: &impl Driver,
+    poll: &Poll,
+    state: &mut EventSourceState,
+    pending_pipe_read: &mut bool,
+    register_source: &mut impl FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>,
+) {
+    let desired = driver.event_source();
+    match (&*state, desired) {
+        (EventSourceState::Unattached, None) => return,
+        (EventSourceState::Registered { generation, .. }, Some((desired_gen, _)))
+            if *generation == desired_gen =>
+        {
+            return;
+        }
+        (EventSourceState::Fallback { generation, .. }, Some((desired_gen, _)))
+            if *generation == desired_gen =>
+        {
+            return;
+        }
+        _ => {}
+    }
+
+    state.deregister(poll);
+    *pending_pipe_read = false;
+
+    let Some((generation, borrowed_fd)) = desired else {
+        return;
+    };
+
+    match register_source(generation, poll, borrowed_fd) {
+        Ok(fd) => {
+            *state = EventSourceState::Registered { generation, fd };
+            // Drain any bytes readable before edge-triggered registration
+            // before the worker blocks in `Poll::poll`.
+            *pending_pipe_read = true;
+        }
+        Err(_) => {
+            *state = EventSourceState::Fallback {
+                generation,
+                next_poll_at: Instant::now() + REGISTRATION_RETRY_INTERVAL,
+            };
+            *pending_pipe_read = true;
+        }
+    }
+}
+
+fn refresh_fallback_registration(
+    driver: &impl Driver,
+    poll: &Poll,
+    state: &mut EventSourceState,
+    register_source: &mut impl FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>,
+) {
+    let EventSourceState::Fallback {
+        generation,
+        next_poll_at,
+    } = state
+    else {
+        return;
+    };
+    let current_gen = *generation;
+    if let Some((desired_gen, borrowed_fd)) = driver.event_source()
+        && desired_gen == current_gen
+        && let Ok(fd) = register_source(current_gen, poll, borrowed_fd)
+    {
+        *state = EventSourceState::Registered {
+            generation: current_gen,
+            fd,
+        };
+        return;
+    }
+    *next_poll_at = Instant::now() + REGISTRATION_RETRY_INTERVAL;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_request(
+    request: Request,
+    driver: &mut impl Driver,
+    mailbox: &Mailbox,
+    ordered_utterances: &AtomicBool,
+    option_state: &Mutex<PublishedOptionSlot>,
+    processed_seqs: &mut OptionSeqs,
+    published_seqs: &mut OptionSeqs,
+    published_state: &mut PublishedOptionState,
+    published_for_start: &mut bool,
+) -> DriverResult<()> {
+    match request {
+        Request::Speak {
+            id,
+            text,
+            interrupt,
+            boundary,
+            cues,
+        } => driver.speak_utterance_with_cues(&id, &text, interrupt, boundary, cues),
+        Request::StatusCue => driver.play_status_cue(),
+        Request::Cancel => driver.stop(),
+        Request::Pause => driver.pause(),
+        Request::Resume => driver.resume(),
+        Request::Toggle => driver.toggle(),
+        Request::SetRate { rate, seq } => {
+            processed_seqs.rate = seq;
+            driver.set_rate(rate)
+        }
+        Request::AdjustRate {
+            increase,
+            announcement,
+            seq,
+        } => {
+            processed_seqs.rate = seq;
+            apply_rate_adjustment(driver, increase, announcement.as_ref(), |id| {
+                mailbox.is_current_rate_announcement(id)
+            })
+        }
+        Request::SetPitch { pitch, seq } => {
+            processed_seqs.pitch = seq;
+            driver.set_pitch_option(pitch).map(|_| ())
+        }
+        Request::SetVolume { volume, seq } => {
+            processed_seqs.volume = seq;
+            driver.set_volume_option(volume).map(|_| ())
+        }
+        Request::SetVoice(voice_id) => driver.set_voice_option(&voice_id).map(|_| ()),
+        Request::ConfigureServer(spec) => driver.configure_server(spec),
+        Request::Start(completed) => {
+            let result = driver.start();
+            ordered_utterances.store(driver.supports_ordered_utterances(), Ordering::Release);
+            maybe_publish_option_state(
+                driver,
+                option_state,
+                *processed_seqs,
+                published_seqs,
+                published_state,
+            );
+            *published_for_start = true;
+            let report = match &result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            let _ = completed.send(report);
+            result
+        }
+    }
+}
+
+fn record_worker_error(failures: &mut u64, event_name: &'static str, error: &anyhow::Error) {
+    *failures = failures.saturating_add(1);
+    if failures.is_power_of_two() {
+        crate::diagnostics::event(
+            "speech-worker",
+            event_name,
+            &format!("failures={failures} error={error:#}"),
+        );
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn set_nonblocking_cloexec(fd: &OwnedFd) -> std::io::Result<()> {
+    use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+    let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(std::io::Error::from)?;
+    fcntl(
+        fd,
+        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+    )
+    .map_err(std::io::Error::from)?;
+    let fd_flags = fcntl(fd, FcntlArg::F_GETFD).map_err(std::io::Error::from)?;
+    fcntl(
+        fd,
+        FcntlArg::F_SETFD(FdFlag::from_bits_truncate(fd_flags) | FdFlag::FD_CLOEXEC),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn create_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    use nix::fcntl::OFlag;
+    nix::unistd::pipe2(OFlag::O_NONBLOCK | OFlag::O_CLOEXEC).map_err(std::io::Error::from)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn create_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let (rx, tx) = nix::unistd::pipe().map_err(std::io::Error::from)?;
+    set_nonblocking_cloexec(&rx)?;
+    set_nonblocking_cloexec(&tx)?;
+    Ok((rx, tx))
+}
+
+fn drain_wake_pipe(wake_pipe_rx: &OwnedFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        match nix::unistd::read(wake_pipe_rx, &mut buf) {
+            Ok(0) | Err(nix::errno::Errno::EAGAIN) => return,
+            Ok(_) | Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return,
+        }
+    }
+}
+
+fn wait_for_idle_wake(
+    poll: &mut Poll,
+    events: &mut Events,
+    timeout: Option<Duration>,
+    wake_pipe_rx: &OwnedFd,
+    pending_pipe_read: &mut bool,
+    failures: &mut u64,
+) {
+    match poll.poll(events, timeout) {
+        Ok(()) => {
+            for event in events.iter() {
+                if event.token() == EVENT_SOURCE_TOKEN {
+                    *pending_pipe_read = true;
+                } else if event.token() == WAKE_PIPE_TOKEN {
+                    drain_wake_pipe(wake_pipe_rx);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+        Err(error) => {
+            let error = anyhow::Error::new(error);
+            record_worker_error(failures, "poll-error", &error);
+            thread::sleep(REGISTRATION_RETRY_INTERVAL);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     mut driver: impl Driver,
     mailbox: &Mailbox,
@@ -982,6 +1410,9 @@ fn run_worker(
     option_state: &Mutex<PublishedOptionSlot>,
     initial_option_state: Arc<OptionState>,
     initial_revision: Option<u64>,
+    mut poll: Poll,
+    wake_pipe_rx: OwnedFd,
+    mut register_source: impl FnMut(u64, &Poll, BorrowedFd<'_>) -> std::io::Result<OwnedFd>,
 ) {
     let mut failures = 0u64;
     let mut processed_seqs = OptionSeqs::default();
@@ -990,66 +1421,92 @@ fn run_worker(
         Some(revision) => PublishedOptionState::Revision(revision),
         None => PublishedOptionState::Snapshot(initial_option_state),
     };
+    let mut events = Events::with_capacity(8);
+    let mut event_source = EventSourceState::Unattached;
+    let mut pending_pipe_read = false;
+
     loop {
         let mut published_for_start = false;
-        let result = match mailbox.next_request(EVENT_POLL_INTERVAL) {
-            NextRequest::Request(Request::Speak {
-                id,
-                text,
-                interrupt,
-                boundary,
-                cues,
-            }) => driver.speak_utterance_with_cues(&id, &text, interrupt, boundary, cues),
-            NextRequest::Request(Request::StatusCue) => driver.play_status_cue(),
-            NextRequest::Request(Request::Cancel) => driver.stop(),
-            NextRequest::Request(Request::Pause) => driver.pause(),
-            NextRequest::Request(Request::Resume) => driver.resume(),
-            NextRequest::Request(Request::Toggle) => driver.toggle(),
-            NextRequest::Request(Request::SetRate { rate, seq }) => {
-                processed_seqs.rate = seq;
-                driver.set_rate(rate)
-            }
-            NextRequest::Request(Request::AdjustRate {
-                increase,
-                announcement,
-                seq,
-            }) => {
-                processed_seqs.rate = seq;
-                apply_rate_adjustment(&mut driver, increase, announcement.as_ref(), |id| {
-                    mailbox.is_current_rate_announcement(id)
-                })
-            }
-            NextRequest::Request(Request::SetPitch { pitch, seq }) => {
-                processed_seqs.pitch = seq;
-                driver.set_pitch_option(pitch).map(|_| ())
-            }
-            NextRequest::Request(Request::SetVolume { volume, seq }) => {
-                processed_seqs.volume = seq;
-                driver.set_volume_option(volume).map(|_| ())
-            }
-            NextRequest::Request(Request::SetVoice(voice_id)) => {
-                driver.set_voice_option(&voice_id).map(|_| ())
-            }
-            NextRequest::Request(Request::ConfigureServer(spec)) => driver.configure_server(spec),
-            NextRequest::Request(Request::Start(completed)) => {
-                let result = driver.start();
-                ordered_utterances.store(driver.supports_ordered_utterances(), Ordering::Release);
-                maybe_publish_option_state(
-                    &driver,
+        let result = match mailbox.try_next_request() {
+            NextRequest::Request(request) => {
+                let result = dispatch_request(
+                    request,
+                    &mut driver,
+                    mailbox,
+                    ordered_utterances,
                     option_state,
-                    processed_seqs,
+                    &mut processed_seqs,
                     &mut published_seqs,
                     &mut published_state,
+                    &mut published_for_start,
                 );
-                published_for_start = true;
-                let report = match &result {
-                    Ok(()) => Ok(()),
-                    Err(error) => Err(format!("{error:#}")),
-                };
-                let _ = completed.send(report);
+                sync_event_source(
+                    &driver,
+                    &poll,
+                    &mut event_source,
+                    &mut pending_pipe_read,
+                    &mut register_source,
+                );
                 result
             }
-            NextRequest::Idle => driver.poll(),
+            NextRequest::Idle => {
+                sync_event_source(
+                    &driver,
+                    &poll,
+                    &mut event_source,
+                    &mut pending_pipe_read,
+                    &mut register_source,
+                );
+                let driver_deadline = driver.next_poll_deadline();
+                let fallback_deadline = event_source.fallback_deadline();
+                let deadline = match (driver_deadline, fallback_deadline) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let now = Instant::now();
+                let fallback_due = fallback_deadline.is_some_and(|due| now >= due);
+                let deadline_due = deadline.is_some_and(|due| now >= due);
+                if pending_pipe_read || driver.has_pending_events() || deadline_due {
+                    pending_pipe_read = false;
+                    if fallback_due {
+                        refresh_fallback_registration(
+                            &driver,
+                            &poll,
+                            &mut event_source,
+                            &mut register_source,
+                        );
+                    }
+                    let result = driver.poll();
+                    sync_event_source(
+                        &driver,
+                        &poll,
+                        &mut event_source,
+                        &mut pending_pipe_read,
+                        &mut register_source,
+                    );
+                    result
+                } else {
+                    let timeout = deadline.map(|due| due.saturating_duration_since(now));
+                    let timeout = if mailbox.wake_failed() {
+                        Some(timeout.map_or(REGISTRATION_RETRY_INTERVAL, |remaining| {
+                            remaining.min(REGISTRATION_RETRY_INTERVAL)
+                        }))
+                    } else {
+                        timeout
+                    };
+                    wait_for_idle_wake(
+                        &mut poll,
+                        &mut events,
+                        timeout,
+                        &wake_pipe_rx,
+                        &mut pending_pipe_read,
+                        &mut failures,
+                    );
+                    continue;
+                }
+            }
             NextRequest::Shutdown => break,
         };
         if !published_for_start {
@@ -1063,16 +1520,15 @@ fn run_worker(
             );
         }
         if let Err(error) = result {
-            failures = failures.saturating_add(1);
-            if failures.is_power_of_two() {
-                crate::diagnostics::event(
-                    "speech-worker",
-                    "backend-error",
-                    &format!("failures={failures} error={error:#}"),
-                );
-            }
+            record_worker_error(&mut failures, "backend-error", &error);
         }
     }
+
+    event_source.deregister(&poll);
+    let wake_rx_raw = wake_pipe_rx.as_raw_fd();
+    let _ = poll
+        .registry()
+        .deregister(&mut mio::unix::SourceFd(&wake_rx_raw));
 }
 
 #[cfg(test)]
@@ -1475,12 +1931,15 @@ mod tests {
             },
         };
 
+        const TEST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
         struct RevisionDriver {
             state: Arc<OptionState>,
             revision: u64,
             polls: Arc<AtomicUsize>,
             snapshot_reads: Arc<AtomicUsize>,
             pending_voice_publish: Arc<AtomicBool>,
+            next_poll: Instant,
         }
 
         impl Driver for RevisionDriver {
@@ -1494,6 +1953,7 @@ mod tests {
 
             fn poll(&mut self) -> anyhow::Result<()> {
                 self.polls.fetch_add(1, super::Ordering::SeqCst);
+                self.next_poll = Instant::now() + TEST_POLL_INTERVAL;
                 if self
                     .pending_voice_publish
                     .swap(false, super::Ordering::SeqCst)
@@ -1508,6 +1968,10 @@ mod tests {
                     self.revision += 1;
                 }
                 Ok(())
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                Some(self.next_poll)
             }
 
             fn get_rate(&self) -> f32 {
@@ -1579,6 +2043,7 @@ mod tests {
             polls: Arc::clone(&polls),
             snapshot_reads: Arc::clone(&snapshot_reads),
             pending_voice_publish: Arc::clone(&pending_voice_publish),
+            next_poll: Instant::now() + TEST_POLL_INTERVAL,
         })
         .unwrap();
 
@@ -1654,9 +2119,12 @@ mod tests {
     fn unrevisioned_driver_idle_ticks_do_not_republish_unchanged_option_state() {
         use std::sync::{Arc, atomic::AtomicUsize};
 
+        const TEST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
         struct UnrevisionedDriver {
             started: bool,
             polls: Arc<AtomicUsize>,
+            next_poll: Instant,
         }
 
         impl Driver for UnrevisionedDriver {
@@ -1670,7 +2138,12 @@ mod tests {
 
             fn poll(&mut self) -> anyhow::Result<()> {
                 self.polls.fetch_add(1, super::Ordering::SeqCst);
+                self.next_poll = Instant::now() + TEST_POLL_INTERVAL;
                 Ok(())
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                Some(self.next_poll)
             }
 
             fn get_rate(&self) -> f32 {
@@ -1703,6 +2176,7 @@ mod tests {
         let mut driver = BoundedAsyncDriver::new(UnrevisionedDriver {
             started: false,
             polls: Arc::clone(&polls),
+            next_poll: Instant::now() + TEST_POLL_INTERVAL,
         })
         .unwrap();
         let before = driver.option_state_snapshot();
@@ -1733,6 +2207,8 @@ mod tests {
             sync::{Arc, atomic::AtomicUsize},
         };
 
+        const TEST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
         struct RejectingOptionDriver {
             state: Arc<OptionState>,
             revision: u64,
@@ -1740,6 +2216,7 @@ mod tests {
             pitch_attempts: Arc<AtomicUsize>,
             volume_attempts: Arc<AtomicUsize>,
             polls: Arc<AtomicUsize>,
+            next_poll: Instant,
         }
 
         impl Driver for RejectingOptionDriver {
@@ -1753,7 +2230,12 @@ mod tests {
 
             fn poll(&mut self) -> anyhow::Result<()> {
                 self.polls.fetch_add(1, super::Ordering::SeqCst);
+                self.next_poll = Instant::now() + TEST_POLL_INTERVAL;
                 Ok(())
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                Some(self.next_poll)
             }
 
             fn get_rate(&self) -> f32 {
@@ -1816,6 +2298,7 @@ mod tests {
                 pitch_attempts: Arc::clone(&pitch_attempts),
                 volume_attempts: Arc::clone(&volume_attempts),
                 polls: Arc::clone(&polls),
+                next_poll: Instant::now() + TEST_POLL_INTERVAL,
             })
             .unwrap();
 
@@ -1864,12 +2347,15 @@ mod tests {
         use anyhow::anyhow;
         use std::sync::{Arc, atomic::AtomicUsize};
 
+        const TEST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
         struct ClampAndRejectDriver {
             state: Arc<OptionState>,
             revision: u64,
             rate_calls: Arc<AtomicUsize>,
             pitch_calls: Arc<AtomicUsize>,
             polls: Arc<AtomicUsize>,
+            next_poll: Instant,
         }
 
         impl Driver for ClampAndRejectDriver {
@@ -1883,7 +2369,12 @@ mod tests {
 
             fn poll(&mut self) -> anyhow::Result<()> {
                 self.polls.fetch_add(1, super::Ordering::SeqCst);
+                self.next_poll = Instant::now() + TEST_POLL_INTERVAL;
                 Ok(())
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                Some(self.next_poll)
             }
 
             fn get_rate(&self) -> f32 {
@@ -1940,6 +2431,7 @@ mod tests {
             rate_calls: Arc::clone(&rate_calls),
             pitch_calls: Arc::clone(&pitch_calls),
             polls: Arc::clone(&polls),
+            next_poll: Instant::now() + TEST_POLL_INTERVAL,
         })
         .unwrap();
 
@@ -2298,5 +2790,497 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(driver.option_state_snapshot().pitch, None);
+    }
+
+    #[test]
+    fn idle_worker_without_pipe_or_deadline_performs_zero_periodic_polls() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct IdleDriver {
+            polls: Arc<AtomicUsize>,
+            spoken: mpsc::SyncSender<()>,
+            dropped: mpsc::SyncSender<()>,
+        }
+
+        impl Drop for IdleDriver {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
+        }
+
+        impl Driver for IdleDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                let _ = self.spoken.send(());
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (spoken_tx, spoken_rx) = mpsc::sync_channel(1);
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let mut driver = BoundedAsyncDriver::new(IdleDriver {
+            polls: Arc::clone(&polls),
+            spoken: spoken_tx,
+            dropped: dropped_tx,
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        driver.speak("wake", false).unwrap();
+        spoken_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("mailbox request wakes idle worker promptly");
+
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        let shutdown_started = Instant::now();
+        driver.shutdown();
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker thread must exit and drop driver on shutdown");
+        assert!(shutdown_started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn backup_wake_pipe_breaks_sleeping_worker_when_waker_fails() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct ParkedDriver {
+            polls: Arc<AtomicUsize>,
+            idle_entered: mpsc::SyncSender<()>,
+            spoken: mpsc::SyncSender<()>,
+            dropped: mpsc::SyncSender<()>,
+        }
+
+        impl Drop for ParkedDriver {
+            fn drop(&mut self) {
+                let _ = self.dropped.send(());
+            }
+        }
+
+        impl Driver for ParkedDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                let _ = self.spoken.send(());
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                let _ = self.idle_entered.try_send(());
+                None
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (idle_tx, idle_rx) = mpsc::sync_channel(4);
+        let (spoken_tx, spoken_rx) = mpsc::sync_channel(2);
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let mut driver = BoundedAsyncDriver::new(ParkedDriver {
+            polls: Arc::clone(&polls),
+            idle_entered: idle_tx,
+            spoken: spoken_tx,
+            dropped: dropped_tx,
+        })
+        .unwrap();
+
+        idle_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered idle wait");
+        thread::sleep(Duration::from_millis(30));
+        while idle_rx.try_recv().is_ok() {}
+
+        // Fail `Waker::wake()` AFTER the worker is already parked inside `Poll::poll(None)`.
+        // The nonblocking backup wake pipe must wake the worker immediately.
+        driver
+            .mailbox
+            .force_wake_error
+            .store(true, super::Ordering::Release);
+        driver.speak("wake via backup pipe", false).unwrap();
+        spoken_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("backup wake pipe must break sleeping Poll::poll(None)");
+        assert!(!driver.mailbox.wake_failed());
+
+        idle_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker drained wake pipe and re-entered idle wait");
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        // Shutdown must also break `Poll::poll(None)` via the backup pipe when `Waker` fails.
+        driver.shutdown();
+        dropped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker thread must exit and drop driver on shutdown via backup pipe");
+    }
+
+    #[test]
+    fn wake_failure_bounds_idle_wait_and_recovers_to_zero_hz() {
+        use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+
+        struct WakeFailDriver {
+            polls: Arc<AtomicUsize>,
+            mailbox_slot: Arc<Mutex<Option<Arc<Mailbox>>>>,
+            arm_wake_failure: Arc<super::AtomicBool>,
+            spoken: mpsc::SyncSender<()>,
+            stopped: mpsc::SyncSender<()>,
+        }
+
+        impl Driver for WakeFailDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                if self.arm_wake_failure.swap(false, super::Ordering::SeqCst)
+                    && let Some(mailbox) = self.mailbox_slot.lock().unwrap().as_ref()
+                {
+                    mailbox.wake_failed.store(true, super::Ordering::Release);
+                }
+                let _ = self.spoken.send(());
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                let _ = self.stopped.send(());
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let mailbox_slot = Arc::new(Mutex::new(None));
+        let arm_wake_failure = Arc::new(super::AtomicBool::new(true));
+        let (spoken_tx, spoken_rx) = mpsc::sync_channel(4);
+        let (stopped_tx, stopped_rx) = mpsc::sync_channel(1);
+        let mut driver = BoundedAsyncDriver::new(WakeFailDriver {
+            polls: Arc::clone(&polls),
+            mailbox_slot: Arc::clone(&mailbox_slot),
+            arm_wake_failure,
+            spoken: spoken_tx,
+            stopped: stopped_tx,
+        })
+        .unwrap();
+        *mailbox_slot.lock().unwrap() = Some(Arc::clone(&driver.mailbox));
+
+        driver.speak("arm failed wake", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(driver.mailbox.wake_failed());
+
+        // Simulate a request queued when `waker.wake()` failed (no waker notification).
+        // The worker must still wake within bounded 10 ms fallback timeout, not hang forever.
+        {
+            let mut state = driver.mailbox.lock().unwrap();
+            state.requests.push_back(Request::Cancel);
+        }
+        stopped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("queued request must not strand when wake_failed is true");
+        assert!(driver.mailbox.wake_failed());
+
+        // Next successful `wake_worker()` clears `wake_failed` and restores 0 Hz idle.
+        driver.speak("recover wake", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(!driver.mailbox.wake_failed());
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        driver.shutdown();
+    }
+
+    #[test]
+    fn scheduled_deadline_wakes_worker_once_and_returns_to_zero_hz() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+
+        struct DeadlineDriver {
+            deadline: Option<Instant>,
+            polls: Arc<AtomicUsize>,
+            polled_at: mpsc::SyncSender<Instant>,
+        }
+
+        impl Driver for DeadlineDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                self.deadline = Some(Instant::now() + Duration::from_millis(45));
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                self.deadline = None;
+                let _ = self.polled_at.send(Instant::now());
+                Ok(())
+            }
+
+            fn next_poll_deadline(&self) -> Option<Instant> {
+                self.deadline
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (polled_tx, polled_rx) = mpsc::sync_channel(4);
+        let mut driver = BoundedAsyncDriver::new(DeadlineDriver {
+            deadline: None,
+            polls: Arc::clone(&polls),
+            polled_at: polled_tx,
+        })
+        .unwrap();
+
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 0);
+
+        let armed_at = Instant::now();
+        driver.speak("arm deadline", false).unwrap();
+        let fired_at = polled_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("deadline woke idle worker");
+        assert!(fired_at.duration_since(armed_at) >= Duration::from_millis(35));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 1);
+
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failed_event_source_registration_uses_bounded_backoff_and_clears_on_detach() {
+        use std::{
+            fs::File,
+            os::fd::{AsFd, BorrowedFd},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, AtomicUsize},
+            },
+        };
+
+        struct FallbackSourceDriver {
+            pipe_read: File,
+            source: Arc<Mutex<Option<u64>>>,
+            polls: Arc<AtomicUsize>,
+            spoken: mpsc::SyncSender<()>,
+        }
+
+        impl Driver for FallbackSourceDriver {
+            fn speak(&mut self, _text: &str, _interrupt: bool) -> anyhow::Result<()> {
+                let _ = self.spoken.send(());
+                Ok(())
+            }
+
+            fn stop(&mut self) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn poll(&mut self) -> anyhow::Result<()> {
+                self.polls.fetch_add(1, super::Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn event_source(&self) -> Option<(u64, BorrowedFd<'_>)> {
+                self.source
+                    .lock()
+                    .unwrap()
+                    .map(|gen_id| (gen_id, self.pipe_read.as_fd()))
+            }
+
+            fn get_rate(&self) -> f32 {
+                50.0
+            }
+
+            fn set_rate(&mut self, _rate: f32) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Attempt {
+            generation: u64,
+            succeeded: bool,
+            at: Instant,
+        }
+
+        let fail_registration = Arc::new(AtomicBool::new(true));
+        let (attempt_tx, attempt_rx) = mpsc::channel::<Attempt>();
+        let (read_fd, _write_fd) = nix::unistd::pipe().expect("create pipe");
+        let pipe_read = File::from(read_fd);
+        let source = Arc::new(Mutex::new(Some(1)));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (spoken_tx, spoken_rx) = mpsc::sync_channel(4);
+
+        let fail_in_reg = Arc::clone(&fail_registration);
+        let mut driver = BoundedAsyncDriver::new_with_registrar(
+            FallbackSourceDriver {
+                pipe_read,
+                source: Arc::clone(&source),
+                polls: Arc::clone(&polls),
+                spoken: spoken_tx,
+            },
+            None,
+            move |gen_id, poll, fd| {
+                if fail_in_reg.load(super::Ordering::SeqCst) {
+                    let _ = attempt_tx.send(Attempt {
+                        generation: gen_id,
+                        succeeded: false,
+                        at: Instant::now(),
+                    });
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                let result = super::register_event_source(gen_id, poll, fd);
+                let _ = attempt_tx.send(Attempt {
+                    generation: gen_id,
+                    succeeded: result.is_ok(),
+                    at: Instant::now(),
+                });
+                result
+            },
+        )
+        .unwrap();
+
+        // Wait for initial gen-1 fallback registration, interrupt backoff mid-wait via Waker,
+        // and verify retry backoff paces retries rather than tight-loop spinning using timestamps
+        // captured inside the registrar closure.
+        let first = attempt_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!((first.generation, first.succeeded), (1, false));
+        driver.speak("interrupt backoff", false).unwrap();
+        spoken_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("waker processed speak during backoff");
+        let retry_deadline = Instant::now() + Duration::from_secs(1);
+        let mut last_attempt = first;
+        for _ in 0..2 {
+            let Some(remaining) = retry_deadline.checked_duration_since(Instant::now()) else {
+                panic!("fallback registration did not emit retries before deadline");
+            };
+            let attempt = attempt_rx.recv_timeout(remaining).unwrap();
+            assert_eq!((attempt.generation, attempt.succeeded), (1, false));
+            assert!(attempt.at <= retry_deadline);
+            last_attempt = attempt;
+        }
+        assert!(
+            last_attempt.at.duration_since(first.at) >= Duration::from_millis(12),
+            "fallback registration retries must pace via 10 ms backoff, not spin"
+        );
+        assert!(polls.load(super::Ordering::SeqCst) >= 1);
+
+        // Detaching the source (`None`) must clear fallback cleanly and freeze at 0 Hz.
+        *source.lock().unwrap() = None;
+        driver.speak("detach 1", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        // A second request only runs after `sync_event_source` following the first.
+        driver.speak("detach 2", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        while attempt_rx.try_recv().is_ok() {}
+        let after_detach = polls.load(super::Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), after_detach);
+        assert!(
+            attempt_rx.try_recv().is_err(),
+            "detaching source must stop fallback registration retries"
+        );
+
+        // Attaching gen 2 while failing enters fallback, then clearing failure
+        // allows the 10 ms retry to reattach into `Registered` (0 Hz).
+        *source.lock().unwrap() = Some(2);
+        driver.speak("attach gen 2 failing", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let gen2_first = attempt_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!((gen2_first.generation, gen2_first.succeeded), (2, false));
+
+        fail_registration.store(false, super::Ordering::SeqCst);
+        let recovery_deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let Some(remaining) = recovery_deadline.checked_duration_since(Instant::now()) else {
+                panic!("fallback did not recover to Registered on gen 2 before deadline");
+            };
+            match attempt_rx.recv_timeout(remaining) {
+                Ok(Attempt {
+                    generation: 2,
+                    succeeded: true,
+                    at,
+                }) => {
+                    assert!(
+                        at <= recovery_deadline,
+                        "gen 2 recovery timestamp exceeded outer deadline"
+                    );
+                    break;
+                }
+                Ok(Attempt {
+                    generation: 2,
+                    succeeded: false,
+                    ..
+                }) => continue,
+                Ok(other) => {
+                    panic!("unexpected registration attempt during gen 2 recovery: {other:?}")
+                }
+                Err(error) => panic!("fallback did not recover to Registered on gen 2: {error}"),
+            }
+        }
+        // Barrier ensures the single poll tick accompanying `(2, true)` finished.
+        driver.speak("after recover barrier", false).unwrap();
+        spoken_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let after_recover = polls.load(super::Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(super::Ordering::SeqCst), after_recover);
+        assert!(
+            attempt_rx.try_recv().is_err(),
+            "recovered Registered source must stay at 0 Hz without retries"
+        );
+
+        driver.shutdown();
     }
 }
