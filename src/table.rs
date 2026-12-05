@@ -1154,6 +1154,38 @@ mod tests {
             "gamma3"
         );
         assert_eq!(single_header_model.cell_text(&single_header, 3, 1), "300");
+
+        let single_struct_prose = view_with_lines(
+            4,
+            24,
+            &["Name  Val", "alpha 100", "bravo 200", "Done running job"],
+        );
+        let strict_model =
+            detect(&single_struct_prose, 0).expect("detect table without trailing prose");
+        assert_eq!(strict_model.top(), 0);
+        assert_eq!(strict_model.bottom(), 2);
+
+        let deep_single = view_with_lines(
+            6,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha2 200",
+                "alpha3 300",
+                "alpha4 400",
+                "Done running job",
+            ],
+        );
+        let at_top = detect(&deep_single, 0).expect("enter at row 0");
+        let at_tail = detect(&deep_single, 4).expect("enter at row 4");
+        assert_eq!(at_top.top(), 0);
+        assert_eq!(at_top.bottom(), 4);
+        assert_eq!(at_tail.top(), 0);
+        assert_eq!(at_tail.bottom(), 4);
+        assert_eq!(at_tail.cell_text(&deep_single, 4, 0), "alpha4");
+        assert_eq!(at_tail.cell_text(&deep_single, 4, 1), "400");
+        assert!(detect(&deep_single, 5).is_none());
     }
 
     #[test]
@@ -1248,17 +1280,20 @@ mod tests {
         assert_eq!(packed_three_model.cell_text(&packed_three, 1, 1), "INF");
         assert_eq!(packed_three_model.cell_text(&packed_three, 1, 2), "ok");
 
-        let mixed = view_with_lines(4, 24, &["ID VAL TAG", "a1 100 ok", "abc1234xyz", "$ done"]);
-        let mixed_model =
-            detect_manual_from_header(&mixed, 0, &[3, 7]).expect("detect packed after spaced");
-        assert_eq!(mixed_model.top(), 0);
-        assert_eq!(mixed_model.bottom(), 2);
-        assert_eq!(mixed_model.cell_text(&mixed, 1, 0), "a1");
-        assert_eq!(mixed_model.cell_text(&mixed, 1, 1), "100");
-        assert_eq!(mixed_model.cell_text(&mixed, 1, 2), "ok");
-        assert_eq!(mixed_model.cell_text(&mixed, 2, 0), "abc");
-        assert_eq!(mixed_model.cell_text(&mixed, 2, 1), "1234");
-        assert_eq!(mixed_model.cell_text(&mixed, 2, 2), "xyz");
+        for trailing in ["$ done", "Done running job", "job stopped"] {
+            let mixed =
+                view_with_lines(4, 24, &["ID VAL TAG", "a1 100 ok", "abc1234xyz", trailing]);
+            let mixed_model =
+                detect_manual_from_header(&mixed, 0, &[3, 7]).expect("detect packed after spaced");
+            assert_eq!(mixed_model.top(), 0);
+            assert_eq!(mixed_model.bottom(), 2);
+            assert_eq!(mixed_model.cell_text(&mixed, 1, 0), "a1");
+            assert_eq!(mixed_model.cell_text(&mixed, 1, 1), "100");
+            assert_eq!(mixed_model.cell_text(&mixed, 1, 2), "ok");
+            assert_eq!(mixed_model.cell_text(&mixed, 2, 0), "abc");
+            assert_eq!(mixed_model.cell_text(&mixed, 2, 1), "1234");
+            assert_eq!(mixed_model.cell_text(&mixed, 2, 2), "xyz");
+        }
     }
 
     #[test]

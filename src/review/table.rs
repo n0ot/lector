@@ -1206,6 +1206,25 @@ mod tests {
             assert_eq!(offset_table.text(c0), left);
             assert_eq!(offset_table.text(c1), right);
         }
+
+        let single_struct_doc = document_crlf(&[
+            "Name   Val",
+            "alpha1 100",
+            "alpha2 200",
+            "alpha3 300",
+            "alpha4 400",
+            "Done running job",
+        ]);
+        let from_top = ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 0, col: 0 })
+            .expect("single-structural table from row 0");
+        let from_tail = ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 4, col: 0 })
+            .expect("single-structural table from row 4");
+        assert_eq!(from_top.dimensions(), (4, 2));
+        assert_eq!(from_tail.dimensions(), (4, 2));
+        assert!(!from_tail.contains_row(5));
+        assert!(
+            ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 5, col: 0 }).is_none()
+        );
     }
 
     #[test]

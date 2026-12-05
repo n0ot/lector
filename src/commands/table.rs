@@ -1003,10 +1003,26 @@ mod tests {
         assert_eq!(view.review_cursor_position().0, 4);
         assert_eq!(output.borrow().as_slice(), ["2"]);
 
-        // Manual setup accepts full-width packed rows after spaced data while stopping before `$ done`.
+        // Entering live table mode from row >=3 past a single-structural header succeeds,
+        // while trailing prose outside the table still fails table entry.
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(6, 24);
+        view.process_changes(
+            b"Name   Val\r\nalpha1 100\r\nalpha2 200\r\nalpha3 300\r\nalpha4 400\r\nDone running job",
+        );
+        view.set_review_cursor_position((4, 0));
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["table mode on", "alpha4"]);
+        toggle_mode(&mut sr, &mut view).unwrap();
+        view.set_review_cursor_position((5, 0));
+        output.borrow_mut().clear();
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["no table found"]);
+
+        // Manual setup accepts full-width packed rows after spaced data while stopping before trailing prose.
         let (mut sr, output) = screen_reader();
         let mut view = View::new(5, 16);
-        view.process_changes(b"ID VAL TAG\r\na1 100 ok\r\nabc1234xyz\r\n$ done");
+        view.process_changes(b"ID VAL TAG\r\na1 100 ok\r\nabc1234xyz\r\njob stopped");
         view.set_review_cursor_position((0, 0));
         super::start_setup(&mut sr, &mut view).unwrap();
         view.set_review_cursor_position((0, 3));
