@@ -3411,6 +3411,63 @@ fn review_table_navigation_preserves_direction_boundaries_and_utterance_order() 
 }
 
 #[test]
+fn review_table_navigation_keeps_sparse_two_column_pipe_rows_and_skips_title_banners() {
+    let (mut app, mut sr, recorder, clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+
+    app.handle_pty(
+        &mut sr,
+        b"| K | V |\r\n| - | - |\r\n| a |   |\r\n| Title |\r\n| b | 2 |\x1B[1;1H",
+        &mut term_out,
+    )
+    .expect("draw sparse pipe table");
+    clock.advance_ms(u128::from(DIFF_DELAY) + 1);
+    assert!(app.maybe_finalize_changes(&mut sr).expect("finalize table"));
+    app.handle_stdin(&mut sr, b"\x1Br", &mut pty_out, &mut term_out)
+        .expect("open Review");
+    recorder.inner.borrow_mut().speaks.clear();
+
+    for key in [b"gt".as_slice(), b"}|", b"]|", b"}|", b"[|", b"{|"] {
+        app.handle_stdin(&mut sr, key, &mut pty_out, &mut term_out)
+            .expect("navigate sparse pipe table");
+    }
+
+    let spoken: Vec<String> = recorder
+        .inner
+        .borrow()
+        .speaks
+        .iter()
+        .map(|(text, _)| text.clone())
+        .collect();
+    assert_eq!(
+        spoken,
+        [
+            "table",
+            "2 rows",
+            "2 columns",
+            "header row",
+            "K",
+            "K",
+            "row 1",
+            "K",
+            "a",
+            "V",
+            "blank",
+            "row 2",
+            "V",
+            "2",
+            "K",
+            "b",
+            "row 1",
+            "K",
+            "a",
+        ]
+    );
+    assert!(pty_out.is_empty());
+}
+
+#[test]
 fn pty_output_writes_terminal_and_autoreads() {
     let (mut app, mut sr, recorder, clock) = make_app();
     let mut term_out = Vec::new();

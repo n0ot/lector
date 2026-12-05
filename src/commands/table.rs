@@ -975,4 +975,61 @@ mod tests {
         assert_eq!(sr.table_session().navigation().unwrap().current_col(), 3);
         assert_eq!(output.borrow().as_slice(), ["d"]);
     }
+
+    #[test]
+    fn live_navigation_traverses_sparse_bordered_pipe_and_manual_single_space_rows() {
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(5, 24);
+        view.process_changes(
+            b"| Name  | Qty |\r\n| ----- | --- |\r\n| Alice |     |\r\n|       | 42  |\r\n| Bob   | 2   |",
+        );
+        view.set_review_cursor_position((2, 2));
+
+        toggle_mode(&mut sr, &mut view).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["table mode on", "Alice"]);
+
+        output.borrow_mut().clear();
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(sr.table_session().navigation().unwrap().current_col(), 1);
+        assert_eq!(output.borrow().as_slice(), ["Qty"]);
+
+        output.borrow_mut().clear();
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 3);
+        assert_eq!(output.borrow().as_slice(), ["42"]);
+
+        output.borrow_mut().clear();
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 4);
+        assert_eq!(output.borrow().as_slice(), ["2"]);
+
+        // Manual setup over all-single-space rows navigates every data row and column.
+        let (mut sr, output) = screen_reader();
+        let mut view = View::new(4, 16);
+        view.process_changes(b"ID Val Tag\r\na1 100 ok\r\nb2 200 go");
+        view.set_review_cursor_position((0, 0));
+        super::start_setup(&mut sr, &mut view).unwrap();
+        view.set_review_cursor_position((0, 3));
+        super::toggle_setup_tabstop(&mut sr, &view).unwrap();
+        view.set_review_cursor_position((0, 7));
+        super::toggle_setup_tabstop(&mut sr, &view).unwrap();
+        view.set_review_cursor_position((0, 0));
+        output.borrow_mut().clear();
+        super::commit_setup(&mut sr, &mut view).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["table mode on", "ID"]);
+
+        output.borrow_mut().clear();
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 1);
+        assert_eq!(output.borrow().as_slice(), ["a1"]);
+
+        output.borrow_mut().clear();
+        super::column_move(&mut sr, &mut view, super::ColumnMove::Next).unwrap();
+        assert_eq!(output.borrow().as_slice(), ["Val", "100"]);
+
+        output.borrow_mut().clear();
+        row_move(&mut sr, &mut view, RowMove::Next).unwrap();
+        assert_eq!(view.review_cursor_position().0, 2);
+        assert_eq!(output.borrow().as_slice(), ["200"]);
+    }
 }

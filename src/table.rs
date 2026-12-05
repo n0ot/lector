@@ -7,8 +7,9 @@ pub(crate) use detection::{
     DetectedTableKind, detect, detect_for_source, detect_manual_from_header, is_separator_text,
 };
 use detection::{
-    has_outer_pipe_delimiters, is_separator_row, pipe_delimited_cell_slice,
-    pipe_delimited_cell_text, pipe_row_cell_spans, row_has_fixed_width_columns,
+    fixed_width_cuts_respected, has_at_least_two_non_blank_columns, is_pipe_banner_line,
+    is_separator_row, pipe_delimited_cell_slice, pipe_delimited_cell_text, pipe_row_cell_spans,
+    row_has_fixed_width_columns,
 };
 
 pub(crate) trait TerminalSurface {
@@ -176,6 +177,7 @@ pub(crate) struct TableModel {
     row_spans: BTreeMap<u16, Vec<Range<u16>>>,
     header_row: Option<u16>,
     delimiter: Option<char>,
+    manual: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +260,7 @@ impl TableModel {
             row_spans: BTreeMap::new(),
             header_row,
             delimiter,
+            manual: false,
         }
     }
 
@@ -492,37 +495,38 @@ impl TableModel {
         }
 
         let Some(delim) = self.delimiter else {
-            if row_has_fixed_width_columns(view.screen(), row) {
+            if self.manual || row_has_fixed_width_columns(view.screen(), row) {
                 return false;
             }
-            let respects_cuts = self.columns.iter().skip(1).all(|col| {
-                view.screen().cell(row, col.start).is_none_or(|cell| {
-                    !cell.is_wide_continuation() && cell.contents().trim().is_empty()
-                })
-            });
-            if !respects_cuts {
+            let screen = view.screen();
+            if !fixed_width_cuts_respected(&self.columns, |col| {
+                screen_cell_is_blank(screen, row, col)
+            }) {
                 return true;
             }
-            return (0..self.columns.len())
-                .filter(|&col| !self.cell_text(view, row, col).is_empty())
-                .take(2)
-                .count()
-                < 2;
+            return !has_at_least_two_non_blank_columns(&self.columns, |start, end| {
+                screen_range_is_blank(screen, row, start, end)
+            });
         };
 
         let line = view.line(row);
-        if !has_outer_pipe_delimiters(&line, delim) {
-            return false;
-        }
-
-        (0..self.columns.len())
-            .filter(|&col| {
-                pipe_delimited_cell_text(&line, col, delim).is_some_and(|text| !text.is_empty())
-            })
-            .take(2)
-            .count()
-            <= 1
+        is_pipe_banner_line(&line, delim)
     }
+}
+
+fn screen_cell_is_blank(screen: &TerminalSnapshot, row: u16, col: u16) -> bool {
+    screen
+        .cell(row, col)
+        .is_none_or(|cell| !cell.is_wide_continuation() && cell.contents().trim().is_empty())
+}
+
+fn screen_range_is_blank(screen: &TerminalSnapshot, row: u16, start: u16, end: u16) -> bool {
+    let cols = screen.size().1;
+    if cols == 0 || start >= cols || start > end {
+        return true;
+    }
+    let end = end.min(cols - 1);
+    (start..=end).all(|col| screen_cell_is_blank(screen, row, col))
 }
 
 fn nearest_matching_column(
@@ -652,6 +656,7 @@ mod tests {
                 row_spans: BTreeMap::new(),
                 header_row: Some(4),
                 delimiter: None,
+                manual: false,
             },
             1,
         );
@@ -677,6 +682,7 @@ mod tests {
                 row_spans: BTreeMap::new(),
                 header_row: Some(0),
                 delimiter: None,
+                manual: false,
             },
             0,
         );
@@ -927,7 +933,7 @@ mod tests {
                 "| Name | Qty |",
                 "| ---- | --- |",
                 "| a    | 1   |",
-                "| Sec  |     |",
+                "| Section    |",
                 "| b    | 2   |",
             ],
         );
@@ -939,6 +945,120 @@ mod tests {
         let fixed_model = detect(&fixed_view, 1).expect("detect fixed table with banner");
         assert!(fixed_model.is_skippable_row(&fixed_view, 2));
         assert_eq!(fixed_model.next_data_row(&fixed_view, 1), Some(3));
+    }
+
+    #[test]
+    fn sparse_bordered_pipe_rows_remain_navigable_in_live_mode() {
+        let two_col = view_with_lines(
+            5,
+            24,
+            &[
+                "| Name  | Qty |",
+                "| ----- | --- |",
+                "| Alice |     |",
+                "|       | 42  |",
+                "| Bob   | 2   |",
+            ],
+        );
+        let model = detect(&two_col, 2).expect("detect sparse 2-column pipe table");
+        assert_eq!(model.header_row(), Some(0));
+        assert_eq!(model.column_count(), 2);
+        assert!(!model.is_skippable_row(&two_col, 2));
+        assert!(!model.is_skippable_row(&two_col, 3));
+        assert_eq!(model.next_data_row(&two_col, 0), Some(2));
+        assert_eq!(model.nearest_data_row(&two_col, 2), Some(2));
+        assert_eq!(model.next_data_row(&two_col, 2), Some(3));
+        assert_eq!(model.next_data_row(&two_col, 3), Some(4));
+        assert_eq!(model.prev_data_row(&two_col, 4), Some(3));
+        assert_eq!(model.cell_text(&two_col, 2, 0), "Alice");
+        assert_eq!(model.cell_text(&two_col, 2, 1), "");
+        assert_eq!(model.cell_text(&two_col, 3, 0), "");
+        assert_eq!(model.cell_text(&two_col, 3, 1), "42");
+
+        let three_col = view_with_lines(
+            5,
+            24,
+            &[
+                "| A | B | C |",
+                "| - | - | - |",
+                "| x |   |   |",
+                "| Section   |",
+                "| y | z | 9 |",
+            ],
+        );
+        let model3 = detect(&three_col, 2).expect("detect sparse 3-column pipe table");
+        assert!(!model3.is_skippable_row(&three_col, 2));
+        assert!(model3.is_skippable_row(&three_col, 3));
+        assert_eq!(model3.next_data_row(&three_col, 2), Some(4));
+        assert_eq!(model3.cell_text(&three_col, 2, 0), "x");
+        assert_eq!(model3.cell_text(&three_col, 2, 1), "");
+        assert_eq!(model3.cell_text(&three_col, 2, 2), "");
+    }
+
+    #[test]
+    fn blank_detected_single_space_gutter_rows_are_not_skipped_in_live_mode() {
+        let view = view_with_lines(
+            5,
+            24,
+            &[
+                "10  20  30",
+                "400 50 600",
+                "Section title",
+                "70  80  90",
+                "",
+            ],
+        );
+        let model = detect(&view, 0).expect("detect blank-detected table");
+        assert_eq!(model.header_row(), None);
+        assert_eq!(model.column_count(), 3);
+        assert!(!model.is_skippable_row(&view, 0));
+        assert!(!model.is_skippable_row(&view, 1));
+        assert!(model.is_skippable_row(&view, 2));
+        assert!(!model.is_skippable_row(&view, 3));
+        assert_eq!(model.next_data_row(&view, 0), Some(1));
+        assert_eq!(model.next_data_row(&view, 1), Some(3));
+        assert_eq!(model.prev_data_row(&view, 3), Some(1));
+    }
+
+    #[test]
+    fn manual_tabstop_tables_support_single_space_and_packed_rows_in_live_mode() {
+        let single_space =
+            view_with_lines(5, 16, &["ID Val Tag", "a1 100 ok", "b2 200 go", "$ ", ""]);
+        let model = detect_manual_from_header(&single_space, 0, &[3, 7])
+            .expect("detect single-space manual table");
+        assert_eq!(model.top(), 0);
+        assert_eq!(model.bottom(), 2);
+        assert_eq!(model.header_row(), Some(0));
+        assert_eq!(model.column_count(), 3);
+        assert!(!model.is_skippable_row(&single_space, 0));
+        assert!(!model.is_skippable_row(&single_space, 1));
+        assert!(!model.is_skippable_row(&single_space, 2));
+        assert_eq!(model.next_data_row(&single_space, 0), Some(1));
+        assert_eq!(model.next_data_row(&single_space, 1), Some(2));
+        assert_eq!(model.next_data_row(&single_space, 2), None);
+        assert_eq!(model.cell_text(&single_space, 1, 0), "a1");
+        assert_eq!(model.cell_text(&single_space, 1, 1), "100");
+        assert_eq!(model.cell_text(&single_space, 1, 2), "ok");
+        assert_eq!(model.cell_text(&single_space, 2, 0), "b2");
+        assert_eq!(model.cell_text(&single_space, 2, 1), "200");
+        assert_eq!(model.cell_text(&single_space, 2, 2), "go");
+
+        let packed = view_with_lines(
+            4,
+            16,
+            &["DATE    LVMSG", "20261205INok", "--------", "20261206WRgo"],
+        );
+        let packed_model =
+            detect_manual_from_header(&packed, 0, &[8, 10]).expect("detect packed manual table");
+        assert_eq!(packed_model.top(), 0);
+        assert_eq!(packed_model.bottom(), 3);
+        assert!(!packed_model.is_skippable_row(&packed, 1));
+        assert!(packed_model.is_skippable_row(&packed, 2));
+        assert!(!packed_model.is_skippable_row(&packed, 3));
+        assert_eq!(packed_model.next_data_row(&packed, 1), Some(3));
+        assert_eq!(packed_model.cell_text(&packed, 1, 0), "20261205");
+        assert_eq!(packed_model.cell_text(&packed, 1, 1), "IN");
+        assert_eq!(packed_model.cell_text(&packed, 1, 2), "ok");
     }
 
     #[test]

@@ -102,26 +102,16 @@ impl CachedRow {
     }
 
     fn is_pipe_banner_row(&self, delim: char) -> bool {
-        let delims = self.delims(delim);
-        let (Some(first), Some(last)) = (delims.first(), delims.last()) else {
+        let [first, last] = self.delims(delim) else {
             return false;
         };
         let delim_len = delim.len_utf8();
-        let has_leading = self.text[..first.byte].trim().is_empty();
-        let has_trailing = self.text[last.byte + delim_len..].trim().is_empty();
-        if !has_leading || !has_trailing {
-            return false;
-        }
-        delims
-            .windows(2)
-            .filter(|pair| {
-                !self.text[pair[0].byte + delim_len..pair[1].byte]
-                    .trim()
-                    .is_empty()
-            })
-            .take(2)
-            .count()
-            <= 1
+        self.text[..first.byte].trim().is_empty()
+            && self.text[last.byte + delim_len..].trim().is_empty()
+    }
+
+    fn respects_fixed_width_cuts(&self, columns: &[Column]) -> bool {
+        fixed_width_cuts_respected(columns, |col| !self.cell_has_text(col))
     }
 
     fn pipe_cell_spans(&self, delim: char) -> Option<Vec<Range<u16>>> {
@@ -341,21 +331,32 @@ impl<'a, S: TableSource + ?Sized> RowCache<'a, S> {
     }
 }
 
-fn unescaped_delimiter_bytes(line: &str, delim: char) -> Vec<usize> {
+fn visit_unescaped_delimiters(
+    line: &str,
+    delim: char,
+    mut visit: impl FnMut(usize) -> std::ops::ControlFlow<()>,
+) {
     let mut encoded = [0u8; 4];
     let delim_str = delim.encode_utf8(&mut encoded);
-    let mut positions = Vec::new();
     let mut backslashes = 0usize;
     for (byte, grapheme) in line.grapheme_indices(true) {
         if grapheme == "\\" {
             backslashes += 1;
         } else {
-            if grapheme == delim_str && backslashes.is_multiple_of(2) {
-                positions.push(byte);
+            if grapheme == delim_str && backslashes.is_multiple_of(2) && visit(byte).is_break() {
+                return;
             }
             backslashes = 0;
         }
     }
+}
+
+fn unescaped_delimiter_bytes(line: &str, delim: char) -> Vec<usize> {
+    let mut positions = Vec::new();
+    visit_unescaped_delimiters(line, delim, |byte| {
+        positions.push(byte);
+        std::ops::ControlFlow::Continue(())
+    });
     positions
 }
 
@@ -392,8 +393,58 @@ pub(super) fn pipe_delimited_cell_slice(line: &str, col_idx: usize, delim: char)
     Some(ranges.get(col_idx).map_or("", |range| &line[range.clone()]))
 }
 
-pub(super) fn has_outer_pipe_delimiters(line: &str, delim: char) -> bool {
-    pipe_cell_byte_ranges(line, delim).is_some_and(|(leading, trailing, _)| leading && trailing)
+pub(super) fn is_pipe_banner_line(line: &str, delim: char) -> bool {
+    let mut first = None;
+    let mut second = None;
+    let mut too_many = false;
+    visit_unescaped_delimiters(line, delim, |byte| {
+        if first.is_none() {
+            first = Some(byte);
+            std::ops::ControlFlow::Continue(())
+        } else if second.is_none() {
+            second = Some(byte);
+            std::ops::ControlFlow::Continue(())
+        } else {
+            too_many = true;
+            std::ops::ControlFlow::Break(())
+        }
+    });
+    if too_many {
+        return false;
+    }
+    let (Some(first), Some(second)) = (first, second) else {
+        return false;
+    };
+    line[..first].trim().is_empty() && line[second + delim.len_utf8()..].trim().is_empty()
+}
+
+pub(super) fn fixed_width_cuts_respected(
+    columns: &[Column],
+    mut is_blank: impl FnMut(u16) -> bool,
+) -> bool {
+    columns.windows(2).all(|pair| {
+        let [prev, col] = pair else {
+            return true;
+        };
+        let gutter_start = prev.end.saturating_add(1);
+        if gutter_start < col.start {
+            (gutter_start..col.start).any(&mut is_blank)
+        } else {
+            is_blank(col.start)
+        }
+    })
+}
+
+pub(super) fn has_at_least_two_non_blank_columns(
+    columns: &[Column],
+    mut range_is_blank: impl FnMut(u16, u16) -> bool,
+) -> bool {
+    columns
+        .iter()
+        .filter(|col| !range_is_blank(col.start, col.end))
+        .take(2)
+        .count()
+        >= 2
 }
 
 pub(super) fn pipe_row_cell_spans(view: &View, row: u16, delim: char) -> Option<Vec<Range<u16>>> {
@@ -428,6 +479,7 @@ pub(crate) fn detect(view: &View, row: u16) -> Option<TableModel> {
         row_spans,
         header_row,
         delimiter,
+        manual: false,
     })
 }
 
@@ -470,13 +522,22 @@ pub(crate) fn detect_manual_from_header(
         return None;
     }
     let mut top = header_idx;
-    while top > 0 && row_is_manual_table_row(&mut cache, top - 1) {
+    while top > 0 && row_is_manual_table_row(&mut cache, top - 1, &columns) {
         top -= 1;
     }
 
     let mut bottom = header_idx;
-    while bottom + 1 < cache.row_count() && row_is_manual_table_row(&mut cache, bottom + 1) {
+    while bottom + 1 < cache.row_count()
+        && row_is_manual_table_row(&mut cache, bottom + 1, &columns)
+    {
         bottom += 1;
+    }
+
+    while top < header_idx && !row_is_manual_structural(&mut cache, top, &columns) {
+        top += 1;
+    }
+    while bottom > header_idx && !row_is_manual_structural(&mut cache, bottom, &columns) {
+        bottom -= 1;
     }
 
     columns.retain(|col| column_has_content(&mut cache, top, bottom, col.start, col.end));
@@ -491,6 +552,7 @@ pub(crate) fn detect_manual_from_header(
         row_spans: BTreeMap::new(),
         header_row: Some(header_row),
         delimiter: None,
+        manual: true,
     })
 }
 
@@ -652,7 +714,7 @@ fn row_is_pipe_compatible<S: TableSource + ?Sized>(
     if cached.is_blank {
         return false;
     }
-    if cached.is_separator {
+    if cached.is_separator || cached.is_pipe_banner_row(delimiter) {
         return true;
     }
     cached
@@ -730,12 +792,10 @@ fn detect_fixed_width<S: TableSource + ?Sized>(
 
         let header_hint =
             choose_fixed_width_header_row(cache, &structural_rows, cols).or_else(|| {
-                (top..=bottom).find(|&row| {
-                    !cache.is_soft_wrapped_part(row) && {
-                        let cached = cache.get(row);
-                        !cached.is_separator && cached.has_letters
-                    }
-                })
+                structural_rows
+                    .iter()
+                    .copied()
+                    .find(|&row| cache.get(row).has_letters)
             });
 
         let mut columns =
@@ -822,19 +882,10 @@ fn row_is_aligned_fixed_width_row<S: TableSource + ?Sized>(
     if cached.is_separator || cached.has_fixed_width_columns {
         return true;
     }
-    let respects_cuts = columns
-        .iter()
-        .skip(1)
-        .all(|col| !cached.cell_has_text(col.start));
-    if !respects_cuts {
+    if !cached.respects_fixed_width_cuts(columns) {
         return false;
     }
-    columns
-        .iter()
-        .filter(|col| !cached.range_is_blank(col.start, col.end))
-        .take(2)
-        .count()
-        >= 2
+    has_at_least_two_non_blank_columns(columns, |start, end| cached.range_is_blank(start, end))
 }
 
 fn nearest_row<S: TableSource + ?Sized>(
@@ -906,27 +957,41 @@ fn row_is_fixed_width_candidate<S: TableSource + ?Sized>(
     row_is_fixed_width_continuation(cache, row)
 }
 
-fn row_is_manual_table_row<S: TableSource + ?Sized>(
+fn row_is_manual_structural<S: TableSource + ?Sized>(
     cache: &mut RowCache<'_, S>,
     row: usize,
+    columns: &[Column],
 ) -> bool {
     if cache.is_soft_wrapped_part(row) {
         return false;
     }
-    {
-        let cached = cache.get(row);
-        if cached.is_blank {
-            return false;
-        }
-        if cached.is_separator
-            || cached.has_fixed_width_columns
-            || !cached.pipe_delims.is_empty()
-            || !cached.bar_delims.is_empty()
-        {
-            return true;
-        }
+    let cached = cache.get(row);
+    if cached.is_blank {
+        return false;
     }
-    row_is_fixed_width_continuation(cache, row)
+    cached.is_separator
+        || cached.has_fixed_width_columns
+        || !cached.pipe_delims.is_empty()
+        || !cached.bar_delims.is_empty()
+        || has_at_least_two_non_blank_columns(columns, |start, end| {
+            cached.range_is_blank(start, end)
+        })
+}
+
+fn row_is_manual_table_row<S: TableSource + ?Sized>(
+    cache: &mut RowCache<'_, S>,
+    row: usize,
+    columns: &[Column],
+) -> bool {
+    if row_is_manual_structural(cache, row, columns) {
+        return true;
+    }
+    if cache.is_soft_wrapped_part(row) || cache.get(row).is_blank {
+        return false;
+    }
+    let row_count = cache.row_count();
+    (row > 0 && row_is_manual_structural(cache, row - 1, columns))
+        || (row + 1 < row_count && row_is_manual_structural(cache, row + 1, columns))
 }
 
 fn row_is_fixed_width_continuation<S: TableSource + ?Sized>(
@@ -1350,5 +1415,54 @@ mod tests {
             "expected at most 1 load per row, got {:?}",
             source.loads.borrow()
         );
+    }
+
+    #[test]
+    fn adjacent_three_col_and_sparse_two_col_pipe_tables_stay_separate() {
+        let mut view = View::new(6, 24);
+        view.process_changes(b"| A | B | C |\r\n| 1 | 2 | 3 |\r\n| X |   |\r\n| Y | 4 |");
+
+        let top_table = detect_for_source(&view, 0).expect("detect 3-col table");
+        assert_eq!(top_table.top, 0);
+        assert_eq!(top_table.bottom, 1);
+
+        let bottom_table = detect_for_source(&view, 2).expect("detect sparse 2-col table");
+        assert_eq!(bottom_table.top, 2);
+        assert_eq!(bottom_table.bottom, 3);
+        let DetectedTableKind::Pipe { rows, .. } = bottom_table.kind else {
+            panic!("expected pipe table");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row, 2);
+        assert_eq!(rows[1].row, 3);
+    }
+
+    #[test]
+    fn pipe_banner_line_matches_only_single_cell_outer_bordered_rows() {
+        assert!(is_pipe_banner_line("| Section |", '|'));
+        assert!(is_pipe_banner_line("│ Summary │", '│'));
+        assert!(is_pipe_banner_line(r"| A \| B  |", '|'));
+        assert!(!is_pipe_banner_line("| Alice |     |", '|'));
+        assert!(!is_pipe_banner_line("|       | 42  |", '|'));
+        assert!(!is_pipe_banner_line("| A | B |", '|'));
+        assert!(!is_pipe_banner_line("prefix | Section |", '|'));
+        assert!(!is_pipe_banner_line("| Section | suffix", '|'));
+        assert!(is_pipe_banner_line("| a |\u{0301} b |", '|'));
+        assert!(!is_pipe_banner_line("| a |\u{0301} b | c |", '|'));
+    }
+
+    #[test]
+    fn fixed_width_cuts_check_matches_single_column_and_gutter_range_conventions() {
+        // Header convention: `prev.end + 1 == col.start` (cut sits on blank col 3).
+        let header_cols = [Column { start: 0, end: 2 }, Column { start: 3, end: 7 }];
+        assert!(fixed_width_cuts_respected(&header_cols, |col| col == 3));
+        assert!(!fixed_width_cuts_respected(&header_cols, |col| col != 3));
+
+        // Blank-detected convention: `prev.end + 1 < col.start` (gutter spans 2..4).
+        let blank_cols = [Column { start: 0, end: 1 }, Column { start: 4, end: 6 }];
+        // Non-blank text at col.start (4) and spilled text at col 2 with blank at col 3.
+        assert!(fixed_width_cuts_respected(&blank_cols, |col| col == 3));
+        // Banner spanning across cols 2 and 3 (neither gutter cell blank).
+        assert!(!fixed_width_cuts_respected(&blank_cols, |col| col >= 4));
     }
 }
