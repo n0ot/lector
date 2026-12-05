@@ -488,3 +488,107 @@ fn ascii_observer_coalesces_a_large_fragmented_run_without_rescanning_text() {
     assert_eq!(text.len(), CHARACTERS);
     assert!(text.is_ascii());
 }
+
+#[test]
+fn snapshot_decoder_decodes_borrowed_bytes_and_rejects_empty_input() {
+    let mut source = Terminal::new(2, 12).expect("create terminal");
+    source.advance(b"hello world").expect("write text");
+    let diagnostic = source.diagnostic_snapshot().expect("encode snapshot");
+
+    let mut decoder =
+        crate::handles::SnapshotDecoderHandle::new(&diagnostic.bytes).expect("create decoder");
+    let decoded = decoder.decode().expect("decode snapshot");
+    drop(decoder);
+    assert_eq!(decoded.total_rows().expect("total rows"), 2);
+
+    let mut empty_decoder =
+        crate::handles::SnapshotDecoderHandle::new(&[]).expect("create empty decoder");
+    assert!(empty_decoder.decode().is_err());
+}
+
+#[test]
+fn effect_terminal_preserves_sink_address_across_moves_and_delivers_callbacks() {
+    let mut profile = crate::TerminalProfile {
+        rows: 4,
+        columns: 20,
+        version: "test-vt 1.0".to_owned(),
+        ..crate::TerminalProfile::default()
+    };
+    profile.enquiry = b"ENQ-OK".to_vec();
+
+    let handle = crate::handles::TerminalHandle::new(4, 20).expect("create handle");
+    let attached = crate::effects::register_effects(
+        handle,
+        crate::effects::EffectSink::new(profile, crate::ProgressSnapshot::default()),
+    )
+    .expect("register effects");
+
+    // Move `EffectTerminal` across bindings to verify `EffectSink` stays at a
+    // stable heap address for Ghostty's registered userdata pointer.
+    let mut moved = std::hint::black_box(attached);
+    moved.vt_write(b"\x07\x1b]2;moved-title\x07\x05\x1b[>q");
+    let (events, pty_replies) = moved.sink_mut().take().expect("take effects");
+
+    assert!(events.contains(&crate::EffectSnapshot::Bell));
+    assert!(events.contains(&crate::EffectSnapshot::TitleChanged(
+        "moved-title".to_owned()
+    )));
+    assert!(events.contains(&crate::EffectSnapshot::Query(crate::QuerySnapshot::Enquiry)));
+    assert!(events.contains(&crate::EffectSnapshot::Query(
+        crate::QuerySnapshot::XtVersion
+    )));
+    assert!(
+        pty_replies.windows(6).any(|window| window == b"ENQ-OK"),
+        "expected enquiry reply in {pty_replies:?}"
+    );
+    assert!(
+        pty_replies
+            .windows("test-vt 1.0".len())
+            .any(|window| window == b"test-vt 1.0"),
+        "expected xtversion reply in {pty_replies:?}"
+    );
+    assert_eq!(
+        moved.title().expect("query title").as_deref(),
+        Some("moved-title")
+    );
+}
+
+#[test]
+fn render_state_row_cursor_allows_sequential_exclusive_iteration() {
+    let mut terminal = crate::handles::TerminalHandle::new(3, 10).expect("create handle");
+    terminal.vt_write(b"alpha\r\nbeta");
+
+    let mut render_state = crate::handles::RenderStateHandle::new().expect("create render state");
+    let mut row_iterator = crate::handles::RowIteratorHandle::new().expect("create row iterator");
+    render_state.update(&terminal).expect("update render state");
+
+    {
+        let mut cursor = render_state
+            .row_cursor(&mut row_iterator)
+            .expect("first cursor");
+        assert!(cursor.next());
+        assert!(cursor.dirty().expect("first row dirty"));
+        cursor.set_dirty(false).expect("clear dirty flag");
+        assert!(!cursor.dirty().expect("first row clean"));
+    }
+
+    let mut second = render_state
+        .row_cursor(&mut row_iterator)
+        .expect("second cursor");
+    assert!(second.next());
+    assert!(!second.dirty().expect("clean flag persisted"));
+}
+
+#[test]
+fn allocation_failure_probe_succeeds() {
+    crate::allocation_failure_probe().expect("allocation failure probe");
+}
+
+#[test]
+fn default_terminal_cursor_style_matches_style_snapshot_default() {
+    let terminal = crate::handles::TerminalHandle::new(1, 1).expect("create handle");
+    assert_eq!(
+        terminal.cursor_style().expect("cursor style"),
+        crate::StyleSnapshot::default()
+    );
+}

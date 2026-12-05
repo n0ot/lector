@@ -8,14 +8,61 @@ use crate::snapshot::{
 use crate::{Error, ffi, result_from_code};
 use std::{borrow::Cow, ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull, rc::Rc};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GridPointTag {
+    Viewport,
+    Screen,
+    History,
+}
+
+impl GridPointTag {
+    fn to_ffi(self) -> ffi::PointTag {
+        match self {
+            Self::Viewport => ffi::POINT_TAG_VIEWPORT,
+            Self::Screen => ffi::POINT_TAG_SCREEN,
+            Self::History => ffi::POINT_TAG_HISTORY,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RenderDirtyState {
+    Clean,
+    Partial,
+    Full,
+}
+
+pub(crate) struct EffectCallbacks {
+    pub(crate) write_pty: extern "C" fn(ffi::Terminal, *mut c_void, *const u8, usize),
+    pub(crate) bell: extern "C" fn(ffi::Terminal, *mut c_void),
+    pub(crate) title_changed: extern "C" fn(ffi::Terminal, *mut c_void),
+    pub(crate) pwd_changed: extern "C" fn(ffi::Terminal, *mut c_void),
+    pub(crate) enquiry: extern "C" fn(ffi::Terminal, *mut c_void) -> ffi::GhosttyString,
+    pub(crate) xtversion: extern "C" fn(ffi::Terminal, *mut c_void) -> ffi::GhosttyString,
+    pub(crate) size: extern "C" fn(ffi::Terminal, *mut c_void, *mut ffi::SizeReportSize) -> bool,
+    pub(crate) color_scheme:
+        extern "C" fn(ffi::Terminal, *mut c_void, *mut ffi::ColorScheme) -> bool,
+    pub(crate) device_attributes:
+        extern "C" fn(ffi::Terminal, *mut c_void, *mut ffi::DeviceAttributes) -> bool,
+    pub(crate) clipboard_write:
+        extern "C" fn(ffi::Terminal, *mut c_void, *const ffi::ClipboardWrite),
+    pub(crate) desktop_notification:
+        extern "C" fn(ffi::Terminal, *mut c_void, *const ffi::DesktopNotification),
+    pub(crate) progress_report:
+        extern "C" fn(ffi::Terminal, *mut c_void, *const ffi::ProgressReport),
+    pub(crate) unknown_sequence:
+        extern "C" fn(ffi::Terminal, *mut c_void, *const ffi::UnknownSequence),
+}
+
 pub(crate) struct TerminalHandle(NonNull<c_void>);
 
 impl TerminalHandle {
     pub(crate) fn new(rows: u16, cols: u16) -> Result<Self, Error> {
-        Self::new_with_allocator(rows, cols, std::ptr::null())
+        // SAFETY: null selects Ghostty's default allocator.
+        unsafe { Self::new_with_allocator(rows, cols, std::ptr::null()) }
     }
 
-    pub(crate) fn new_with_allocator(
+    unsafe fn new_with_allocator(
         rows: u16,
         cols: u16,
         allocator: *const ffi::Allocator,
@@ -25,8 +72,8 @@ impl TerminalHandle {
         }
         let mut handle = std::ptr::null_mut();
         // SAFETY: `handle` points to writable storage, dimensions were
-        // validated, and the private caller supplies either null or a valid
-        // allocator for the duration of this synchronous call.
+        // validated, and the caller guarantees `allocator` is either null or
+        // valid for the lifetime of any allocations it creates.
         let result = unsafe { ffi::ghostty_terminal_new(allocator, &mut handle, cols, rows) };
         if let Err(error) = result_from_code(result) {
             debug_assert!(handle.is_null(), "Ghostty returned a handle after an error");
@@ -51,60 +98,147 @@ impl TerminalHandle {
         let unlimited = usize::MAX;
         // SAFETY: the handle is valid and Ghostty synchronously copies the
         // documented size_t option from this pointer.
-        result_from_code(unsafe {
-            ffi::ghostty_terminal_set(
-                self.as_ptr(),
+        unsafe {
+            self.set_option(
                 ffi::TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
                 (&unlimited as *const usize).cast(),
-            )
-        })?;
-        // SAFETY: the handle is valid and Ghostty synchronously copies the
-        // documented size_t option from this pointer.
-        result_from_code(unsafe {
-            ffi::ghostty_terminal_set(
-                self.as_ptr(),
+            )?;
+            self.set_option(
                 ffi::TERMINAL_OPT_SCROLLBACK_MAX_LINES,
                 (&capacity as *const usize).cast(),
             )
-        })
+        }
     }
 
     pub(crate) fn set_continuation_max_bytes(&mut self, max_bytes: usize) -> Result<(), Error> {
         // SAFETY: the handle is valid and Ghostty synchronously copies the
         // documented `usize` option from this pointer.
-        self.set_option(
-            ffi::TERMINAL_OPT_CONTINUATION_MAX_BYTES,
-            (&max_bytes as *const usize).cast(),
-        )
+        unsafe {
+            self.set_option(
+                ffi::TERMINAL_OPT_CONTINUATION_MAX_BYTES,
+                (&max_bytes as *const usize).cast(),
+            )
+        }
     }
 
     pub(crate) fn set_kitty_image_storage_limit(&mut self, limit_bytes: u64) -> Result<(), Error> {
         // SAFETY: the handle is valid and Ghostty synchronously copies the
         // documented `u64` option from this pointer.
-        self.set_option(
-            ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-            (&limit_bytes as *const u64).cast(),
-        )
+        unsafe {
+            self.set_option(
+                ffi::TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&limit_bytes as *const u64).cast(),
+            )
+        }
     }
 
-    pub(crate) fn set_option(
+    pub(crate) fn set_unknown_sequence_max_bytes(&mut self, max_bytes: usize) -> Result<(), Error> {
+        // SAFETY: the handle is valid and Ghostty synchronously copies the
+        // documented `usize` option from this pointer.
+        unsafe {
+            self.set_option(
+                ffi::TERMINAL_OPT_UNKNOWN_MAX_BYTES,
+                (&max_bytes as *const usize).cast(),
+            )
+        }
+    }
+
+    /// # Safety
+    /// `userdata` must remain valid for `callbacks` and free of conflicting
+    /// Rust borrows whenever Ghostty invokes any registered callback until
+    /// callbacks are cleared or `self` is dropped.
+    pub(crate) unsafe fn install_effects(
+        &mut self,
+        userdata: NonNull<c_void>,
+        callbacks: &EffectCallbacks,
+    ) -> Result<(), Error> {
+        let options = [
+            (
+                ffi::TERMINAL_OPT_WRITE_PTY,
+                callbacks.write_pty as *const c_void,
+            ),
+            (ffi::TERMINAL_OPT_BELL, callbacks.bell as *const c_void),
+            (
+                ffi::TERMINAL_OPT_TITLE_CHANGED,
+                callbacks.title_changed as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_PWD_CHANGED,
+                callbacks.pwd_changed as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_ENQUIRY,
+                callbacks.enquiry as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_XTVERSION,
+                callbacks.xtversion as *const c_void,
+            ),
+            (ffi::TERMINAL_OPT_SIZE, callbacks.size as *const c_void),
+            (
+                ffi::TERMINAL_OPT_COLOR_SCHEME,
+                callbacks.color_scheme as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                callbacks.device_attributes as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_CLIPBOARD_WRITE,
+                callbacks.clipboard_write as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_DESKTOP_NOTIFICATION,
+                callbacks.desktop_notification as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_PROGRESS_REPORT,
+                callbacks.progress_report as *const c_void,
+            ),
+            (
+                ffi::TERMINAL_OPT_UNKNOWN_SEQUENCE,
+                callbacks.unknown_sequence as *const c_void,
+            ),
+        ];
+        // SAFETY: the caller guarantees `userdata` satisfies callback
+        // invariants, and each option pairs with its documented C callback
+        // signature. Partial registration clears installed state on failure.
+        unsafe {
+            self.set_option(ffi::TERMINAL_OPT_USERDATA, userdata.as_ptr().cast())?;
+            for (index, (option, callback)) in options.into_iter().enumerate() {
+                if let Err(error) = self.set_option(option, callback) {
+                    for (clear_option, _) in options[..index].iter().copied() {
+                        let _ = self.set_option(clear_option, std::ptr::null());
+                    }
+                    let _ = self.set_option(ffi::TERMINAL_OPT_USERDATA, std::ptr::null());
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn set_option(
         &mut self,
         option: ffi::TerminalOption,
         value: *const c_void,
     ) -> Result<(), Error> {
-        // SAFETY: the handle is valid. Each caller supplies the pointer type
-        // documented for the selected option, and Ghostty consumes it
-        // synchronously except for userdata and function pointers whose
-        // lifetimes are tied to the owning `Terminal`.
+        // SAFETY: the handle is valid and the caller guarantees `value`
+        // satisfies the documented pointer type and lifetime requirements of
+        // `option`.
         result_from_code(unsafe { ffi::ghostty_terminal_set(self.as_ptr(), option, value) })
     }
 
     pub(crate) fn set_mode(&mut self, mode: ffi::Mode, value: bool) -> Result<(), Error> {
         let config = ffi::TerminalModeConfig { mode, value };
-        self.set_option(
-            ffi::TERMINAL_OPT_MODE,
-            (&config as *const ffi::TerminalModeConfig).cast(),
-        )
+        // SAFETY: the handle is valid and Ghostty synchronously reads the
+        // documented `TerminalModeConfig` struct from this pointer.
+        unsafe {
+            self.set_option(
+                ffi::TERMINAL_OPT_MODE,
+                (&config as *const ffi::TerminalModeConfig).cast(),
+            )
+        }
     }
 
     pub(crate) fn resize(
@@ -133,7 +267,7 @@ impl TerminalHandle {
         unsafe { ffi::ghostty_terminal_vt_write(self.as_ptr(), bytes.as_ptr(), bytes.len()) };
     }
 
-    pub(crate) fn cursor_style(&self) -> Result<ffi::Style, Error> {
+    pub(crate) fn cursor_style(&self) -> Result<StyleSnapshot, Error> {
         let mut style = ffi::Style::init();
         // SAFETY: the terminal is valid and the sized GhosttyStyle output is
         // initialized according to the official C API contract.
@@ -144,7 +278,7 @@ impl TerminalHandle {
                 (&mut style as *mut ffi::Style).cast(),
             )
         })?;
-        Ok(style)
+        normalize_style(style)
     }
 
     pub(crate) fn total_rows(&self) -> Result<usize, Error> {
@@ -207,7 +341,13 @@ impl TerminalHandle {
         terminal_has_continuation(self)
     }
 
-    pub(crate) fn track_grid_ref(&self, point: ffi::Point) -> Result<TrackedGridRef, Error> {
+    pub(crate) fn track_grid_ref(
+        &self,
+        tag: GridPointTag,
+        col: u16,
+        row: u32,
+    ) -> Result<TrackedGridRef, Error> {
+        let point = ffi::Point::coordinate(tag.to_ffi(), col, row);
         let mut handle = std::ptr::null_mut();
         // SAFETY: the terminal and output pointers are valid and callers
         // bounds-check the point in the selected coordinate system.
@@ -234,11 +374,11 @@ impl TerminalHandle {
 
     pub(crate) fn grid_ref(
         &self,
-        tag: ffi::PointTag,
+        tag: GridPointTag,
         col: u16,
         row: u32,
     ) -> Result<GridRef<'_>, Error> {
-        let point = ffi::Point::coordinate(tag, col, row);
+        let point = ffi::Point::coordinate(tag.to_ffi(), col, row);
         let mut reference = ffi::GridRef {
             node: std::ptr::null_mut(),
             x: 0,
@@ -475,14 +615,16 @@ impl Drop for KittyPlacementIteratorHandle {
     }
 }
 
-pub(crate) struct SnapshotDecoderHandle(NonNull<c_void>);
+pub(crate) struct SnapshotDecoderHandle<'a> {
+    handle: NonNull<c_void>,
+    _bytes: PhantomData<&'a [u8]>,
+}
 
-impl SnapshotDecoderHandle {
-    pub(crate) fn new(bytes: &[u8]) -> Result<Self, Error> {
+impl<'a> SnapshotDecoderHandle<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self, Error> {
         let mut handle = std::ptr::null_mut();
-        // SAFETY: Ghostty borrows this non-null byte slice only for the
-        // decoder's synchronous lifetime, which remains nested inside the
-        // caller that owns `bytes`.
+        // SAFETY: Ghostty borrows `bytes` (`&'a [u8]`) until decode completes
+        // or the decoder is freed, which `_bytes` ties to `'a`.
         result_from_code(unsafe {
             ffi::ghostty_snapshot_decoder_new_buf(
                 std::ptr::null(),
@@ -491,26 +633,31 @@ impl SnapshotDecoderHandle {
                 bytes.len(),
             )
         })?;
-        NonNull::new(handle).map(Self).ok_or(Error::NullHandle)
+        NonNull::new(handle)
+            .map(|handle| Self {
+                handle,
+                _bytes: PhantomData,
+            })
+            .ok_or(Error::NullHandle)
     }
 
-    pub(crate) fn decode(&self) -> Result<TerminalHandle, Error> {
+    pub(crate) fn decode(&mut self) -> Result<TerminalHandle, Error> {
         let mut terminal = std::ptr::null_mut();
-        // SAFETY: the decoder is valid and `terminal` points to writable
-        // storage. A successful complete decode transfers terminal ownership
-        // to the caller.
+        // SAFETY: the decoder is valid, exclusively borrowed while decoding,
+        // and `terminal` points to writable storage. A successful complete
+        // decode transfers terminal ownership to the caller.
         result_from_code(unsafe {
-            ffi::ghostty_snapshot_decoder_decode(self.0.as_ptr(), &mut terminal)
+            ffi::ghostty_snapshot_decoder_decode(self.handle.as_ptr(), &mut terminal)
         })?;
         TerminalHandle::from_raw(terminal)
     }
 }
 
-impl Drop for SnapshotDecoderHandle {
+impl Drop for SnapshotDecoderHandle<'_> {
     fn drop(&mut self) {
         // SAFETY: this decoder handle is uniquely owned and may be freed after
-        // its one-shot decode completes or fails.
-        unsafe { ffi::ghostty_snapshot_decoder_free(self.0.as_ptr()) };
+        // its one-shot decode completes or fails, while `'a` remains live.
+        unsafe { ffi::ghostty_snapshot_decoder_free(self.handle.as_ptr()) };
     }
 }
 
@@ -518,13 +665,15 @@ pub(crate) struct RenderStateHandle(NonNull<c_void>);
 
 impl RenderStateHandle {
     pub(crate) fn new() -> Result<Self, Error> {
-        Self::new_with_allocator(std::ptr::null())
+        // SAFETY: null selects Ghostty's default allocator.
+        unsafe { Self::new_with_allocator(std::ptr::null()) }
     }
 
-    pub(crate) fn new_with_allocator(allocator: *const ffi::Allocator) -> Result<Self, Error> {
+    unsafe fn new_with_allocator(allocator: *const ffi::Allocator) -> Result<Self, Error> {
         let mut handle = std::ptr::null_mut();
-        // SAFETY: `handle` points to writable storage and the private caller
-        // supplies either null or a valid allocator for this call.
+        // SAFETY: `handle` points to writable storage and the caller guarantees
+        // `allocator` is either null or valid for the lifetime of any
+        // allocations it creates.
         let result = unsafe { ffi::ghostty_render_state_new(allocator, &mut handle) };
         if let Err(error) = result_from_code(result) {
             debug_assert!(handle.is_null(), "Ghostty returned a handle after an error");
@@ -545,8 +694,13 @@ impl RenderStateHandle {
         })
     }
 
-    pub(crate) fn dirty(&self) -> Result<ffi::RenderStateDirty, Error> {
-        render_query(self, ffi::RENDER_STATE_DATA_DIRTY)
+    pub(crate) fn dirty(&self) -> Result<RenderDirtyState, Error> {
+        match render_query::<ffi::RenderStateDirty>(self, ffi::RENDER_STATE_DATA_DIRTY)? {
+            ffi::RENDER_STATE_DIRTY_FALSE => Ok(RenderDirtyState::Clean),
+            ffi::RENDER_STATE_DIRTY_PARTIAL => Ok(RenderDirtyState::Partial),
+            ffi::RENDER_STATE_DIRTY_FULL => Ok(RenderDirtyState::Full),
+            _ => Err(Error::InvalidValue),
+        }
     }
 
     pub(crate) fn rows(&self) -> Result<u16, Error> {
@@ -570,20 +724,25 @@ impl RenderStateHandle {
         }
     }
 
-    pub(crate) fn set_dirty(&mut self, dirty: ffi::RenderStateDirty) -> Result<(), Error> {
+    pub(crate) fn set_dirty(&mut self, dirty: RenderDirtyState) -> Result<(), Error> {
+        let raw_dirty = match dirty {
+            RenderDirtyState::Clean => ffi::RENDER_STATE_DIRTY_FALSE,
+            RenderDirtyState::Partial => ffi::RENDER_STATE_DIRTY_PARTIAL,
+            RenderDirtyState::Full => ffi::RENDER_STATE_DIRTY_FULL,
+        };
         // SAFETY: the render state is live and the option's documented value
         // type is `GhosttyRenderStateDirty` (a header-checked C enum).
         result_from_code(unsafe {
             ffi::ghostty_render_state_set(
                 self.as_ptr(),
                 ffi::RENDER_STATE_OPTION_DIRTY,
-                (&dirty as *const ffi::RenderStateDirty).cast(),
+                (&raw_dirty as *const ffi::RenderStateDirty).cast(),
             )
         })
     }
 
     pub(crate) fn row_cursor<'a>(
-        &'a self,
+        &'a mut self,
         row_iterator: &'a mut RowIteratorHandle,
     ) -> Result<RenderRowCursor<'a>, Error> {
         let mut iterator = row_iterator.as_ptr();
@@ -606,14 +765,14 @@ impl Drop for RenderStateHandle {
 }
 
 pub(crate) struct RenderRowCursor<'a> {
-    _render_state: &'a RenderStateHandle,
+    _render_state: &'a mut RenderStateHandle,
     row_iterator: &'a mut RowIteratorHandle,
 }
 
 impl<'a> RenderRowCursor<'a> {
     pub(crate) fn next(&mut self) -> bool {
         // SAFETY: the iterator was populated from `self._render_state`, which
-        // remains immutably borrowed for `'a`.
+        // remains exclusively borrowed for `'a`.
         unsafe { ffi::ghostty_render_state_row_iterator_next(self.row_iterator.as_ptr()) }
     }
 
@@ -766,7 +925,7 @@ impl RenderRowCells<'_, '_> {
             .map_err(|_| Error::InvalidUtf8)
     }
 
-    pub(crate) fn style(&self) -> Result<ffi::Style, Error> {
+    fn raw_style(&self) -> Result<ffi::Style, Error> {
         let mut style = ffi::Style::init();
         // SAFETY: the iterator is positioned on a live cell and `style` is a
         // correctly initialized sized GhosttyStyle output.
@@ -779,19 +938,29 @@ impl RenderRowCells<'_, '_> {
         })?;
         Ok(style)
     }
+
+    pub(crate) fn style(&self) -> Result<StyleSnapshot, Error> {
+        normalize_style(self.raw_style()?)
+    }
+
+    pub(crate) fn cell_style(&self, cell: ffi::Cell) -> Result<StyleSnapshot, Error> {
+        normalize_cell_style(cell, self.raw_style()?)
+    }
 }
 
 pub(crate) struct RowIteratorHandle(NonNull<c_void>);
 
 impl RowIteratorHandle {
     pub(crate) fn new() -> Result<Self, Error> {
-        Self::new_with_allocator(std::ptr::null())
+        // SAFETY: null selects Ghostty's default allocator.
+        unsafe { Self::new_with_allocator(std::ptr::null()) }
     }
 
-    pub(crate) fn new_with_allocator(allocator: *const ffi::Allocator) -> Result<Self, Error> {
+    unsafe fn new_with_allocator(allocator: *const ffi::Allocator) -> Result<Self, Error> {
         let mut handle = std::ptr::null_mut();
-        // SAFETY: `handle` points to writable storage and the private caller
-        // supplies either null or a valid allocator for this call.
+        // SAFETY: `handle` points to writable storage and the caller guarantees
+        // `allocator` is either null or valid for the lifetime of any
+        // allocations it creates.
         let result = unsafe { ffi::ghostty_render_state_row_iterator_new(allocator, &mut handle) };
         if let Err(error) = result_from_code(result) {
             debug_assert!(handle.is_null(), "Ghostty returned a handle after an error");
@@ -816,13 +985,15 @@ pub(crate) struct RowCellsHandle(NonNull<c_void>);
 
 impl RowCellsHandle {
     pub(crate) fn new() -> Result<Self, Error> {
-        Self::new_with_allocator(std::ptr::null())
+        // SAFETY: null selects Ghostty's default allocator.
+        unsafe { Self::new_with_allocator(std::ptr::null()) }
     }
 
-    pub(crate) fn new_with_allocator(allocator: *const ffi::Allocator) -> Result<Self, Error> {
+    unsafe fn new_with_allocator(allocator: *const ffi::Allocator) -> Result<Self, Error> {
         let mut handle = std::ptr::null_mut();
-        // SAFETY: `handle` points to writable storage and the private caller
-        // supplies either null or a valid allocator for this call.
+        // SAFETY: `handle` points to writable storage and the caller guarantees
+        // `allocator` is either null or valid for the lifetime of any
+        // allocations it creates.
         let result = unsafe { ffi::ghostty_render_state_row_cells_new(allocator, &mut handle) };
         if let Err(error) = result_from_code(result) {
             debug_assert!(handle.is_null(), "Ghostty returned a handle after an error");
@@ -1124,13 +1295,20 @@ fn terminal_string(
 }
 
 fn terminal_mode(handle: &TerminalHandle, mode: ffi::Mode) -> Result<bool, Error> {
-    terminal_mode_raw(handle.as_ptr(), mode)
+    // SAFETY: `handle` owns a valid Ghostty terminal handle.
+    unsafe { terminal_mode_raw(handle.as_ptr(), mode) }
 }
 
-pub(crate) fn terminal_mode_raw(terminal: ffi::Terminal, mode: ffi::Mode) -> Result<bool, Error> {
+/// # Safety
+/// `terminal` must be a valid, non-aliasing `ffi::Terminal` handle for the
+/// duration of this synchronous query.
+pub(crate) unsafe fn terminal_mode_raw(
+    terminal: ffi::Terminal,
+    mode: ffi::Mode,
+) -> Result<bool, Error> {
     let mut config = ffi::TerminalModeConfig { mode, value: false };
-    // SAFETY: the handle is valid and the mode query struct matches the
-    // frozen GhosttyTerminalModeConfig layout.
+    // SAFETY: the caller guarantees `terminal` is valid and the mode query
+    // struct matches the frozen GhosttyTerminalModeConfig layout.
     let result = unsafe {
         ffi::ghostty_terminal_get(
             terminal,
@@ -1196,10 +1374,7 @@ fn render_query_into<T>(
 
 // Ghostty stores erased cells' backgrounds in their content payload rather
 // than their style ID. Both viewport and history readers must combine the two.
-pub(crate) fn normalize_cell_style(
-    cell: ffi::Cell,
-    style: ffi::Style,
-) -> Result<StyleSnapshot, Error> {
+fn normalize_cell_style(cell: ffi::Cell, style: ffi::Style) -> Result<StyleSnapshot, Error> {
     let mut style = normalize_style(style)?;
     match cell_content(cell)? {
         CellContent::Codepoint(_) | CellContent::Grapheme => {}
@@ -1213,7 +1388,7 @@ pub(crate) fn normalize_cell_style(
     Ok(style)
 }
 
-pub(crate) fn normalize_style(style: ffi::Style) -> Result<StyleSnapshot, Error> {
+fn normalize_style(style: ffi::Style) -> Result<StyleSnapshot, Error> {
     Ok(StyleSnapshot {
         foreground: normalize_style_color(style.fg_color)?,
         background: normalize_style_color(style.bg_color)?,
@@ -1326,3 +1501,77 @@ pub(crate) fn cell_content(cell: ffi::Cell) -> Result<CellContent, Error> {
 pub(crate) fn cell_has_hyperlink(cell: ffi::Cell) -> Result<bool, Error> {
     cell_query(cell, ffi::CELL_DATA_HAS_HYPERLINK)
 }
+
+pub(crate) fn allocation_failure_probe() -> Result<(), Error> {
+    let allocator = ffi::Allocator {
+        ctx: std::ptr::null_mut(),
+        vtable: &FAILING_VTABLE,
+    };
+    let allocator_ptr = &allocator as *const ffi::Allocator;
+    // SAFETY: `allocator_ptr` stays valid for the duration of this call, and
+    // `results` is dropped before `allocator` if any constructor unexpectedly
+    // succeeds with an allocation.
+    let results = unsafe {
+        [
+            TerminalHandle::new_with_allocator(2, 2, allocator_ptr).map(|_| ()),
+            RenderStateHandle::new_with_allocator(allocator_ptr).map(|_| ()),
+            RowIteratorHandle::new_with_allocator(allocator_ptr).map(|_| ()),
+            RowCellsHandle::new_with_allocator(allocator_ptr).map(|_| ()),
+        ]
+    };
+    if results
+        .into_iter()
+        .all(|result| result == Err(Error::OutOfMemory))
+    {
+        Ok(())
+    } else {
+        Err(Error::InvalidValue)
+    }
+}
+
+unsafe extern "C" fn fail_alloc(
+    _context: *mut c_void,
+    _length: usize,
+    _alignment: u8,
+    _return_address: usize,
+) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn fail_resize(
+    _context: *mut c_void,
+    _memory: *mut c_void,
+    _memory_length: usize,
+    _alignment: u8,
+    _new_length: usize,
+    _return_address: usize,
+) -> bool {
+    false
+}
+
+unsafe extern "C" fn fail_remap(
+    _context: *mut c_void,
+    _memory: *mut c_void,
+    _memory_length: usize,
+    _alignment: u8,
+    _new_length: usize,
+    _return_address: usize,
+) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+unsafe extern "C" fn no_op_free(
+    _context: *mut c_void,
+    _memory: *mut c_void,
+    _memory_length: usize,
+    _alignment: u8,
+    _return_address: usize,
+) {
+}
+
+static FAILING_VTABLE: ffi::AllocatorVtable = ffi::AllocatorVtable {
+    alloc: fail_alloc,
+    resize: fail_resize,
+    remap: fail_remap,
+    free: no_op_free,
+};

@@ -1,12 +1,15 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use crate::handles::{TerminalHandle, terminal_mode_raw};
+use crate::handles::{EffectCallbacks, TerminalHandle, terminal_mode_raw};
 use crate::snapshot::{
     ClipboardContentSnapshot, ClipboardLocationSnapshot, EffectSnapshot, ProgressSnapshot,
     ProgressStateSnapshot, QuerySnapshot, TerminalColorScheme, TerminalProfile,
 };
 use crate::{Error, ffi, result_from_code};
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
+use std::ptr::NonNull;
 
 const UNKNOWN_SEQUENCE_MAX_BYTES: usize = 4 * 1024;
 
@@ -217,11 +220,13 @@ extern "C" fn effect_enquiry(
     };
     sink.events
         .push(EffectSnapshot::Query(QuerySnapshot::Enquiry));
-    // SAFETY: `sink` is heap-pinned in `Box<EffectSink>` on `Terminal`, and
-    // `sink.terminal_profile` is never mutated during `vt_write` callbacks.
-    // Ghostty consumes the returned `GhosttyString` bytes synchronously before
-    // this callback (and the enclosing `vt_write`) returns, so the borrowed
-    // pointer and length remain valid for the entire consumption lifetime.
+    // SAFETY: `sink` is heap-allocated at a stable address inside
+    // `EffectTerminal`, and `sink.terminal_profile.enquiry` lives in its own
+    // heap buffer which is never mutated, reallocated, or dropped while
+    // `EffectTerminal` is exclusively borrowed (`&mut EffectTerminal`). Ghostty
+    // consumes the returned `GhosttyString` bytes synchronously after this
+    // callback returns during the enclosing `vt_write` call, so the pointer and
+    // length remain valid for the entire consumption lifetime.
     ffi::GhosttyString {
         ptr: sink.terminal_profile.enquiry.as_ptr(),
         len: sink.terminal_profile.enquiry.len(),
@@ -238,11 +243,13 @@ extern "C" fn effect_xtversion(
     };
     sink.events
         .push(EffectSnapshot::Query(QuerySnapshot::XtVersion));
-    // SAFETY: `sink` is heap-pinned in `Box<EffectSink>` on `Terminal`, and
-    // `sink.terminal_profile` is never mutated during `vt_write` callbacks.
-    // Ghostty consumes the returned `GhosttyString` bytes synchronously before
-    // this callback (and the enclosing `vt_write`) returns, so the borrowed
-    // pointer and length remain valid for the entire consumption lifetime.
+    // SAFETY: `sink` is heap-allocated at a stable address inside
+    // `EffectTerminal`, and `sink.terminal_profile.version` lives in its own
+    // heap buffer which is never mutated, reallocated, or dropped while
+    // `EffectTerminal` is exclusively borrowed (`&mut EffectTerminal`). Ghostty
+    // consumes the returned `GhosttyString` bytes synchronously after this
+    // callback returns during the enclosing `vt_write` call, so the pointer and
+    // length remain valid for the entire consumption lifetime.
     ffi::GhosttyString {
         ptr: sink.terminal_profile.version.as_ptr(),
         len: sink.terminal_profile.version.len(),
@@ -259,7 +266,9 @@ extern "C" fn effect_size(
         // 1.x asks for geometry immediately when mode 2048 is enabled.
         // Lector does not broker that mode; decline before any report escapes.
         // Explicit size queries remain available after boundary enforcement.
-        match terminal_mode_raw(terminal, ffi::MODE_IN_BAND_RESIZE) {
+        // SAFETY: `terminal` is the valid terminal handle passed into this
+        // synchronous Ghostty callback.
+        match unsafe { terminal_mode_raw(terminal, ffi::MODE_IN_BAND_RESIZE) } {
             Ok(true) => return false,
             Ok(false) => {}
             Err(error) => {
@@ -526,63 +535,112 @@ extern "C" fn effect_unknown_sequence(
     });
 }
 
-pub(crate) fn register_effects(
-    terminal: &mut TerminalHandle,
-    sink: &mut EffectSink,
-) -> Result<(), Error> {
-    terminal.set_option(
-        ffi::TERMINAL_OPT_USERDATA,
-        (sink as *mut EffectSink).cast::<c_void>(),
-    )?;
-    for (option, callback) in [
-        (
-            ffi::TERMINAL_OPT_WRITE_PTY,
-            effect_write_pty as *const c_void,
-        ),
-        (ffi::TERMINAL_OPT_BELL, effect_bell as *const c_void),
-        (
-            ffi::TERMINAL_OPT_TITLE_CHANGED,
-            effect_title_changed as *const c_void,
-        ),
-        (
-            ffi::TERMINAL_OPT_PWD_CHANGED,
-            effect_pwd_changed as *const c_void,
-        ),
-        (ffi::TERMINAL_OPT_ENQUIRY, effect_enquiry as *const c_void),
-        (
-            ffi::TERMINAL_OPT_XTVERSION,
-            effect_xtversion as *const c_void,
-        ),
-        (ffi::TERMINAL_OPT_SIZE, effect_size as *const c_void),
-        (
-            ffi::TERMINAL_OPT_COLOR_SCHEME,
-            effect_color_scheme as *const c_void,
-        ),
-        (
-            ffi::TERMINAL_OPT_DEVICE_ATTRIBUTES,
-            effect_device_attributes as *const c_void,
-        ),
-        (
-            ffi::TERMINAL_OPT_CLIPBOARD_WRITE,
-            effect_clipboard_write as *const c_void,
-        ),
-        (
-            ffi::TERMINAL_OPT_DESKTOP_NOTIFICATION,
-            effect_desktop_notification as *const c_void,
-        ),
-        (
-            ffi::TERMINAL_OPT_PROGRESS_REPORT,
-            effect_progress_report as *const c_void,
-        ),
-        (
-            ffi::TERMINAL_OPT_UNKNOWN_SEQUENCE,
-            effect_unknown_sequence as *const c_void,
-        ),
-    ] {
-        terminal.set_option(option, callback)?;
+const EFFECT_CALLBACKS: EffectCallbacks = EffectCallbacks {
+    write_pty: effect_write_pty,
+    bell: effect_bell,
+    title_changed: effect_title_changed,
+    pwd_changed: effect_pwd_changed,
+    enquiry: effect_enquiry,
+    xtversion: effect_xtversion,
+    size: effect_size,
+    color_scheme: effect_color_scheme,
+    device_attributes: effect_device_attributes,
+    clipboard_write: effect_clipboard_write,
+    desktop_notification: effect_desktop_notification,
+    progress_report: effect_progress_report,
+    unknown_sequence: effect_unknown_sequence,
+};
+
+/// An owned `TerminalHandle` paired with the heap-allocated `EffectSink`
+/// referenced by its registered Ghostty callbacks.
+///
+/// Pairing the handle and sink guarantees the sink's heap address remains
+/// stable, ensures the C terminal handle is freed before the sink is dropped,
+/// and prevents safe code from borrowing the sink across mutating FFI calls.
+pub(crate) struct EffectTerminal {
+    // Freed first in `Drop::drop` so Ghostty callbacks can never observe a
+    // dropped sink.
+    terminal: ManuallyDrop<TerminalHandle>,
+    sink: NonNull<EffectSink>,
+}
+
+impl EffectTerminal {
+    pub(crate) fn sink(&self) -> &EffectSink {
+        // SAFETY: `self.sink` is exclusively owned by `self` and no callback
+        // can run while `&self` is borrowed.
+        unsafe { self.sink.as_ref() }
     }
-    terminal.set_option(
-        ffi::TERMINAL_OPT_UNKNOWN_MAX_BYTES,
-        (&UNKNOWN_SEQUENCE_MAX_BYTES as *const usize).cast(),
-    )
+
+    pub(crate) fn sink_mut(&mut self) -> &mut EffectSink {
+        // SAFETY: `self.sink` is exclusively owned by `self` and `&mut self`
+        // guarantees exclusive access without concurrent callbacks.
+        unsafe { self.sink.as_mut() }
+    }
+
+    pub(crate) fn vt_write(&mut self, bytes: &[u8]) {
+        self.terminal.vt_write(bytes);
+    }
+
+    pub(crate) fn resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> Result<(), Error> {
+        self.terminal
+            .resize(cols, rows, cell_width_px, cell_height_px)
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.terminal.reset();
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: ffi::Mode, value: bool) -> Result<(), Error> {
+        self.terminal.set_mode(mode, value)
+    }
+}
+
+impl Deref for EffectTerminal {
+    type Target = TerminalHandle;
+
+    fn deref(&self) -> &Self::Target {
+        &self.terminal
+    }
+}
+
+impl Drop for EffectTerminal {
+    fn drop(&mut self) {
+        // SAFETY: `terminal` is owned here and must be freed before `sink` so
+        // Ghostty cannot invoke any callback on a dangling userdata pointer.
+        unsafe {
+            ManuallyDrop::drop(&mut self.terminal);
+            drop(Box::from_raw(self.sink.as_ptr()));
+        }
+    }
+}
+
+pub(crate) fn register_effects(
+    terminal: TerminalHandle,
+    sink: EffectSink,
+) -> Result<EffectTerminal, Error> {
+    let sink_ptr =
+        NonNull::new(Box::into_raw(Box::new(sink))).expect("box allocation must be non-null");
+    let mut attached = EffectTerminal {
+        terminal: ManuallyDrop::new(terminal),
+        sink: sink_ptr,
+    };
+    // SAFETY: `attached.sink` stays at this stable heap address until
+    // `EffectTerminal::drop`, which frees `attached.terminal` first. Mutating
+    // methods require `&mut EffectTerminal`, preventing aliasing borrows across
+    // callbacks.
+    unsafe {
+        attached
+            .terminal
+            .install_effects(sink_ptr.cast(), &EFFECT_CALLBACKS)?;
+    }
+    attached
+        .terminal
+        .set_unknown_sequence_max_bytes(UNKNOWN_SEQUENCE_MAX_BYTES)?;
+    Ok(attached)
 }
