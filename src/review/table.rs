@@ -979,7 +979,7 @@ mod tests {
             "| Name | Qty |",
             "| ---- | --- |",
             "| a    | 1   |",
-            "| Sec  |     |",
+            "| Section    |",
             "| b    | 2   |",
         ]);
         let pipe_table = ReviewTable::detect(&pipe_doc, HistoryPosition { row: 2, col: 2 })
@@ -991,6 +991,464 @@ mod tests {
             .expect("b cell");
         assert_eq!(pipe_table.row_number(p_b), Some(2));
         assert_eq!(pipe_table.text(p_b), "b");
+
+        let boxed_doc = document_crlf(&[
+            "┌───────────────┐",
+            "│ Summary       │",
+            "├───────┬───────┤",
+            "│ Label │ Qty   │",
+            "├───────┼───────┤",
+            "│ alpha │ 10    │",
+            "└───────┴───────┘",
+        ]);
+        let boxed_table = ReviewTable::detect(&boxed_doc, HistoryPosition { row: 5, col: 2 })
+            .expect("boxed pipe table with title banner");
+        assert_eq!(boxed_table.dimensions(), (1, 2));
+        assert!(boxed_table.is_structural_row(1));
+        let alpha = boxed_table
+            .cell_at(HistoryPosition { row: 5, col: 2 })
+            .expect("alpha cell");
+        assert_eq!(boxed_table.label(alpha), "Label");
+        assert_eq!(boxed_table.row_number(alpha), Some(1));
+        assert_eq!(boxed_table.text(alpha), "alpha");
+    }
+
+    #[test]
+    fn sparse_bordered_pipe_rows_keep_row_numbers_and_cells_in_review() {
+        let doc = document_crlf(&[
+            "| Name  | Qty |",
+            "| ----- | --- |",
+            "| Alice |     |",
+            "|       | 42  |",
+            "| Bob   | 2   |",
+        ]);
+        let table = ReviewTable::detect(&doc, HistoryPosition { row: 2, col: 2 })
+            .expect("sparse 2-column pipe table");
+        assert_eq!(table.dimensions(), (3, 2));
+        assert!(!table.is_structural_row(2));
+        assert!(!table.is_structural_row(3));
+
+        let alice = table
+            .cell_at(HistoryPosition { row: 2, col: 2 })
+            .expect("alice cell");
+        assert_eq!(table.row_number(alice), Some(1));
+        assert_eq!(table.text(alice), "Alice");
+
+        let alice_qty = table
+            .move_cell(alice, CellMove::Next, 1)
+            .expect("empty qty");
+        assert_eq!(table.row_number(alice_qty), Some(1));
+        assert_eq!(table.text(alice_qty), "");
+
+        let row2_name = table
+            .move_cell(alice_qty, CellMove::Next, 1)
+            .expect("row 2 name");
+        assert_eq!(table.row_number(row2_name), Some(2));
+        assert_eq!(table.text(row2_name), "");
+
+        let row2_qty = table
+            .move_cell(row2_name, CellMove::Next, 1)
+            .expect("row 2 qty");
+        assert_eq!(table.row_number(row2_qty), Some(2));
+        assert_eq!(table.text(row2_qty), "42");
+
+        let bob = table.move_cell(row2_qty, CellMove::Next, 1).expect("bob");
+        assert_eq!(table.row_number(bob), Some(3));
+        assert_eq!(table.text(bob), "Bob");
+
+        let row2_col0_start = table
+            .cell_at(HistoryPosition { row: 3, col: 1 })
+            .expect("sparse continuation col 0 start");
+        assert_eq!(table.row_number(row2_col0_start), Some(2));
+        assert_eq!(row2_col0_start.column, 0);
+        assert_eq!(table.text(row2_col0_start), "");
+
+        let row2_col1_start = table
+            .cell_at(HistoryPosition { row: 3, col: 10 })
+            .expect("sparse continuation col 1 start");
+        assert_eq!(table.row_number(row2_col1_start), Some(2));
+        assert_eq!(row2_col1_start.column, 1);
+        assert_eq!(table.text(row2_col1_start), "42");
+
+        let multiline = document_crlf(&[
+            "| Key | Note     |",
+            "| --- | -------- |",
+            "| k1  | line one |",
+            "|     | line two |",
+        ]);
+        let multi_table = ReviewTable::detect(&multiline, HistoryPosition { row: 3, col: 1 })
+            .expect("multi-line sparse pipe table");
+        assert_eq!(multi_table.dimensions(), (2, 2));
+        let cont_c0 = multi_table
+            .cell_at(HistoryPosition { row: 3, col: 1 })
+            .expect("continuation row col 0 start");
+        assert_eq!(cont_c0.column, 0);
+        assert_eq!(multi_table.row_number(cont_c0), Some(2));
+        assert_eq!(multi_table.text(cont_c0), "");
+        let cont_c1 = multi_table
+            .cell_at(HistoryPosition { row: 3, col: 7 })
+            .expect("continuation row col 1 start");
+        assert_eq!(cont_c1.column, 1);
+        assert_eq!(multi_table.text(cont_c1), "line two");
+    }
+
+    #[test]
+    fn blank_detected_fixed_width_single_space_gutter_row_is_preserved_in_review() {
+        let doc = document_crlf(&["10  20  30", "400 50 600", "Section title", "70  80  90"]);
+        let table = ReviewTable::detect(&doc, HistoryPosition { row: 0, col: 0 })
+            .expect("blank-detected fixed-width table");
+        assert_eq!(table.dimensions(), (3, 3));
+        assert!(!table.is_structural_row(1));
+        assert!(table.is_structural_row(2));
+
+        let mid_col0 = table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("row 1 col 0");
+        let mid_col1 = table
+            .cell_at(HistoryPosition { row: 1, col: 4 })
+            .expect("row 1 col 1");
+        let mid_col2 = table
+            .cell_at(HistoryPosition { row: 1, col: 7 })
+            .expect("row 1 col 2");
+        assert_eq!(table.row_number(mid_col0), Some(2));
+        assert_eq!(table.text(mid_col0), "400");
+        assert_eq!(table.row_number(mid_col1), Some(2));
+        assert_eq!(table.text(mid_col1), "50");
+        assert_eq!(table.row_number(mid_col2), Some(2));
+        assert_eq!(table.text(mid_col2), "600");
+
+        let last_col0 = table
+            .cell_at(HistoryPosition { row: 3, col: 0 })
+            .expect("row 3 col 0");
+        assert_eq!(table.row_number(last_col0), Some(3));
+        assert_eq!(table.text(last_col0), "70");
+
+        let edge_doc = document_crlf(&[
+            "$ ps aux",
+            "400 50 600",
+            "10  20  30",
+            "70  80  90",
+            "400 50 600",
+            "Done running job",
+        ]);
+        let edge_table = ReviewTable::detect(&edge_doc, HistoryPosition { row: 2, col: 0 })
+            .expect("blank-detected table with leading/trailing single-space rows");
+        assert_eq!(edge_table.dimensions(), (4, 3));
+        assert!(!edge_table.contains_row(0));
+        assert!(!edge_table.contains_row(5));
+        let first_c0 = edge_table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("leading single-space col 0");
+        let first_c2 = edge_table
+            .cell_at(HistoryPosition { row: 1, col: 7 })
+            .expect("leading single-space col 2");
+        let last_c0 = edge_table
+            .cell_at(HistoryPosition { row: 4, col: 0 })
+            .expect("trailing single-space col 0");
+        let last_c2 = edge_table
+            .cell_at(HistoryPosition { row: 4, col: 7 })
+            .expect("trailing single-space col 2");
+        assert_eq!(edge_table.text(first_c0), "400");
+        assert_eq!(edge_table.text(first_c2), "600");
+        assert_eq!(edge_table.text(last_c0), "400");
+        assert_eq!(edge_table.text(last_c2), "600");
+
+        let consecutive_doc = document_crlf(&[
+            "$ ps aux",
+            "700 80",
+            "500 60",
+            "10  20",
+            "30  40",
+            "500 60",
+            "700 80",
+            "Done running job",
+        ]);
+        let consec_table =
+            ReviewTable::detect(&consecutive_doc, HistoryPosition { row: 3, col: 0 })
+                .expect("consecutive edge rows in review");
+        assert_eq!(consec_table.dimensions(), (6, 2));
+        assert!(!consec_table.contains_row(0));
+        assert!(!consec_table.contains_row(7));
+        assert_eq!(
+            consec_table.text(
+                consec_table
+                    .cell_at(HistoryPosition { row: 1, col: 0 })
+                    .expect("row 1 col 0")
+            ),
+            "700"
+        );
+        assert_eq!(
+            consec_table.text(
+                consec_table
+                    .cell_at(HistoryPosition { row: 6, col: 4 })
+                    .expect("row 6 col 1")
+            ),
+            "80"
+        );
+
+        let offset_doc = document_crlf(&["100 20", "10  20", "30  40", "30 400", "50 600"]);
+        let offset_table = ReviewTable::detect(&offset_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("opposite gutter offsets in review");
+        assert_eq!(offset_table.dimensions(), (5, 2));
+        for (row, left, right) in [
+            (0, "100", "20"),
+            (1, "10", "20"),
+            (2, "30", "40"),
+            (3, "30", "400"),
+            (4, "50", "600"),
+        ] {
+            let c0 = offset_table
+                .cell_at(HistoryPosition { row, col: 0 })
+                .expect("offset left cell");
+            let c1 = offset_table
+                .cell_at(HistoryPosition { row, col: 3 })
+                .expect("offset right cell");
+            assert_eq!(offset_table.text(c0), left);
+            assert_eq!(offset_table.text(c1), right);
+        }
+
+        let single_struct_doc = document_crlf(&[
+            "Name   Val",
+            "alpha1 100",
+            "alpha2 200",
+            "alpha3 300",
+            "alpha4 400",
+            "Done running job",
+        ]);
+        let from_top = ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 0, col: 0 })
+            .expect("single-structural table from row 0");
+        let from_tail = ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 4, col: 0 })
+            .expect("single-structural table from row 4");
+        assert_eq!(from_top.dimensions(), (4, 2));
+        assert_eq!(from_tail.dimensions(), (4, 2));
+        assert!(!from_tail.contains_row(5));
+        assert!(
+            ReviewTable::detect(&single_struct_doc, HistoryPosition { row: 5, col: 0 }).is_none()
+        );
+
+        let multiword_doc =
+            document_crlf(&["Name  Val", "alpha 100", "bravo two words", "gamma 300"]);
+        let multiword_table =
+            ReviewTable::detect(&multiword_doc, HistoryPosition { row: 0, col: 0 })
+                .expect("single-structural multiword cell in review");
+        assert_eq!(multiword_table.dimensions(), (3, 2));
+        assert_eq!(
+            multiword_table.text(
+                multiword_table
+                    .cell_at(HistoryPosition { row: 2, col: 6 })
+                    .expect("multiword cell")
+            ),
+            "two words"
+        );
+
+        let leading_doc = document_crlf(&["$ ps aux", "Name  Val", "alpha 100", "bravo 200"]);
+        let leading_table = ReviewTable::detect(&leading_doc, HistoryPosition { row: 1, col: 0 })
+            .expect("trim leading prose in review");
+        assert_eq!(leading_table.dimensions(), (2, 2));
+        assert!(!leading_table.contains_row(0));
+
+        let footer_doc = document_crlf(&[
+            "Name   Val",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "---",
+            "Done running job",
+        ]);
+        let footer_top = ReviewTable::detect(&footer_doc, HistoryPosition { row: 0, col: 0 })
+            .expect("footer table from row 0");
+        let footer_mid = ReviewTable::detect(&footer_doc, HistoryPosition { row: 7, col: 0 })
+            .expect("footer table from row 7");
+        assert_eq!(footer_top.dimensions(), (9, 2));
+        assert_eq!(footer_mid.dimensions(), (9, 2));
+        assert!(footer_mid.contains_row(9));
+        assert!(!footer_mid.contains_row(10));
+        assert!(ReviewTable::detect(&footer_doc, HistoryPosition { row: 11, col: 0 }).is_none());
+
+        let numeric_text_doc = document_crlf(&["12  34", "123 ab", "456 cd", "Done running job"]);
+        let num_text_table =
+            ReviewTable::detect(&numeric_text_doc, HistoryPosition { row: 0, col: 0 })
+                .expect("numeric plus aligned text in review");
+        assert_eq!(num_text_table.dimensions(), (3, 2));
+        assert!(!num_text_table.contains_row(3));
+        assert_eq!(
+            num_text_table.text(
+                num_text_table
+                    .cell_at(HistoryPosition { row: 1, col: 4 })
+                    .expect("row 1 col 1")
+            ),
+            "ab"
+        );
+        assert_eq!(
+            num_text_table.text(
+                num_text_table
+                    .cell_at(HistoryPosition { row: 2, col: 4 })
+                    .expect("row 2 col 1")
+            ),
+            "cd"
+        );
+
+        let footer_adjacent_doc = document_crlf(&[
+            "Name   Val",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "alpha1 100",
+            "---",
+            "Code  Qty",
+            "item  123",
+        ]);
+        let adj0 = ReviewTable::detect(&footer_adjacent_doc, HistoryPosition { row: 0, col: 0 })
+            .expect("first table from row 0");
+        let adj9 = ReviewTable::detect(&footer_adjacent_doc, HistoryPosition { row: 9, col: 0 })
+            .expect("first table from row 9");
+        assert_eq!(adj0.dimensions(), (9, 2));
+        assert_eq!(adj9.dimensions(), (9, 2));
+        assert!(adj9.contains_row(9));
+        assert!(!adj9.contains_row(11));
+        let adj12 = ReviewTable::detect(&footer_adjacent_doc, HistoryPosition { row: 12, col: 0 })
+            .expect("second table from row 12");
+        assert_eq!(adj12.dimensions(), (1, 2));
+        assert_eq!(
+            adj12.label(
+                adj12
+                    .cell_at(HistoryPosition { row: 12, col: 0 })
+                    .expect("second table cell")
+            ),
+            "Code"
+        );
+
+        let indented_doc = document_crlf(&["  12  34", "  56  78", "12345 ab"]);
+        let indented_table = ReviewTable::detect(&indented_doc, HistoryPosition { row: 0, col: 2 })
+            .expect("indented table with wide left edge in review");
+        assert_eq!(indented_table.dimensions(), (3, 2));
+        assert_eq!(
+            indented_table.text(
+                indented_table
+                    .cell_at(HistoryPosition { row: 2, col: 0 })
+                    .expect("widened row 2 col 0")
+            ),
+            "12345"
+        );
+        assert_eq!(
+            indented_table.text(
+                indented_table
+                    .cell_at(HistoryPosition { row: 2, col: 6 })
+                    .expect("row 2 col 1")
+            ),
+            "ab"
+        );
+
+        let indented_single_doc = document_crlf(&["  12  34", "  560 ab", "12345 cd"]);
+        let indented_single_table =
+            ReviewTable::detect(&indented_single_doc, HistoryPosition { row: 0, col: 2 })
+                .expect("indented single-structural wide edge in review");
+        assert_eq!(indented_single_table.dimensions(), (3, 2));
+        assert_eq!(
+            indented_single_table.text(
+                indented_single_table
+                    .cell_at(HistoryPosition { row: 2, col: 0 })
+                    .expect("widened single row 2 col 0")
+            ),
+            "12345"
+        );
+        assert_eq!(
+            indented_single_table.text(
+                indented_single_table
+                    .cell_at(HistoryPosition { row: 2, col: 6 })
+                    .expect("single row 2 col 1")
+            ),
+            "cd"
+        );
+    }
+
+    #[test]
+    fn empty_multi_column_pipe_rows_and_banners_preserve_table_boundaries_in_review() {
+        for rows in [
+            ["| a | 1 |", "|   |   |", "| b | 2 |"],
+            ["│ a │ 1 │", "│   │   │", "│ b │ 2 │"],
+        ] {
+            let doc = document_crlf(&rows);
+            let table = ReviewTable::detect(&doc, HistoryPosition { row: 0, col: 2 })
+                .expect("detect pipe table with empty row");
+            assert_eq!(table.dimensions(), (3, 2));
+            assert!(!table.is_structural_row(1));
+            let row1_c0 = table
+                .cell_at(HistoryPosition { row: 1, col: 2 })
+                .expect("row 1 col 0");
+            assert_eq!(table.row_number(row1_c0), Some(2));
+            assert_eq!(table.label(row1_c0), "column 1");
+        }
+
+        let separated = document_crlf(&[
+            "| H1 | V1 |",
+            "| -- | -- |",
+            "| a1 | 10 |",
+            "| Summary |",
+            "| H2 | V2 |",
+            "| -- | -- |",
+            "| b1 | 20 |",
+        ]);
+        let first = ReviewTable::detect(&separated, HistoryPosition { row: 2, col: 2 })
+            .expect("first pipe table");
+        assert_eq!(first.dimensions(), (1, 2));
+        assert!(!first.contains_row(4));
+        assert_eq!(
+            first.label(
+                first
+                    .cell_at(HistoryPosition { row: 2, col: 2 })
+                    .expect("first data cell")
+            ),
+            "H1"
+        );
+
+        let second = ReviewTable::detect(&separated, HistoryPosition { row: 6, col: 2 })
+            .expect("second pipe table");
+        assert_eq!(second.dimensions(), (1, 2));
+        assert!(!second.contains_row(2));
+        assert_eq!(
+            second.label(
+                second
+                    .cell_at(HistoryPosition { row: 6, col: 2 })
+                    .expect("second data cell")
+            ),
+            "H2"
+        );
+    }
+
+    #[test]
+    fn manual_setup_handles_single_space_gutters_consistently() {
+        let doc = document_crlf(&["ID Val Tag", "a1 100 ok", "b2 200 go"]);
+        let mut setup = TableSetup::new(0);
+        setup.toggle_tabstop(0);
+        setup.toggle_tabstop(3);
+        setup.toggle_tabstop(7);
+
+        let table = ReviewTable::from_setup(&doc, &setup).expect("manual single-space table");
+        assert_eq!(table.dimensions(), (2, 3));
+        let a1 = table
+            .cell_at(HistoryPosition { row: 1, col: 0 })
+            .expect("a1 cell");
+        assert_eq!(table.label(a1), "ID");
+        assert_eq!(table.row_number(a1), Some(1));
+        assert_eq!(table.text(a1), "a1");
+        let val = table.move_cell(a1, CellMove::Next, 1).expect("val");
+        assert_eq!(table.label(val), "Val");
+        assert_eq!(table.text(val), "100");
+        let tag = table.move_cell(val, CellMove::Next, 1).expect("tag");
+        assert_eq!(table.label(tag), "Tag");
+        assert_eq!(table.text(tag), "ok");
     }
 
     #[test]

@@ -7,8 +7,9 @@ pub(crate) use detection::{
     DetectedTableKind, detect, detect_for_source, detect_manual_from_header, is_separator_text,
 };
 use detection::{
-    has_outer_pipe_delimiters, is_separator_row, pipe_delimited_cell_slice,
-    pipe_delimited_cell_text, pipe_row_cell_spans, row_has_fixed_width_columns,
+    fixed_width_cuts_respected, has_at_least_two_non_blank_columns, is_pipe_banner_line,
+    is_separator_row, pipe_delimited_cell_slice, pipe_delimited_cell_text, pipe_row_cell_spans,
+    row_has_fixed_width_columns,
 };
 
 pub(crate) trait TerminalSurface {
@@ -176,6 +177,7 @@ pub(crate) struct TableModel {
     row_spans: BTreeMap<u16, Vec<Range<u16>>>,
     header_row: Option<u16>,
     delimiter: Option<char>,
+    manual: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +260,7 @@ impl TableModel {
             row_spans: BTreeMap::new(),
             header_row,
             delimiter,
+            manual: false,
         }
     }
 
@@ -492,37 +495,38 @@ impl TableModel {
         }
 
         let Some(delim) = self.delimiter else {
-            if row_has_fixed_width_columns(view.screen(), row) {
+            if self.manual || row_has_fixed_width_columns(view.screen(), row) {
                 return false;
             }
-            let respects_cuts = self.columns.iter().skip(1).all(|col| {
-                view.screen().cell(row, col.start).is_none_or(|cell| {
-                    !cell.is_wide_continuation() && cell.contents().trim().is_empty()
-                })
-            });
-            if !respects_cuts {
+            let screen = view.screen();
+            if !fixed_width_cuts_respected(&self.columns, |col| {
+                screen_cell_is_blank(screen, row, col)
+            }) {
                 return true;
             }
-            return (0..self.columns.len())
-                .filter(|&col| !self.cell_text(view, row, col).is_empty())
-                .take(2)
-                .count()
-                < 2;
+            return !has_at_least_two_non_blank_columns(&self.columns, |start, end| {
+                screen_range_is_blank(screen, row, start, end)
+            });
         };
 
         let line = view.line(row);
-        if !has_outer_pipe_delimiters(&line, delim) {
-            return false;
-        }
-
-        (0..self.columns.len())
-            .filter(|&col| {
-                pipe_delimited_cell_text(&line, col, delim).is_some_and(|text| !text.is_empty())
-            })
-            .take(2)
-            .count()
-            <= 1
+        is_pipe_banner_line(&line, delim)
     }
+}
+
+fn screen_cell_is_blank(screen: &TerminalSnapshot, row: u16, col: u16) -> bool {
+    screen
+        .cell(row, col)
+        .is_none_or(|cell| !cell.is_wide_continuation() && cell.contents().trim().is_empty())
+}
+
+fn screen_range_is_blank(screen: &TerminalSnapshot, row: u16, start: u16, end: u16) -> bool {
+    let cols = screen.size().1;
+    if cols == 0 || start >= cols || start > end {
+        return true;
+    }
+    let end = end.min(cols - 1);
+    (start..=end).all(|col| screen_cell_is_blank(screen, row, col))
 }
 
 fn nearest_matching_column(
@@ -553,7 +557,7 @@ fn nearest_matching_column(
 mod tests {
     use super::*;
 
-    fn view_with_lines(rows: u16, cols: u16, lines: &[&str]) -> View {
+    pub(super) fn view_with_lines(rows: u16, cols: u16, lines: &[&str]) -> View {
         let mut view = View::new(rows, cols);
         let mut data = String::new();
         for (idx, line) in lines.iter().enumerate() {
@@ -652,6 +656,7 @@ mod tests {
                 row_spans: BTreeMap::new(),
                 header_row: Some(4),
                 delimiter: None,
+                manual: false,
             },
             1,
         );
@@ -677,6 +682,7 @@ mod tests {
                 row_spans: BTreeMap::new(),
                 header_row: Some(0),
                 delimiter: None,
+                manual: false,
             },
             0,
         );
@@ -758,15 +764,33 @@ mod tests {
     #[test]
     fn separator_rows_accept_table_punctuation_but_reject_content() {
         let view = view_with_lines(
-            4,
+            6,
             16,
-            &["---+===|___:::", " - = + | _ : ", "", "-- data --"],
+            &[
+                "---+===|___:::",
+                " - = + | _ : ",
+                "",
+                "-- data --",
+                "|   |   |",
+                "│   │   │",
+            ],
         );
 
         assert!(is_separator_row(&view, 0));
         assert!(is_separator_row(&view, 1));
         assert!(!is_separator_row(&view, 2));
         assert!(!is_separator_row(&view, 3));
+        assert!(!is_separator_row(&view, 4));
+        assert!(!is_separator_row(&view, 5));
+
+        let empty_pipe = view_with_lines(3, 16, &["| a | 1 |", "|   |   |", "| b | 2 |"]);
+        let model = detect(&empty_pipe, 0).expect("detect pipe table with empty bordered row");
+        assert_eq!(model.header_row(), None);
+        assert_eq!(model.top(), 0);
+        assert_eq!(model.bottom(), 2);
+        assert!(!model.is_skippable_row(&empty_pipe, 1));
+        assert_eq!(model.next_data_row(&empty_pipe, 0), Some(1));
+        assert_eq!(model.next_data_row(&empty_pipe, 1), Some(2));
     }
 
     #[test]
@@ -927,7 +951,7 @@ mod tests {
                 "| Name | Qty |",
                 "| ---- | --- |",
                 "| a    | 1   |",
-                "| Sec  |     |",
+                "| Section    |",
                 "| b    | 2   |",
             ],
         );
@@ -939,6 +963,455 @@ mod tests {
         let fixed_model = detect(&fixed_view, 1).expect("detect fixed table with banner");
         assert!(fixed_model.is_skippable_row(&fixed_view, 2));
         assert_eq!(fixed_model.next_data_row(&fixed_view, 1), Some(3));
+    }
+
+    #[test]
+    fn sparse_bordered_pipe_rows_remain_navigable_in_live_mode() {
+        let two_col = view_with_lines(
+            5,
+            24,
+            &[
+                "| Name  | Qty |",
+                "| ----- | --- |",
+                "| Alice |     |",
+                "|       | 42  |",
+                "| Bob   | 2   |",
+            ],
+        );
+        let model = detect(&two_col, 2).expect("detect sparse 2-column pipe table");
+        assert_eq!(model.header_row(), Some(0));
+        assert_eq!(model.column_count(), 2);
+        assert!(!model.is_skippable_row(&two_col, 2));
+        assert!(!model.is_skippable_row(&two_col, 3));
+        assert_eq!(model.next_data_row(&two_col, 0), Some(2));
+        assert_eq!(model.nearest_data_row(&two_col, 2), Some(2));
+        assert_eq!(model.next_data_row(&two_col, 2), Some(3));
+        assert_eq!(model.next_data_row(&two_col, 3), Some(4));
+        assert_eq!(model.prev_data_row(&two_col, 4), Some(3));
+        assert_eq!(model.cell_text(&two_col, 2, 0), "Alice");
+        assert_eq!(model.cell_text(&two_col, 2, 1), "");
+        assert_eq!(model.cell_text(&two_col, 3, 0), "");
+        assert_eq!(model.cell_text(&two_col, 3, 1), "42");
+        assert_eq!(
+            model.cell_bounds_for_row(3, 0).map(|span| span.start),
+            Some(1)
+        );
+        assert_eq!(model.matched_column_for_row_col(3, 1), Some(0));
+        assert_eq!(model.matched_column_for_row_col(3, 10), Some(1));
+
+        let continuation = view_with_lines(
+            4,
+            24,
+            &[
+                "| Key | Note     |",
+                "| --- | -------- |",
+                "| k1  | line one |",
+                "|     | line two |",
+            ],
+        );
+        let cont_model = detect(&continuation, 3).expect("detect multi-line continuation");
+        assert_eq!(cont_model.bottom(), 3);
+        assert_eq!(
+            cont_model.cell_bounds_for_row(3, 0).map(|span| span.start),
+            Some(1)
+        );
+        assert_eq!(cont_model.matched_column_for_row_col(3, 1), Some(0));
+        assert_eq!(cont_model.matched_column_for_row_col(3, 7), Some(1));
+        assert_eq!(cont_model.cell_text(&continuation, 3, 0), "");
+        assert_eq!(cont_model.cell_text(&continuation, 3, 1), "line two");
+
+        let three_col = view_with_lines(
+            5,
+            24,
+            &[
+                "| A | B | C |",
+                "| - | - | - |",
+                "| x |   |   |",
+                "| Section   |",
+                "| y | z | 9 |",
+            ],
+        );
+        let model3 = detect(&three_col, 2).expect("detect sparse 3-column pipe table");
+        assert!(!model3.is_skippable_row(&three_col, 2));
+        assert!(model3.is_skippable_row(&three_col, 3));
+        assert_eq!(model3.next_data_row(&three_col, 2), Some(4));
+        assert_eq!(model3.cell_text(&three_col, 2, 0), "x");
+        assert_eq!(model3.cell_text(&three_col, 2, 1), "");
+        assert_eq!(model3.cell_text(&three_col, 2, 2), "");
+    }
+
+    #[test]
+    fn blank_detected_single_space_gutter_rows_are_not_skipped_in_live_mode() {
+        let view = view_with_lines(
+            5,
+            24,
+            &[
+                "10  20  30",
+                "400 50 600",
+                "Section title",
+                "70  80  90",
+                "",
+            ],
+        );
+        let model = detect(&view, 0).expect("detect blank-detected table");
+        assert_eq!(model.header_row(), None);
+        assert_eq!(model.column_count(), 3);
+        assert!(!model.is_skippable_row(&view, 0));
+        assert!(!model.is_skippable_row(&view, 1));
+        assert!(model.is_skippable_row(&view, 2));
+        assert!(!model.is_skippable_row(&view, 3));
+        assert_eq!(model.cell_text(&view, 1, 0), "400");
+        assert_eq!(model.cell_text(&view, 1, 1), "50");
+        assert_eq!(model.cell_text(&view, 1, 2), "600");
+        assert_eq!(model.next_data_row(&view, 0), Some(1));
+        assert_eq!(model.next_data_row(&view, 1), Some(3));
+        assert_eq!(model.prev_data_row(&view, 3), Some(1));
+
+        let edge_rows = view_with_lines(
+            6,
+            24,
+            &[
+                "$ ps aux",
+                "400 50 600",
+                "10  20  30",
+                "70  80  90",
+                "400 50 600",
+                "Done running job",
+            ],
+        );
+        let edge_model = detect(&edge_rows, 2).expect("detect table with edge single-space rows");
+        assert_eq!(edge_model.top(), 1);
+        assert_eq!(edge_model.bottom(), 4);
+        assert_eq!(edge_model.cell_text(&edge_rows, 1, 0), "400");
+        assert_eq!(edge_model.cell_text(&edge_rows, 1, 1), "50");
+        assert_eq!(edge_model.cell_text(&edge_rows, 1, 2), "600");
+        assert_eq!(edge_model.cell_text(&edge_rows, 4, 0), "400");
+        assert_eq!(edge_model.cell_text(&edge_rows, 4, 1), "50");
+        assert_eq!(edge_model.cell_text(&edge_rows, 4, 2), "600");
+
+        let unaligned_prose = view_with_lines(3, 16, &["10  20", "alpha beta", "30  40"]);
+        let prose_model = detect(&unaligned_prose, 0).expect("detect table around prose");
+        assert!(prose_model.is_skippable_row(&unaligned_prose, 1));
+
+        let consecutive = view_with_lines(
+            8,
+            20,
+            &[
+                "$ ps aux",
+                "700 80",
+                "500 60",
+                "10  20",
+                "30  40",
+                "500 60",
+                "700 80",
+                "Done running job",
+            ],
+        );
+        let consec_model = detect(&consecutive, 3).expect("detect consecutive single-space edges");
+        assert_eq!(consec_model.top(), 1);
+        assert_eq!(consec_model.bottom(), 6);
+        assert_eq!(consec_model.cell_text(&consecutive, 1, 0), "700");
+        assert_eq!(consec_model.cell_text(&consecutive, 1, 1), "80");
+        assert_eq!(consec_model.cell_text(&consecutive, 2, 0), "500");
+        assert_eq!(consec_model.cell_text(&consecutive, 2, 1), "60");
+        assert_eq!(consec_model.cell_text(&consecutive, 5, 0), "500");
+        assert_eq!(consec_model.cell_text(&consecutive, 5, 1), "60");
+        assert_eq!(consec_model.cell_text(&consecutive, 6, 0), "700");
+        assert_eq!(consec_model.cell_text(&consecutive, 6, 1), "80");
+
+        let opposite_offsets = view_with_lines(
+            6,
+            16,
+            &["100 20", "10  20", "30  40", "30 400", "50 600", ""],
+        );
+        let offset_model = detect(&opposite_offsets, 1).expect("detect opposite gutter offsets");
+        assert_eq!(offset_model.top(), 0);
+        assert_eq!(offset_model.bottom(), 4);
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 0, 0), "100");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 0, 1), "20");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 3, 0), "30");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 3, 1), "400");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 4, 0), "50");
+        assert_eq!(offset_model.cell_text(&opposite_offsets, 4, 1), "600");
+
+        let single_header = view_with_lines(
+            5,
+            20,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "beta22 200",
+                "gamma3 300",
+                "Done running job",
+            ],
+        );
+        let single_header_model =
+            detect(&single_header, 0).expect("detect single-structural-row table");
+        assert_eq!(single_header_model.top(), 0);
+        assert_eq!(single_header_model.bottom(), 3);
+        assert_eq!(
+            single_header_model.cell_text(&single_header, 3, 0),
+            "gamma3"
+        );
+        assert_eq!(single_header_model.cell_text(&single_header, 3, 1), "300");
+
+        let single_struct_prose = view_with_lines(
+            4,
+            24,
+            &["Name  Val", "alpha 100", "bravo 200", "Done running job"],
+        );
+        let strict_model =
+            detect(&single_struct_prose, 0).expect("detect table without trailing prose");
+        assert_eq!(strict_model.top(), 0);
+        assert_eq!(strict_model.bottom(), 2);
+
+        let multiword_single = view_with_lines(
+            4,
+            24,
+            &["Name  Val", "alpha 100", "bravo two words", "gamma 300"],
+        );
+        let multiword_model = detect(&multiword_single, 0).expect("detect multiword aligned cell");
+        assert_eq!(multiword_model.top(), 0);
+        assert_eq!(multiword_model.bottom(), 3);
+        assert_eq!(multiword_model.cell_text(&multiword_single, 2, 0), "bravo");
+        assert_eq!(
+            multiword_model.cell_text(&multiword_single, 2, 1),
+            "two words"
+        );
+        assert_eq!(multiword_model.cell_text(&multiword_single, 3, 1), "300");
+
+        let leading_prose =
+            view_with_lines(4, 24, &["$ ps aux", "Name  Val", "alpha 100", "bravo 200"]);
+        let lead_model = detect(&leading_prose, 1).expect("trim leading prose");
+        assert_eq!(lead_model.top(), 1);
+        assert_eq!(lead_model.bottom(), 3);
+        assert_eq!(lead_model.header_row(), Some(1));
+
+        let footer_deep = view_with_lines(
+            12,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "---",
+                "Done running job",
+            ],
+        );
+        let deep0 = detect(&footer_deep, 0).expect("enter deep footer table row 0");
+        let deep7 = detect(&footer_deep, 7).expect("enter deep footer table row 7");
+        assert_eq!(deep0.top(), 0);
+        assert_eq!(deep0.bottom(), 9);
+        assert_eq!(deep7.top(), 0);
+        assert_eq!(deep7.bottom(), 9);
+        assert!(detect(&footer_deep, 11).is_none());
+
+        let numeric_plus_text =
+            view_with_lines(4, 24, &["12  34", "123 ab", "456 cd", "Done running job"]);
+        let num_text_model =
+            detect(&numeric_plus_text, 0).expect("detect numeric table with aligned text");
+        assert_eq!(num_text_model.top(), 0);
+        assert_eq!(num_text_model.bottom(), 2);
+        assert_eq!(num_text_model.header_row(), None);
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 1, 0), "123");
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 1, 1), "ab");
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 2, 0), "456");
+        assert_eq!(num_text_model.cell_text(&numeric_plus_text, 2, 1), "cd");
+
+        let footer_adjacent = view_with_lines(
+            13,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "alpha1 100",
+                "---",
+                "Code  Qty",
+                "item  123",
+            ],
+        );
+        let adj0 = detect(&footer_adjacent, 0).expect("enter first table at row 0");
+        let adj9 = detect(&footer_adjacent, 9).expect("enter first table at row 9");
+        assert_eq!(adj0.top(), 0);
+        assert_eq!(adj0.bottom(), 9);
+        assert_eq!(adj9.top(), 0);
+        assert_eq!(adj9.bottom(), 9);
+        assert_eq!(adj9.header_row(), Some(0));
+        let adj11 = detect(&footer_adjacent, 11).expect("enter second table at row 11");
+        let adj12 = detect(&footer_adjacent, 12).expect("enter second table at row 12");
+        assert_eq!(adj11.header_row(), Some(11));
+        assert_eq!(adj12.header_row(), Some(11));
+        assert_eq!(adj12.bottom(), 12);
+
+        let deep_single = view_with_lines(
+            6,
+            24,
+            &[
+                "Name   Val",
+                "alpha1 100",
+                "alpha2 200",
+                "alpha3 300",
+                "alpha4 400",
+                "Done running job",
+            ],
+        );
+        let at_top = detect(&deep_single, 0).expect("enter at row 0");
+        let at_tail = detect(&deep_single, 4).expect("enter at row 4");
+        assert_eq!(at_top.top(), 0);
+        assert_eq!(at_top.bottom(), 4);
+        assert_eq!(at_tail.top(), 0);
+        assert_eq!(at_tail.bottom(), 4);
+        assert_eq!(at_tail.cell_text(&deep_single, 4, 0), "alpha4");
+        assert_eq!(at_tail.cell_text(&deep_single, 4, 1), "400");
+        assert!(detect(&deep_single, 5).is_none());
+
+        let indented = view_with_lines(4, 24, &["  12  34", "  56  78", "12345 ab", ""]);
+        let indented_model = detect(&indented, 0).expect("detect indented table with wide edge");
+        assert_eq!(indented_model.top(), 0);
+        assert_eq!(indented_model.bottom(), 2);
+        assert_eq!(indented_model.cell_text(&indented, 0, 0), "12");
+        assert_eq!(indented_model.cell_text(&indented, 2, 0), "12345");
+        assert_eq!(indented_model.cell_text(&indented, 2, 1), "ab");
+
+        let indented_single = view_with_lines(4, 24, &["  12  34", "  560 ab", "12345 cd", ""]);
+        let indented_single_model =
+            detect(&indented_single, 0).expect("detect indented single-structural wide edge");
+        assert_eq!(indented_single_model.top(), 0);
+        assert_eq!(indented_single_model.bottom(), 2);
+        assert_eq!(
+            indented_single_model.cell_text(&indented_single, 0, 0),
+            "12"
+        );
+        assert_eq!(
+            indented_single_model.cell_text(&indented_single, 2, 0),
+            "12345"
+        );
+        assert_eq!(
+            indented_single_model.cell_text(&indented_single, 2, 1),
+            "cd"
+        );
+    }
+
+    #[test]
+    fn single_cell_banner_keeps_two_headed_pipe_tables_separate_in_live_mode() {
+        let view = view_with_lines(
+            7,
+            24,
+            &[
+                "| H1 | V1 |",
+                "| -- | -- |",
+                "| a1 | 10 |",
+                "| Summary |",
+                "| H2 | V2 |",
+                "| -- | -- |",
+                "| b1 | 20 |",
+            ],
+        );
+        let first = detect(&view, 0).expect("first table");
+        assert_eq!(first.top(), 0);
+        assert_eq!(first.bottom(), 2);
+        assert_eq!(first.header_row(), Some(0));
+
+        let second = detect(&view, 6).expect("second table");
+        assert_eq!(second.top(), 4);
+        assert_eq!(second.bottom(), 6);
+        assert_eq!(second.header_row(), Some(4));
+    }
+
+    #[test]
+    fn manual_tabstop_tables_support_single_space_and_packed_rows_in_live_mode() {
+        let single_space = view_with_lines(
+            6,
+            16,
+            &[
+                "$ cmd",
+                "ID Val Tag",
+                "a1 100 ok",
+                "b2 200 go",
+                "$ done",
+                "$ ",
+            ],
+        );
+        let model = detect_manual_from_header(&single_space, 1, &[3, 7])
+            .expect("detect single-space manual table");
+        assert_eq!(model.top(), 1);
+        assert_eq!(model.bottom(), 3);
+        assert_eq!(model.header_row(), Some(1));
+        assert_eq!(model.column_count(), 3);
+        assert!(!model.is_skippable_row(&single_space, 1));
+        assert!(!model.is_skippable_row(&single_space, 2));
+        assert!(!model.is_skippable_row(&single_space, 3));
+        assert_eq!(model.next_data_row(&single_space, 1), Some(2));
+        assert_eq!(model.next_data_row(&single_space, 2), Some(3));
+        assert_eq!(model.next_data_row(&single_space, 3), None);
+        assert_eq!(model.cell_text(&single_space, 2, 0), "a1");
+        assert_eq!(model.cell_text(&single_space, 2, 1), "100");
+        assert_eq!(model.cell_text(&single_space, 2, 2), "ok");
+        assert_eq!(model.cell_text(&single_space, 3, 0), "b2");
+        assert_eq!(model.cell_text(&single_space, 3, 1), "200");
+        assert_eq!(model.cell_text(&single_space, 3, 2), "go");
+
+        let packed = view_with_lines(
+            4,
+            16,
+            &["DATE    LVMSG", "20261205INok", "--------", "20261206WRgo"],
+        );
+        let packed_model =
+            detect_manual_from_header(&packed, 0, &[8, 10]).expect("detect packed manual table");
+        assert_eq!(packed_model.top(), 0);
+        assert_eq!(packed_model.bottom(), 3);
+        assert!(!packed_model.is_skippable_row(&packed, 1));
+        assert!(packed_model.is_skippable_row(&packed, 2));
+        assert!(!packed_model.is_skippable_row(&packed, 3));
+        assert_eq!(packed_model.next_data_row(&packed, 1), Some(3));
+        assert_eq!(packed_model.cell_text(&packed, 1, 0), "20261205");
+        assert_eq!(packed_model.cell_text(&packed, 1, 1), "IN");
+        assert_eq!(packed_model.cell_text(&packed, 1, 2), "ok");
+
+        let packed_three = view_with_lines(
+            3,
+            16,
+            &["DATE    LVL MSG", "20261205INFok", "20261206WRNgo"],
+        );
+        let packed_three_model = detect_manual_from_header(&packed_three, 0, &[8, 11])
+            .expect("detect mixed packed manual table");
+        assert_eq!(packed_three_model.top(), 0);
+        assert_eq!(packed_three_model.bottom(), 2);
+        assert_eq!(
+            packed_three_model.cell_text(&packed_three, 1, 0),
+            "20261205"
+        );
+        assert_eq!(packed_three_model.cell_text(&packed_three, 1, 1), "INF");
+        assert_eq!(packed_three_model.cell_text(&packed_three, 1, 2), "ok");
+
+        for trailing in ["$ done", "Done running job", "job stopped"] {
+            let mixed =
+                view_with_lines(4, 24, &["ID VAL TAG", "a1 100 ok", "abc1234xyz", trailing]);
+            let mixed_model =
+                detect_manual_from_header(&mixed, 0, &[3, 7]).expect("detect packed after spaced");
+            assert_eq!(mixed_model.top(), 0);
+            assert_eq!(mixed_model.bottom(), 2);
+            assert_eq!(mixed_model.cell_text(&mixed, 1, 0), "a1");
+            assert_eq!(mixed_model.cell_text(&mixed, 1, 1), "100");
+            assert_eq!(mixed_model.cell_text(&mixed, 1, 2), "ok");
+            assert_eq!(mixed_model.cell_text(&mixed, 2, 0), "abc");
+            assert_eq!(mixed_model.cell_text(&mixed, 2, 1), "1234");
+            assert_eq!(mixed_model.cell_text(&mixed, 2, 2), "xyz");
+        }
     }
 
     #[test]
