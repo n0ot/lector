@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::Error;
-use crate::effects::{EffectSink, register_effects};
+use crate::effects::{EffectSink, EffectTerminal, register_effects};
 use crate::ffi;
 use crate::handles::{
     KittyPlacementIteratorHandle, RenderRowCursor, RenderStateHandle, RowCellsHandle,
@@ -60,11 +60,7 @@ pub struct Terminal {
     row_cells: RowCellsHandle,
     row_iterator: RowIteratorHandle,
     render_state: RenderStateHandle,
-    terminal: TerminalHandle,
-    // The terminal is declared first so it is freed before the callback
-    // userdata it references. The box keeps the userdata address stable even
-    // when this Rust owner moves.
-    effect_sink: Box<EffectSink>,
+    terminal: EffectTerminal,
     snapshot: TerminalSnapshot,
     scrollback_capacity: usize,
     stream_parser: vte::Parser,
@@ -140,9 +136,6 @@ impl Terminal {
         scrollback_capacity: usize,
         profile: TerminalProfile,
     ) -> Result<Self, Error> {
-        // Keep callback userdata alive until after the terminal even if a
-        // later constructor step fails and local variables unwind.
-        let mut effect_sink = Box::new(EffectSink::new(profile, ProgressSnapshot::default()));
         let mut terminal = TerminalHandle::new(rows, cols)?;
         // Ghostty prunes complete pages when its physical line limit is
         // crossed. Keep one logical window of line headroom so a page prune
@@ -152,7 +145,10 @@ impl Terminal {
         terminal.set_scrollback_capacity(scrollback_capacity.saturating_mul(2))?;
         terminal.set_continuation_max_bytes(CONTINUATION_MAX_BYTES)?;
         terminal.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
-        register_effects(&mut terminal, &mut effect_sink)?;
+        let terminal = register_effects(
+            terminal,
+            EffectSink::new(profile, ProgressSnapshot::default()),
+        )?;
         let render_state = RenderStateHandle::new()?;
         let row_iterator = RowIteratorHandle::new()?;
         let row_cells = RowCellsHandle::new()?;
@@ -161,7 +157,6 @@ impl Terminal {
             row_iterator,
             render_state,
             terminal,
-            effect_sink,
             snapshot: TerminalSnapshot::default(),
             scrollback_capacity,
             stream_parser: vte::Parser::new(),
@@ -281,7 +276,7 @@ impl Terminal {
             let soft_reset = std::mem::take(&mut self.stream_observer.soft_reset_boundary);
             self.stream_observer.screen_mode_boundary = false;
             if hard_reset {
-                self.effect_sink.progress = ProgressSnapshot::None;
+                self.terminal.sink_mut().progress = ProgressSnapshot::None;
             }
             let enforce_unbrokered_modes =
                 self.stream_observer.take_unbrokered_private_mode_boundary();
@@ -293,7 +288,8 @@ impl Terminal {
             self.answer_program_status_query();
             render_damage.merge(self.refresh_snapshot()?);
             if hard_reset || soft_reset || alternate_before != self.snapshot.alternate_screen {
-                self.effect_sink
+                self.terminal
+                    .sink_mut()
                     .events
                     .push(EffectSnapshot::TerminalContextChanged);
             }
@@ -359,7 +355,8 @@ impl Terminal {
             self.answer_program_status_query();
             render_damage.merge(self.refresh_snapshot()?);
             if alternate_before != self.snapshot.alternate_screen {
-                self.effect_sink
+                self.terminal
+                    .sink_mut()
                     .events
                     .push(EffectSnapshot::TerminalContextChanged);
             }
@@ -372,7 +369,7 @@ impl Terminal {
             || self.snapshot.history_origin != history_origin_at_latest_checkpoint;
         self.history_changed_since_open_checkpoint |= history_changed_after_latest_checkpoint;
         stream.history_changed |= history_changed_before_latest_checkpoint;
-        let (effects, pty_replies) = self.effect_sink.take()?;
+        let (effects, pty_replies) = self.terminal.sink_mut().take()?;
         // Ghostty represents both an unset string and a reported empty string
         // as a zero-length terminal-data value. The callback itself is the
         // authoritative evidence that the application explicitly cleared the
@@ -425,19 +422,21 @@ impl Terminal {
 
     fn answer_program_status_query(&mut self) {
         if std::mem::take(&mut self.stream_observer.program_status_query) {
-            self.effect_sink
-                .events
+            let sink = self.terminal.sink_mut();
+            sink.events
                 .push(EffectSnapshot::Query(QuerySnapshot::ProgramStatus));
-            self.effect_sink
-                .pty_replies
-                .extend_from_slice(b"\x1b]7501;?\x1b\\");
+            sink.pty_replies.extend_from_slice(b"\x1b]7501;?\x1b\\");
         }
     }
 
     fn answer_clipboard_queries(&mut self) {
-        for location in self.stream_observer.take_clipboard_read_queries() {
-            self.effect_sink
-                .events
+        let queries = self.stream_observer.take_clipboard_read_queries();
+        if queries.is_empty() {
+            return;
+        }
+        let sink = self.terminal.sink_mut();
+        for location in queries {
+            sink.events
                 .push(EffectSnapshot::Query(QuerySnapshot::Clipboard));
             if location.len() > 16 || !location.iter().all(|byte| byte.is_ascii_alphanumeric()) {
                 continue;
@@ -445,46 +444,49 @@ impl Terminal {
             // Clipboard reads never escape to the outer terminal. The secure
             // virtual profile answers with empty content; a future local
             // clipboard provider can fill this without changing routing.
-            let _advertised = self.effect_sink.terminal_profile.clipboard_read;
-            self.effect_sink.pty_replies.extend_from_slice(b"\x1b]52;");
-            self.effect_sink.pty_replies.extend_from_slice(&location);
-            self.effect_sink.pty_replies.extend_from_slice(b";\x1b\\");
+            let _advertised = sink.terminal_profile.clipboard_read;
+            sink.pty_replies.extend_from_slice(b"\x1b]52;");
+            sink.pty_replies.extend_from_slice(&location);
+            sink.pty_replies.extend_from_slice(b";\x1b\\");
         }
     }
 
     fn answer_default_color_queries(&mut self) {
-        for query in self.stream_observer.take_default_color_queries() {
+        let queries = self.stream_observer.take_default_color_queries();
+        if queries.is_empty() {
+            return;
+        }
+        let sink = self.terminal.sink_mut();
+        for query in queries {
             // libghostty-vt exposes the light/dark preference but no exact
             // default-color callback. Lector's profile retains the outer
             // terminal's OSC defaults so direct applications and tmux pane
             // shadows receive the same values. The deterministic black/white
             // pair remains the fallback when no exact outer value is known.
-            let light =
-                self.effect_sink.terminal_profile.color_scheme == TerminalColorScheme::Light;
+            let light = sink.terminal_profile.color_scheme == TerminalColorScheme::Light;
             let black = TerminalDefaultColor::new(0, 0, 0);
             let white = TerminalDefaultColor::new(u16::MAX, u16::MAX, u16::MAX);
             let color = match (query, light) {
-                (10, _) => self.effect_sink.terminal_profile.default_foreground,
-                (11, _) => self.effect_sink.terminal_profile.default_background,
+                (10, _) => sink.terminal_profile.default_foreground,
+                (11, _) => sink.terminal_profile.default_background,
                 _ => continue,
             }
             .unwrap_or(match (query, light) {
                 (10, true) | (11, false) => black,
                 _ => white,
             });
-            self.effect_sink.pty_replies.extend_from_slice(b"\x1b]");
-            self.effect_sink
-                .pty_replies
+            sink.pty_replies.extend_from_slice(b"\x1b]");
+            sink.pty_replies
                 .extend_from_slice(query.to_string().as_bytes());
-            self.effect_sink.pty_replies.push(b';');
-            self.effect_sink.pty_replies.extend_from_slice(
+            sink.pty_replies.push(b';');
+            sink.pty_replies.extend_from_slice(
                 format!(
                     "rgb:{:04x}/{:04x}/{:04x}",
                     color.red, color.green, color.blue
                 )
                 .as_bytes(),
             );
-            self.effect_sink.pty_replies.extend_from_slice(b"\x1b\\");
+            sink.pty_replies.extend_from_slice(b"\x1b\\");
         }
     }
 
@@ -496,9 +498,10 @@ impl Terminal {
         default_foreground: TerminalDefaultColor,
         default_background: TerminalDefaultColor,
     ) {
-        self.effect_sink.terminal_profile.color_scheme = color_scheme;
-        self.effect_sink.terminal_profile.default_foreground = Some(default_foreground);
-        self.effect_sink.terminal_profile.default_background = Some(default_background);
+        let profile = &mut self.terminal.sink_mut().terminal_profile;
+        profile.color_scheme = color_scheme;
+        profile.default_foreground = Some(default_foreground);
+        profile.default_background = Some(default_background);
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> Result<(), Error> {
@@ -520,12 +523,15 @@ impl Terminal {
         // observes this resize. This direct option cannot disturb an
         // incomplete VT sequence or any supported mouse encoding.
         self.enforce_unbrokered_private_modes(UNBROKERED_MODE_IN_BAND_RESIZE)?;
-        let cell_layout_changed = self.effect_sink.terminal_profile.rows != rows
-            || self.effect_sink.terminal_profile.columns != cols;
-        self.effect_sink.terminal_profile.rows = rows;
-        self.effect_sink.terminal_profile.columns = cols;
-        self.effect_sink.terminal_profile.cell_width = cell_width_px;
-        self.effect_sink.terminal_profile.cell_height = cell_height_px;
+        let cell_layout_changed = {
+            let profile = &mut self.terminal.sink_mut().terminal_profile;
+            let cell_layout_changed = profile.rows != rows || profile.columns != cols;
+            profile.rows = rows;
+            profile.columns = cols;
+            profile.cell_width = cell_width_px;
+            profile.cell_height = cell_height_px;
+            cell_layout_changed
+        };
         // Reflow changes row boundaries non-uniformly, so a single numeric
         // origin shift cannot preserve arbitrary old logical positions. Start
         // a disjoint lineage; Ghostty's separate tracked marks still follow
@@ -551,14 +557,15 @@ impl Terminal {
     /// Encode Ghostty's unstable snapshot format for diagnostics and future
     /// persistence experiments. Live Lector behavior never depends on this.
     pub fn diagnostic_snapshot(&self) -> Result<DiagnosticSnapshot, Error> {
+        let sink = self.terminal.sink();
         Ok(DiagnosticSnapshot {
-            progress: self.effect_sink.progress,
+            progress: sink.progress,
             bytes: self.terminal.snapshot_bytes()?,
             observer_continuation: self.terminal.continuation_bytes()?,
             active_hyperlink: self.stream_observer.active_hyperlink.clone(),
             hyperlink_generation: self.stream_observer.hyperlink_generation,
             scrollback_capacity: self.scrollback_capacity,
-            terminal_profile: self.effect_sink.terminal_profile.clone(),
+            terminal_profile: sink.terminal_profile.clone(),
             primary_history_origin: self.primary_history_origin,
             primary_history_high_water: self.primary_history_high_water,
         })
@@ -578,16 +585,13 @@ impl Terminal {
             primary_history_origin,
             primary_history_high_water,
         } = snapshot;
-        // Declare callback storage before the decoded terminal so partial
-        // constructor unwinding always frees the terminal first.
-        let mut effect_sink = Box::new(EffectSink::new(terminal_profile, progress));
-        let decoder = SnapshotDecoderHandle::new(&bytes)?;
+        let mut decoder = SnapshotDecoderHandle::new(&bytes)?;
         let mut terminal = decoder.decode()?;
         drop(decoder);
 
         terminal.set_continuation_max_bytes(CONTINUATION_MAX_BYTES)?;
         terminal.set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT_BYTES)?;
-        register_effects(&mut terminal, &mut effect_sink)?;
+        let terminal = register_effects(terminal, EffectSink::new(terminal_profile, progress))?;
         let render_state = RenderStateHandle::new()?;
         let row_iterator = RowIteratorHandle::new()?;
         let row_cells = RowCellsHandle::new()?;
@@ -603,7 +607,6 @@ impl Terminal {
             row_iterator,
             render_state,
             terminal,
-            effect_sink,
             snapshot: TerminalSnapshot::default(),
             scrollback_capacity,
             stream_parser,
@@ -653,9 +656,10 @@ impl Terminal {
         self.stream_parser_after_non_ascii = false;
         self.stream_observer = StreamObserver::default();
         self.history_changed_since_open_checkpoint = true;
-        let _ = self.effect_sink.take()?;
+        let sink = self.terminal.sink_mut();
+        let _ = sink.take()?;
         self.semantic_marks.clear();
-        self.effect_sink.progress = ProgressSnapshot::None;
+        sink.progress = ProgressSnapshot::None;
         self.snapshot.title = None;
         self.refresh_snapshot().map(|_| ())
     }
@@ -1162,7 +1166,7 @@ impl Terminal {
             modes: self.terminal.modes()?,
             title,
             working_directory,
-            progress: self.effect_sink.progress,
+            progress: self.terminal.sink().progress,
             history_origin: self.primary_history_origin,
             scrollback_extent,
             semantic_marks: Vec::new(),

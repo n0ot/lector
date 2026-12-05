@@ -28,8 +28,7 @@ pub use snapshot::{
 };
 pub use terminal::Terminal;
 
-use handles::{RenderStateHandle, RowCellsHandle, RowIteratorHandle, TerminalHandle};
-use std::{ffi::c_void, fmt, mem::MaybeUninit};
+use std::{fmt, mem::MaybeUninit};
 
 /// An error reported by the Ghostty C ABI or by validation at the Rust boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,70 +208,5 @@ const _: () = {
 /// test can verify the private FFI boundary.
 #[doc(hidden)]
 pub fn allocation_failure_probe() -> Result<(), Error> {
-    let allocator = ffi::Allocator {
-        ctx: std::ptr::null_mut(),
-        vtable: &FAILING_VTABLE,
-    };
-    let allocator = &allocator as *const ffi::Allocator;
-    let results = [
-        TerminalHandle::new_with_allocator(2, 2, allocator).map(|_| ()),
-        RenderStateHandle::new_with_allocator(allocator).map(|_| ()),
-        RowIteratorHandle::new_with_allocator(allocator).map(|_| ()),
-        RowCellsHandle::new_with_allocator(allocator).map(|_| ()),
-    ];
-    if results
-        .into_iter()
-        .all(|result| result == Err(Error::OutOfMemory))
-    {
-        Ok(())
-    } else {
-        Err(Error::InvalidValue)
-    }
+    handles::allocation_failure_probe()
 }
-
-unsafe extern "C" fn fail_alloc(
-    _context: *mut c_void,
-    _length: usize,
-    _alignment: u8,
-    _return_address: usize,
-) -> *mut c_void {
-    std::ptr::null_mut()
-}
-
-unsafe extern "C" fn fail_resize(
-    _context: *mut c_void,
-    _memory: *mut c_void,
-    _memory_length: usize,
-    _alignment: u8,
-    _new_length: usize,
-    _return_address: usize,
-) -> bool {
-    false
-}
-
-unsafe extern "C" fn fail_remap(
-    _context: *mut c_void,
-    _memory: *mut c_void,
-    _memory_length: usize,
-    _alignment: u8,
-    _new_length: usize,
-    _return_address: usize,
-) -> *mut c_void {
-    std::ptr::null_mut()
-}
-
-unsafe extern "C" fn no_op_free(
-    _context: *mut c_void,
-    _memory: *mut c_void,
-    _memory_length: usize,
-    _alignment: u8,
-    _return_address: usize,
-) {
-}
-
-static FAILING_VTABLE: ffi::AllocatorVtable = ffi::AllocatorVtable {
-    alloc: fail_alloc,
-    resize: fail_resize,
-    remap: fail_remap,
-    free: no_op_free,
-};
