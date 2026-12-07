@@ -141,7 +141,6 @@ What they add over the modeled tests:
 - **Gateway.** A real tmux lifecycle, with abrupt transport loss injected.
 - **Bells.** A real server ringing a pane.
 
-
 ### Program status preview
 
 The distro lane does not require OSC 7501 support. Run the program status
@@ -153,22 +152,11 @@ LECTOR_REAL_TMUX_PROGRAM_STATUS=1 scripts/test-real-tmux-docker
 
 The preview build uses upstream revision
 [`61aded53`](https://github.com/tmux/tmux/commit/61aded536b925f6eadfd37457dc765c85116f51a).
-The test uses a project-built pane fixture that waits for tmux's capability
-reply before reporting its status. It checks background speech, silent state
-recovery when Lector reattaches, and chooser navigation across sessions. The runner also accepts an immutable
-prebuilt preview image with `LECTOR_REAL_TMUX_PREBUILT_IMAGE` and an explicit
-`LECTOR_REAL_TMUX_PLATFORM`.
+It runs a project-built pane fixture that waits for tmux's capability reply
+before reporting status, and checks background speech, silent recovery on
+reattach, and pending-pane chooser navigation across sessions. Pass
+`LECTOR_REAL_TMUX_PREBUILT_IMAGE` (with `LECTOR_REAL_TMUX_PLATFORM`) to reuse
+a prebuilt preview image.
 
-Lector observes root records in live pane output. At attach and
-resynchronization, tmux capture metadata can supply the state, name, and
-message. Category is available only from live reports. During bootstrap,
-Lector reconciles earlier live reports with the sample, then applies later
-reports in stream order. A blank sample leaves explicit live observations
-in place. Recovered status is silent, and an unchanged report stays
-acknowledged for the same pane lifetime. The capture also recovers unfinished terminal sequences, including
-an OSC split by the boundary.
-
-The pending chooser keeps its selection by connection and pane lifetime.
-A chooser visit requires both a successful targeted tmux command and an
-observed matching location. Pending reasons clear when the destination is
-presented as the active pane after either kind of navigation.
+See [panes](panes.md#program-status) and [choosers](prefix.md#choosers) for
+how status tracking and pending-pane selection work underneath.

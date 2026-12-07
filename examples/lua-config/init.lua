@@ -1,6 +1,6 @@
 local pager = require("pager")
 
-lector.bindings["M-P"] = {
+lector.bindings["M-\\"] = {
     "read pager continuously",
     function()
         local ok, err = pcall(pager.read)

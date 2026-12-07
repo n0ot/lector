@@ -93,13 +93,17 @@ speech and tone settings to application feedback.
 
 ## User control and security boundary
 
-The first automatic activation speaks “application accessibility enabled”
-when the view is active and focused. Press `M-A` (Alt+Shift+A or
-Option+Shift+A) to mute or resume that session. While muted, Lector uses
-ordinary automatic reading and cursor tracking, remembers the app’s current
-policy, and discards its semantic speech and cues. Resuming applies that
-policy immediately. The key sends nothing to the application. Without an
-activated session, Lector says “application accessibility unavailable.”
+When an application first enables a session in an active, focused view, Lector
+speaks "application accessibility enabled." The user can toggle mute for that
+view at any time (default `M-A`; see [Keys](../guide/keys.md#speech-and-reading)):
+
+- While muted, Lector uses ordinary automatic reading and cursor tracking,
+  keeps tracking the app's policy updates, and discards its semantic speech
+  and cues.
+- Resuming applies the current policy immediately. The toggle sends nothing to
+  the application.
+- Without an activated session, Lector says "application accessibility
+  unavailable."
 
 The token protects against passive control sequences embedded in displayed
 files, logs, or other content. It provides no executable identity. An

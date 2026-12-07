@@ -71,8 +71,9 @@ not wait for its retiring runners.
 
 The optional static Linux targets are `aarch64-unknown-linux-musl` and
 `x86_64-unknown-linux-musl`. CI checks their static PIE linkage and LuaJIT
-unwind compatibility. These are validation builds; binary release packaging
-and publishing are outside this workflow.
+unwind compatibility, and release builds publish static musl archives
+alongside the glibc builds (see
+[Cutting a release](../../CONTRIBUTING.md#cutting-a-release)).
 
 The build also recognizes Alpine's distribution-specific target aliases.
 Other targets fail early with the supported target list.
@@ -242,50 +243,37 @@ Treat an upgrade as one reviewed change. Never bump one input on its own.
 
 ## CI caches
 
-CI keeps Cargo output in `target/cargo`, apart from the verified Ghostty and
-Zig archives. Cache failures never fail a build: every build, link, and test
-command still runs.
+CI keeps Cargo output in `target/cargo`, separate from the verified Ghostty
+and Zig archives. Cache misses never fail a build, and restored native
+artifacts are always re-verified before use.
 
-- **Cargo cache.** Keyed by compiler version, runner OS and architecture,
-  Rust target, profile and features, lockfile, Cargo configuration, and build
-  and linker inputs. A changed lockfile or configuration can never restore an
-  older cache. Alpine uses the pinned rustup compiler in a disposable
-  container, with a separate cache identity. Ordinary workspace source and
-  workflow edits do not invalidate dependency caches. Cargo checks source
-  changes, and the cache action prunes workspace output before saving. When
-  adding a native build helper, include it in `cargo_cache_key.py`'s input
-  boundary. If a workflow changes profiles or feature sets, update its cache
-  lane as well. PRs continue to restore and save their own caches.
-- **Ghostty/Zig cache.** Keyed by runner OS and architecture, target, and the
-  bootstrap inputs: the bootstrap scripts, `build_support/ghostty.rs`, the
-  adapter's `build.rs`, and its ABI probe. Rust source edits never invalidate
-  it, and the bootstrap re-verifies a restored archive's metadata before use.
-- **Docker test cache.** Two parts, both keyed by the exact container image
-  and platform. The Ghostty/Zig part uses the same bootstrap inputs as above.
-  The Cargo part also covers the compiler, lockfile, manifests, build scripts,
-  Docker inputs, and the container runner's helpers, and restores the newest
-  snapshot with matching inputs, so source edits rebuild only workspace
-  crates. When you add a new build helper that these depend on, add it to
-  `BUILD_SCRIPTS` or the Ghostty inputs in `.github/scripts/tmux_cache_key.py`.
+- **Cargo cache.** Keyed by compiler version, runner OS/architecture, Rust
+  target, profile/features, lockfile, Cargo config, and native build inputs
+  (Alpine gets its own cache identity). Workspace source edits do not
+  invalidate dependency caches; the cache action prunes workspace output
+  before saving. If you add a native build helper or change workflow
+  profiles/features, update `.github/scripts/cargo_cache_key.py`.
+- **Ghostty/Zig cache.** Keyed by runner OS/architecture, target, and
+  bootstrap inputs (bootstrap scripts, `build_support/ghostty.rs`, the
+  adapter's `build.rs`, and its ABI probe). Rust source edits never
+  invalidate it.
+- **Docker test cache.** Split into a Ghostty/Zig cache (same inputs as above)
+  and a Cargo snapshot cache keyed by container image, platform, compiler,
+  lockfile, manifests, build scripts, and Docker helpers. If you add a build
+  helper used in Docker tests, register it in
+  `.github/scripts/tmux_cache_key.py`.
 
-The `Cache retention` workflow runs after build workflows, daily, and on
-manual dispatch. It deletes caches scoped to confirmed closed pull requests
-and keeps the two newest Docker compilation snapshots per branch, compatible
-build identity, and cache format. Open PR caches, Cargo dependency caches, and
-Ghostty/Zig caches are preserved. Different build identities still expire under
-GitHub's normal eviction policy. This reduces duplicate storage within the free
-allowance; it does not reserve space for any branch or raise the storage limit.
+The `Cache retention` workflow runs after builds, daily, and on manual
+dispatch. It deletes caches belonging to closed pull requests and keeps the
+two newest Docker compilation snapshots per branch and build identity, while
+preserving open PR, Cargo dependency, and Ghostty/Zig caches. It always runs
+default-branch code.
 
-Inspect the proposed deletions without changing GitHub:
+Preview proposed deletions without changing GitHub:
 
 ```bash
 python3 .github/scripts/cache_retention.py --repo OWNER/REPO
 ```
 
-Add `--apply` to delete only those cache IDs. Closed PR state is checked again
-before deletion. API failures stop cleanup; an already evicted ID is harmless.
-The workflow executes only default-branch code, including when triggered by a
-PR's completed CI. Closed PRs that produce no further build run are handled by
-the daily cleanup.
-
-Restored native artifacts are verified before use.
+Pass `--apply` to delete only those cache IDs (closed PR state is re-checked
+before deletion).

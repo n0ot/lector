@@ -107,7 +107,7 @@ are ignored. They are not failures.
 `initialize`, called exactly once:
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":{"major":2,"minimumMinor":2,"maximumMinor":7},"client":{"name":"lector","version":"0.4.1"},"clientCapabilities":{"speechEvents":true,"progressModes":["marker","utf8ByteOffset"]}}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol":{"major":2,"minimumMinor":2,"maximumMinor":8},"client":{"name":"lector","version":"0.4.1"},"clientCapabilities":{"speechEvents":true,"progressModes":["marker","utf8ByteOffset"]}}}
 ```
 
 The host picks a minor version in the offered range and describes itself:
@@ -247,26 +247,8 @@ capability guarantees a `programStatus` cue at the onset of a spoken
 program status announcement. If this cue cannot play, use the original
 utterance without adding any words.
 
-On macOS, the first directional readback uses the native speech synthesizer
-at the configured volume. Its first word callback starts a separate cue
-player, and Core Audio mixes the two outputs. For a repeated short readback,
-the host can mix the cue into cached speech at the voice's original sample
-rate. On a stereo output, mono speech feeds both channels at the same
-level. Stereo speech keeps its original left and right samples. The host
-reduces this rendered mix only if its samples would exceed full scale.
-Core Audio handles conversion to the device sample rate. On an utterance
-with word-aligned links, macOS starts native speech directly and plays each
-cue at its word callback. A small pool of players allows cue tails to
-overlap. If a callback arrives after its word has passed or all cue players
-are busy, Lector reports the missed link after the readback. Other cue
-combinations use a rendered timeline with validated word positions.
-
-On Windows, the NVDA backend uses Controller Client v2 speech markers to
-trigger cues on the host machine. A worker waits for NVDA's synchronous
-speech call while the host remains available for stop requests. Standalone
-cues use the Windows audio output directly. The controller does not expose
-NVDA's selected audio device, so cue playback follows the Windows default
-audio output.
+For platform notes on Lector's built-in macOS and Windows NVDA hosts, see
+[Sound cues](../guide/speech.md#sound-cues).
 
 ## 6. Data types
 

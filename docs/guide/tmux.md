@@ -43,16 +43,18 @@ accessible version instead:
 | Command prompt (`command-prompt`) | A command prompt with history |
 | Kill confirmations (`confirm-before`) | A prompt naming exactly what will be closed |
 
-A `choose-tree` binding opens sessions with `-s`, windows in the current
-session with `-w`, or panes in the current window by default. tmux evaluates
-`-f` filters and `-F` row text when the picker opens. A session or window is
-included when one of its panes matches the filter. Custom text appears
-alongside the row's name or index. The picker supports literal text, row
-fields such as `session_name`, `window_index`, and `pane_title`, and basic
-comparisons, conditionals, and text truncation. Lector explains when a
-binding uses an unsupported expression, target pane, or command template.
-Custom window and pane choosers require a single link per window within
-the listed scope.
+`choose-tree` options work as expected:
+
+- `-s` lists sessions, `-w` lists windows in the current session, and no flag
+  lists panes in the current window.
+- `-f` filters and `-F` row formats are evaluated by tmux when the picker
+  opens. A session or window is included if any of its panes match, and custom
+  format text appears alongside the row's name or index.
+- Custom formats support literal text, row fields (such as `session_name`,
+  `window_index`, and `pane_title`), comparisons, conditionals, and text
+  truncation. Custom window and pane choosers require each listed window to
+  have a single link in scope. Lector tells you if a binding uses an
+  unsupported expression, target pane, or command template.
 
 In the lists, type to filter, press Up and Down to move, `Enter` to select,
 and `Escape` to cancel. The standard window list (prefix then `w`) describes
@@ -73,7 +75,7 @@ Press `M-w` to hear the reported app name followed by the full pane title. If
 the title already contains the app name (ignoring case), Lector reads the title
 once. When there is no app name, Lector starts with the position, such as
 "3: ~" in an unsplit window or "3.1: ~" in a split window. An empty title
-is omitted. Press `M-W` (Meta-Shift-w) to always hear the session and position,
+is omitted. Press `M-W` to always hear the session and position,
 such as "tmux, dev, 3: ~". Both keys add "(working)"
 or "(blocked)" when the pane's program reports that status. When Review or a
 chooser is visible, both keys say its name.
@@ -101,7 +103,7 @@ lector.o.tmux_bells = "audible"
 
 ## Pending panes
 
-Press `M-P` (Meta-Shift-p) to find panes that need attention, have finished,
+Press `M-P` to find panes that need attention, have finished,
 or rang a bell. Lector lists them in that order across reachable tmux
 connections, including nested connections, and reads the first row aloud.
 Each pane appears once. When an app reports details, Lector includes its name,
