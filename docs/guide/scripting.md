@@ -150,8 +150,8 @@ A key binding can read the screen, send keys to the application, and wait for
 it to respond. This is how you build things like "read this whole document
 aloud, turning pages as you go".
 
-[`examples/lua-config`](../../examples/lua-config) does exactly that: it
-rebinds `M-P` to read through a pager continuously. Try it with
+[`examples/lua-config`](../../examples/lua-config) does exactly that: it binds
+`M-\` to read through a pager continuously. Try it with
 `lector --config examples/lua-config/init.lua`.
 
 Automation functions look like they block, but they do not freeze Lector.
