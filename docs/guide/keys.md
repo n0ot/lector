@@ -34,24 +34,21 @@ Two things help when you forget a key:
 | `M-W` | Say the full location and any working or blocked status |
 | `F12` | Say time |
 
-Some terminal apps provide their own spoken feedback. Lector announces when
-an app first enables that feature in a terminal view. Press `M-A` to turn it
-off and return to ordinary automatic reading and cursor tracking in that view.
-Press it again to resume the app’s current reading policy. Without an active
-application session, Lector says “application accessibility unavailable.”
-[Application accessibility protocol](../protocols/application-accessibility.md)
-
-Press `M-B` (Alt+Shift+B, or Option+Shift+B on Mac) to hear the current pane’s latest
-terminal progress report (OSC 9;4), even with auto-read off. Lector says the
-percentage, “Working” for indeterminate progress, or the reported pause or error.
-If the app has cleared its report or only draws a progress bar as text, Lector
-says “No progress reported.” To rebind this action, use `lector.say_progress`.
-
-`M-w` and `M-W` say the overlay's name when Review, a chooser, or another overlay
-is visible. In a plain terminal, the detailed form starts with "terminal".
-An untitled terminal is called "terminal" in both forms. To customize the
-bindings, use `say_location` for the brief form and `say_overlay` for the
-detailed form.
+- **Application accessibility (`M-A`).** Some terminal apps provide their own
+  spoken feedback using the
+  [application accessibility protocol](../protocols/application-accessibility.md).
+  Lector announces when an app enables it. Press `M-A` to mute the app's
+  policy and fall back to ordinary reading in that view, or press it again to
+  resume. Without an active session, Lector says "application accessibility
+  unavailable."
+- **Progress (`M-B`).** Reads the current pane's latest OSC 9;4 progress
+  report even with auto-read off: a percentage, "Working", or a pause/error
+  state, or "No progress reported" if none is active. Action name:
+  `lector.say_progress`.
+- **Location (`M-w`, `M-W`).** When Review, a chooser, or another overlay is
+  open, both keys say its name. In a plain terminal, the detailed form starts
+  with "terminal", and an untitled terminal is called "terminal" in both
+  forms. Action names: `say_location` (brief) and `say_overlay` (detailed).
 
 Typing also pauses speech. Pausing keeps whatever was waiting to be spoken, so
 `M-x` picks up where it left off.
@@ -81,7 +78,7 @@ To read output that has scrolled off the screen, open [Review](review.md) with
 `M-r`.
 
 `M-K` also works in Review. It spells the word using the same phonetic alphabet
-as `M-<`, says “cap” for uppercase letters, and names digits and punctuation
+as `M-<`, says "cap" for uppercase letters, and names digits and punctuation
 at every symbol level. To rebind it, use `lector.review_word_read_phonetic`.
 
 ## Clipboard
@@ -107,6 +104,7 @@ See [Clipboard](clipboard.md) for registers and history.
 | `M-R` | Reload your [configuration](configuration.md) |
 | `M-L` | Open the [Lua REPL](scripting.md#lua-repl) |
 | `M-C` | Open the [tmux connection manager](tmux.md#managing-connections) |
+| `M-P` | Open [pending tmux panes](tmux.md#pending-panes) |
 
 `M-n` is useful when an application needs a key that Lector normally handles.
 `M-PageUp`, `M-PageDown`, `M-Up`, and `M-Down` always pass through to the

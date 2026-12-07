@@ -117,6 +117,11 @@ visible. The physical cursor sits on the selected row.
 The command prompt keeps 100 history entries per connection. Pasted control
 characters are shown as visible symbols.
 
+The pending-panes chooser (`M-P`) tracks selection by connection and pane
+lifetime. Visiting a pane requires both a successful targeted tmux command and
+an observed matching location; pending reasons clear once that destination is
+presented as the active pane.
+
 Connection-local controls ring the bell when no ready tmux connection is
 visible.
 

@@ -72,7 +72,11 @@ Anything that might block runs on a bounded worker thread.
   `gx`, waits for it, and reaps it. A second request while one is running
   reports "busy". Shutdown does not wait for or kill a browser.
 - **Diagnostics.** Log records go into a byte-bounded queue. The event loop
-  never does file or stderr I/O itself.
+  never does file or stderr I/O itself. `--log-file` truncates an existing
+  regular file at startup and again when it exceeds 16 MiB, without following
+  a symlink in the final path component (parent symlinks are allowed), so
+  replacing or unlinking the path cannot redirect writes. Newly created log
+  files get mode `0600` on Unix; existing permissions are left unchanged.
 
 ## Startup order
 

@@ -57,8 +57,8 @@ The default provider, `"native"`, works on macOS, Windows, Wayland, and X11.
 ## Applications and the clipboard
 
 When the foreground terminal application copies text using OSC 52, Lector
-selects the new entry in its clipboard history and says “application clipboard
-updated.” During repeated writes, Lector limits how often it speaks and keeps
+selects the new entry in its clipboard history and says "application clipboard
+updated." During repeated writes, Lector limits how often it speaks and keeps
 selecting the latest entry. OSC 52 writes from applications update only
 Lector's history. By default, an application that asks to read the clipboard
 gets an empty answer.

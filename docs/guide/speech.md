@@ -1,36 +1,8 @@
 # Speech
 
 Lector speaks through your system's text-to-speech out of the box. This page
-covers how to control speech, tune the voice, and use a different speech
-server.
-
-## Sound cues
-
-Lector plays short cues at review cursor boundaries and when inspecting a
-blank character or blank line. With spoken feedback, Lector says “blank” in both cases.
-Direction cues play over the spoken readback when the command
-also reads text. At the top or bottom of a blank line, or the left or right edge on a blank
-character, a compatible host plays the boundary and blank cues together. Lector identifies an OSC 8
-hyperlink when review navigation enters it from either direction. Moving through
-characters, words, or a soft wrap within that link continues reading its text.
-Stepping out of a link by character or word plays a lower version of the link sound,
-or says “out of link” with spoken feedback. Whole-line reads announce link
-entries only. Explicitly reading linked text also identifies the link.
-Set `lector.o.tones = false` to use
-spoken labels for boundaries, blanks, and links. Reading `lector.o.tones` returns
-true only when tones are enabled and the active speech host supports them.
-
-The bundled speech host plays cues through AVFoundation on macOS 13 or later.
-On Windows, use NVDA 2024.1 or later with a version 2 or newer NVDA Controller
-Client DLL matching the architecture of `lector-tts.exe`. Put the DLL beside
-the executable and start NVDA before launching the host. Older controllers
-use spoken labels. If a link starts partway through a word, the NVDA backend
-finishes that word and says “link” to preserve its pronunciation.
-
-When you connect remotely, the cues play on the machine running the speech
-host. The NVDA backend plays cues through the Windows default
-audio output. If you selected another output device in NVDA, choose that same
-device as the Windows default to hear speech and cues together.
+covers how to control speech, tune the voice, configure sound cues and status
+announcements, and use a different speech server.
 
 ## Controlling speech
 
@@ -47,7 +19,7 @@ device as the Windows default to hear speech and cues together.
 ## Rate, pitch, volume, and voice
 
 Press `M--` to slow speech down or `M-=` to speed it up. Each press changes
-the rate by five percentage points within 0–100 and speaks the resulting
+the rate by five percentage points within 0-100 and speaks the resulting
 percentage at that speed. The change applies to the current session. To
 rebind these commands, use `lector.decrease_speech_rate` and
 `lector.increase_speech_rate` in [your key bindings](scripting.md#key-bindings).
@@ -96,6 +68,70 @@ Lector leaves a short silence between paragraphs:
 ```lua
 lector.o.speech.paragraph_pause_ms = 100  -- the default; 0 means no pause
 ```
+
+## Sound cues
+
+Lector can play short audio cues alongside speech instead of saying extra
+labels:
+
+- **Boundaries and blanks.** Moving to a screen edge or onto a blank line or
+  character plays a cue. When a move hits both an edge and a blank, a
+  compatible host plays both cues together. Direction cues overlay spoken
+  readback when the command also reads text.
+- **Links.** Entering an OSC 8 hyperlink during review navigation plays a link
+  cue (or announces the link). Moving inside the same link continues reading
+  its text, including across soft wraps. Stepping out by character or word
+  plays a lower cue (or says "out of link"). Whole-line reads announce link
+  entries only; explicitly reading linked text also identifies the link.
+- **Program status.** Status announcements (below) play a short cue alongside
+  the message.
+
+Set `lector.o.tones = false` to use spoken labels ("blank", "out of link")
+instead of tones. Reading `lector.o.tones` returns `true` only when tones are
+enabled and the active speech host supports them.
+
+Platform requirements for the bundled speech host:
+
+- **macOS:** macOS 13 or later (AVFoundation).
+- **Windows (NVDA):** NVDA 2024.1 or later with a version 2 or newer NVDA
+  Controller Client DLL matching `lector-tts.exe`'s architecture. Place the
+  DLL beside the executable and start NVDA before launching the host. Older
+  controllers fall back to spoken labels. If a link starts partway through a
+  word, NVDA finishes the word before saying "link" to preserve pronunciation.
+
+On remote setups, cues play on the machine running the speech host. The NVDA
+backend plays cues through the Windows default audio device; if NVDA uses a
+different output device, set the same device as the Windows default to hear
+speech and cues together.
+
+## Program status
+
+Lector can announce when a program needs attention or finishes:
+
+- **App status (OSC 7501).** Apps that report status with OSC 7501 trigger
+  short messages such as "Codex needs attention" and "Codex is done."
+- **Shell prompt ready (OSC 133).** In shells that mark editable input (`B`),
+  command execution (`C`), and completion (`D`), Lector says "ready" when a
+  nonblank command finishes and the next prompt is ready. Initial prompts,
+  redraws, and pressing Enter on an empty line stay quiet.
+
+When these announcements play:
+
+- **Unfocused terminal:** plays whether automatic reading is on or off.
+- **Focused terminal, current pane:** plays only when automatic reading is
+  off.
+- **Background tmux panes:** plays either way in a supported tmux session.
+
+To silence both the announcement and its tone:
+
+```lua
+lector.o.program_status_announcements = false
+```
+
+When Lector is already reading, a compatible speech host plays the status tone
+immediately and queues the words; when idle, it plays them together. Set
+`lector.o.tones = false` for speech alone. Hosts without status cue support
+still speak the announcement.
 
 ## Choosing a speech engine
 
@@ -175,26 +211,3 @@ Any program that speaks the
 ## If speech stops working
 
 See [Troubleshooting](troubleshooting.md#nothing-is-spoken).
-
-
-## Program status
-
-Apps that report their status using OSC 7501 can announce when they need
-attention or finish. Lector uses short messages such as “Codex needs attention”
-and “Codex is done.” When the terminal is unfocused, these announcements play with
-auto-read on or off. While the terminal has focus, the current pane announces
-these updates only with auto-read off. Background panes in a supported tmux
-session can announce them either way.
-
-With OSC 133 shell integration, Lector also says “ready” when a nonblank
-command finishes and the shell marks the next prompt ready for input. This
-uses the same focus rules and tone as program status. An initial prompt,
-a redraw, or pressing Enter on an empty line stays quiet. Shells must mark
-editable input (B), command execution (C), and completion (D) for this cue.
-
-Set `lector.o.program_status_announcements = false` to silence both the
-announcement and its tone. The tone plays through a compatible speech host.
-If Lector is already reading, a compatible host plays the tone immediately and
-Lector queues the words. When idle, Lector speaks the announcement with its tone.
-Set `lector.o.tones = false` for speech alone. Hosts without program status
-cue support still speak the same announcement.

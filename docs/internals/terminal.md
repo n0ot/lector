@@ -19,7 +19,7 @@ Lector gives the child a private `xterm-256color` entry that advertises these fo
 | Capability | What an application can do |
 | --- | --- |
 | `Sync` | Group output into synchronized updates (DEC mode 2026). |
-| `Spb` | Report progress with OSC 9;4 for Lector’s `M-B` command. |
+| `Spb` | Report progress with OSC 9;4 for Lector's `M-B` command. |
 | `Hls` | Open and close OSC 8 hyperlinks, optionally with a link ID. |
 | `Tc` | Use 24-bit foreground and background colors alongside the indexed palette. |
 

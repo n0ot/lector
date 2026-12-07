@@ -76,12 +76,12 @@ Options live under `lector.o`.
 | --- | --- | --- |
 | `auto_read` | `true` | Speak new output as it appears. |
 | `program_status_announcements` | `true` | Speak [program status updates](speech.md#program-status) and play their tone when enabled. |
-| `symbol_level` | | How much punctuation to speak: `"none"`, `"some"`, `"most"`, `"all"`, or `"character"`. |
+| `symbol_level` | `"some"` | How much punctuation to speak: `"none"`, `"some"`, `"most"`, `"all"`, or `"character"`. |
 | `report_indentation` | `true` | Announce changes in indentation. |
 | `tones` | `true` | Play cues for review cursor boundaries, blank lines and characters, OSC 8 links, and program status announcements. Reads as `false` while the active host lacks cue support. |
 | `suppress_key_echo` | `false` | Do not speak output that just echoes what you typed. |
-| `stop_speech_on_focus_loss` | | Stop speaking when the terminal loses focus. |
-| `time_format` | `"%-I:%M %p"` | Jiff `strftime` format used by **say time**. Use `"%H:%M"` for 24-hour time. Empty formats, invalid directives, and formats that produce control characters are rejected. |
+| `stop_speech_on_focus_loss` | `true` | Stop speaking when the terminal loses focus. |
+| `time_format` | `"%-I:%M %p"` | `strftime` format used by **say time**. Use `"%H:%M"` for 24-hour time. Empty formats, invalid directives, and formats that produce control characters are rejected. |
 | `tmux_bells` | `"audible"` | How [tmux bells](tmux.md#bells) are reported: `"audible"`, `"spoken"`, or `"off"`. |
 | `legacy_escape_timeout_ms` | `30` | See [Troubleshooting](troubleshooting.md#alt-keys-are-not-recognized). |
 

@@ -44,8 +44,9 @@ lector.o.legacy_escape_timeout_ms = 30  -- the default
 
 ## Speech is too fast or too slow
 
-Set `lector.o.speech.rate` between 0 and 100. See
-[Speech](speech.md#rate-pitch-volume-and-voice).
+Press `M--` to slow speech down or `M-=` to speed it up for the current
+session. To make it permanent, set `lector.o.speech.rate` between 0 and 100 in
+your configuration. See [Speech](speech.md#rate-pitch-volume-and-voice).
 
 ## Lector reads too much
 
@@ -99,9 +100,5 @@ problem with nothing sensitive on screen, and look through the files before
 sharing them.
 
 For a lighter record, `lector --log-file PATH` writes Lector's own diagnostic
-log. Lector truncates an existing regular file when it starts, then truncates
-the same open file after the log grows past 16 MiB. It does not follow a
-symbolic link in the final path component, so replacing or unlinking that path
-while Lector runs cannot redirect later writes or rotation. Symbolic links in
-parent directories are supported. Newly created log files have mode `0600` on
-Unix; permissions on an existing file are left unchanged.
+log. Lector creates new log files with private permissions (`0600` on Unix)
+and caps the file at 16 MiB.

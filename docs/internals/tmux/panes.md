@@ -158,3 +158,17 @@ The rules, as seen by the user, are in the
 
 The source of the last bell is remembered by ID and label, and forgotten if
 its connection or pane disappears.
+
+## Program status
+
+Lector observes OSC 7501 status records in live pane output. On attach and
+resynchronization, tmux capture metadata can also supply the state, name, and
+message (category comes only from live reports).
+
+- During bootstrap, Lector reconciles earlier live reports with the capture
+  sample, then replays later reports in stream order. A blank sample leaves
+  explicit live observations intact.
+- Recovered status is silent, and an unchanged report stays acknowledged for
+  the rest of that pane's lifetime.
+- Capture recovery also restores unfinished terminal sequences, including an
+  OSC split across the capture boundary.

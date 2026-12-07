@@ -3,15 +3,16 @@
 This crate contains two things:
 
 - a cross-platform text-to-speech library, available in Rust as `tts`; and
-- `lector-tts`, a small speech server that [Lector](../../README.md) talks to
-  over standard input and output.
+- `lector-tts`, a small speech server that
+  [Lector](https://github.com/n0ot/lector) talks to over standard input and
+  output.
 
 ## The speech server
 
 You only need `lector-tts` when speech runs on a different machine from
 Lector. Lector itself includes the same server as `lector tts`.
 
-Install the standalone server from crates.io.
+Install the standalone server from crates.io:
 
 ```shell
 cargo install --locked lector-tts
@@ -26,11 +27,12 @@ lector-tts --backend av-foundation --voice VOICE_ID
 ```
 
 Without a listing option, the server speaks the
-[speech-host protocol](../../docs/protocols/speech-host.md) on stdin and
-stdout. `--backend auto`, the default, picks the first available engine.
+[speech-host protocol](https://github.com/n0ot/lector/blob/master/docs/protocols/speech-host.md)
+on stdin and stdout. `--backend auto`, the default, picks the first available
+engine.
 
 To connect Lector to it, including over SSH, see the
-[speech guide](../../docs/guide/speech.md#speech-from-another-machine).
+[speech guide](https://github.com/n0ot/lector/blob/master/docs/guide/speech.md#speech-from-another-machine).
 
 ### NVDA
 
@@ -39,13 +41,14 @@ may start or stop while the server keeps running. Anything spoken while NVDA
 is absent is dropped, not saved for later. NVDA manages its own voice and
 rate, so the server does not offer controls for them.
 
-The underlying library is based on
-[`tts-rs`](https://github.com/ndarilek/tts-rs); exact provenance is recorded in
-[`UPSTREAM.md`](UPSTREAM.md).
+## Rust library (`tts`)
 
-## Library backends
+The underlying library is vendored from
+[`tts-rs`](https://github.com/ndarilek/tts-rs) (exact provenance is recorded
+in [`UPSTREAM.md`](https://github.com/n0ot/lector/blob/master/crates/lector-tts/UPSTREAM.md)).
+The notes below describe the library's platform backends.
 
-This library provides a high-level Text-To-Speech (TTS) interface supporting various backends. Currently supported backends are:
+### Supported backends
 
 * Windows
   * NVDA via the [NVDA Controller Client](https://github.com/nvaccess/nvda/tree/master/extras/controllerClient) (requires shipping `nvdaControllerClient.dll` with your application)
@@ -56,7 +59,7 @@ This library provides a high-level Text-To-Speech (TTS) interface supporting var
 * Android
 * WebAssembly
 
-## Android
+### Android
 
 Plug-and-play like the other platforms — no Java sources, Gradle plugin, or manifest entries in your
 app — given two things:
