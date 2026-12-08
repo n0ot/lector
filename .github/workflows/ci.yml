@@ -504,6 +504,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -515,11 +517,22 @@ jobs:
           pattern: lector-*
           path: dist
           merge-multiple: true
+      - name: Prepare release checksums and attestation subjects
+        env:
+          BASE_SHA: ${{ github.event.before }}
+        run: >-
+          python3 .github/scripts/publish_release.py prepare
+          dist "${{ runner.temp }}/attestation-subjects.sha256"
+      - name: Attest build provenance
+        # actions/attest v4.2.2
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: ${{ runner.temp }}/attestation-subjects.sha256
       - name: Publish GitHub release
         env:
           BASE_SHA: ${{ github.event.before }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/publish_release.py
+        run: python3 .github/scripts/publish_release.py publish dist
 
   publish-homebrew:
     name: Update Homebrew tap

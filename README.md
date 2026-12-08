@@ -34,6 +34,15 @@ verify it against the release's `SHA256SUMS` file, then extract it and put
 Silicon) or `x86_64` for Intel and AMD. On Linux, choose `gnu` for a
 compatible glibc system or `musl` for a statically linked build.
 
+With the [GitHub CLI](https://cli.github.com), you can verify the build
+provenance of a downloaded archive or an installed `lector` binary (including
+Homebrew installs):
+
+```sh
+gh attestation verify lector-<target>.tar.gz --repo n0ot/lector
+gh attestation verify "$(command -v lector)" --repo n0ot/lector
+```
+
 To build from source, you need:
 
 - [Rust](https://rustup.rs) 1.100 or newer, using rustup or Alpine's `rust` and `cargo` packages
