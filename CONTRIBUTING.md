@@ -181,10 +181,11 @@ branch protection in step, so that every required job stays enforced.
 
 ## Cutting a release
 
-Merge a version-bump PR into `master`. After CI passes, Actions creates
-the `v<version>` tag and publishes the GitHub release with macOS and Linux
-archives and `SHA256SUMS`. The downstream jobs update the Homebrew tap and
-publish to crates.io with Cargo's standard publish verification.
+Merge a version-bump PR into `master`. After CI passes, Actions generates
+build provenance attestations for the release archives, extracted `lector`
+executables, and `SHA256SUMS`, creates the `v<version>` tag, and publishes the
+GitHub release. The downstream jobs update the Homebrew tap and publish to
+crates.io with Cargo's standard publish verification.
 
 1. Use the same new version in the `lector`, `lector-ghostty`, and
    `lector-tts` manifests. Choose a version newer than the published

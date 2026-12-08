@@ -1,11 +1,34 @@
 import hashlib
+from io import BytesIO
 from pathlib import Path
 import subprocess
+import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from publish_release import TARGETS, publish, release_assets, release_tag
+from publish_release import (
+    TARGETS,
+    archive_binary_digest,
+    main,
+    publish,
+    release_assets,
+    release_tag,
+    write_attestation_subjects,
+)
+
+
+def write_tarball(path, members):
+    with tarfile.open(path, "w:gz") as archive:
+        for name, content in members:
+            info = tarfile.TarInfo(name)
+            if isinstance(content, bytes):
+                info.size = len(content)
+                archive.addfile(info, BytesIO(content))
+            else:
+                info.type = tarfile.SYMTYPE
+                info.linkname = content
+                archive.addfile(info)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -69,3 +92,56 @@ class ReleaseTests(unittest.TestCase):
                 ["gh", "release", "edit", "build-abcd", "--draft=false", "--latest=false"],
             ],
         )
+
+    def test_attestation_subjects_include_archives_executables_and_checksums(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "dist"
+            directory.mkdir()
+            binaries = {}
+            for target in TARGETS:
+                binary = f"binary-{target}".encode()
+                binaries[target] = binary
+                write_tarball(
+                    directory / f"lector-{target}.tar.gz",
+                    [("lector", binary), ("LICENSE", b"MIT\n")],
+                )
+            subjects_path = Path(tmp) / "subjects" / "attestation.sha256"
+            write_attestation_subjects(directory, subjects_path)
+            expected = []
+            for target in TARGETS:
+                archive_name = f"lector-{target}.tar.gz"
+                archive_digest = hashlib.sha256((directory / archive_name).read_bytes()).hexdigest()
+                binary_digest = hashlib.sha256(binaries[target]).hexdigest()
+                expected.append(f"{archive_digest}  {archive_name}")
+                expected.append(f"{binary_digest}  lector-{target}/lector")
+            checksums_digest = hashlib.sha256((directory / "SHA256SUMS").read_bytes()).hexdigest()
+            expected.append(f"{checksums_digest}  SHA256SUMS")
+            self.assertEqual(subjects_path.read_text().splitlines(), expected)
+
+    def test_archive_binary_digest_requires_single_regular_lector_file(self):
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.tar.gz"
+            write_tarball(missing, [("LICENSE", b"MIT\n")])
+            with self.assertRaisesRegex(SystemExit, "single regular lector executable"):
+                archive_binary_digest(missing)
+
+            symlink = Path(tmp) / "symlink.tar.gz"
+            write_tarball(symlink, [("lector", "/bin/sh")])
+            with self.assertRaisesRegex(SystemExit, "single regular lector executable"):
+                archive_binary_digest(symlink)
+
+            duplicate = Path(tmp) / "duplicate.tar.gz"
+            write_tarball(duplicate, [("lector", b"a"), ("./lector", b"b")])
+            with self.assertRaisesRegex(SystemExit, "single regular lector executable"):
+                archive_binary_digest(duplicate)
+
+    @patch("publish_release.write_attestation_subjects")
+    @patch("publish_release.tag_commit", return_value="other")
+    @patch("publish_release.version_at", side_effect=["0.5.2", "0.5.3"])
+    def test_prepare_stops_before_writing_subjects_when_tag_conflicts(
+        self, _version_at, _tag_commit, write_subjects,
+    ):
+        with patch.dict("os.environ", {"GITHUB_SHA": "abcd", "BASE_SHA": "base"}):
+            with self.assertRaisesRegex(SystemExit, "already points"):
+                main(["prepare", "dist", "subjects.sha256"])
+        write_subjects.assert_not_called()
