@@ -3204,6 +3204,104 @@ fn paste_confirmation_supports_configured_review_and_fresh_confirmation() {
 }
 
 #[test]
+fn paste_review_uses_normal_bindings_and_preserves_the_covered_table_session() {
+    let (mut app, mut sr, recorder, clock) = make_app();
+    let config_dir = tempfile::tempdir().unwrap();
+    let config = config_dir.path().join("init.lua");
+    fs::write(
+        &config,
+        r#"
+            lector.bindings["M-z"] = "lector.toggle_table_mode"
+            lector.bindings["M-j"] = "lector.open_review"
+        "#,
+    )
+    .unwrap();
+    lua::setup(config, true, &mut sr, |_| Ok(())).unwrap();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.handle_pty(
+        &mut sr,
+        b"| Name | Count |\r\n| ---- | ----- |\r\n| Alpha | 1 |\r\n| Beta | 2 |\x1b[H",
+        &mut term_out,
+    )
+    .unwrap();
+    clock.advance_ms(u128::from(DIFF_DELAY) + 1);
+    app.maybe_finalize_changes(&mut sr).unwrap();
+    app.handle_stdin(&mut sr, b"\x1bz", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| text == "table mode on")
+    );
+
+    let table_mode = sr.input_mode();
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    recorder.inner.borrow_mut().speaks.clear();
+    app.handle_stdin(&mut sr, b"\x1by\x1bi\x1bj", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| { text == "Pasted text may execute commands." })
+    );
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| text == "Review")
+    );
+
+    recorder.inner.borrow_mut().speaks.clear();
+    app.handle_stdin(&mut sr, b"jj\x1bi/\x1b[27u", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| { text.contains("Press Enter to confirm or Escape to cancel.") })
+    );
+    app.handle_stdin(&mut sr, b"q\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(pty_out.is_empty());
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"a\nb");
+    assert!(!app.has_overlay());
+    assert_eq!(sr.input_mode(), table_mode);
+
+    recorder.inner.borrow_mut().speaks.clear();
+    app.handle_stdin(&mut sr, b"\x1b[27u", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"a\nb");
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| text == "table mode off")
+    );
+}
+
+#[test]
 fn paste_review_preserves_focus_change_in_the_closing_read() {
     let (mut app, mut sr, _recorder, _clock) = make_app();
     let mut pty_out = Vec::new();

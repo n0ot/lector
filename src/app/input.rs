@@ -1,6 +1,6 @@
 use super::protocol::{FOCUS_IN_EVENT, FOCUS_OUT_EVENT, timed_out_event};
 use super::*;
-use crate::{terminal_input::is_kitty_key_encoding, views::ViewController};
+use crate::{keymap::InputMode, terminal_input::is_kitty_key_encoding, views::ViewController};
 
 struct KeyPressContext<'a> {
     key: &'a KeyInput,
@@ -335,7 +335,7 @@ impl App {
 
         let mut binding_buf = [0u8; 64];
         let binding_name = format_key_event_binding_name(key_event, &mut binding_buf);
-        let resolved = self.resolve_key_binding(sr, binding_name);
+        let resolved = self.resolve_key_binding(sr, sr.input_mode(), binding_name);
         let (is_speech_control_command, preempts_tmux_prefix) = match &resolved {
             Some(ResolvedKeyBinding::Builtin {
                 is_speech_control,
@@ -382,7 +382,9 @@ impl App {
             );
         let mut binding_buf = [0u8; 64];
         let binding_name = format_key_event_binding_name(event, &mut binding_buf);
-        match self.resolve_key_binding(sr, binding_name) {
+        // The covered view keeps its table session while the popup and
+        // Review use the normal overlay bindings.
+        match self.resolve_key_binding(sr, InputMode::Normal, binding_name) {
             Some(ResolvedKeyBinding::Builtin {
                 action,
                 is_speech_control,
@@ -486,10 +488,11 @@ impl App {
     fn resolve_key_binding(
         &self,
         sr: &ScreenReader,
+        mode: InputMode,
         binding_name: Option<&str>,
     ) -> Option<ResolvedKeyBinding> {
-        let binding = binding_name
-            .and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))?;
+        let binding =
+            binding_name.and_then(|name| sr.key_bindings().binding_for_mode(mode, name))?;
         match binding {
             Binding::Builtin(action) => {
                 let action = *action;
