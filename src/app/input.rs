@@ -1,6 +1,6 @@
 use super::protocol::{FOCUS_IN_EVENT, FOCUS_OUT_EVENT, timed_out_event};
 use super::*;
-use crate::{terminal_input::is_kitty_key_encoding, views::ViewController};
+use crate::{keymap::InputMode, terminal_input::is_kitty_key_encoding, views::ViewController};
 
 struct KeyPressContext<'a> {
     key: &'a KeyInput,
@@ -57,14 +57,14 @@ impl App {
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<InputScope> {
-        let prior_confirmation = self.active_paste_confirmation();
-        let mut scope = prior_confirmation.map_or(InputScope::Normal, InputScope::Confirmation);
+        let initial_scope = self.paste_input_scope();
+        let mut scope = initial_scope;
         let mut cached_now_ms = None;
         let mut pushed_pending_byte = false;
         for (offset, &byte) in input.iter().enumerate() {
-            // A confirmation requires a new input dispatch. Parse buffered
-            // typeahead only to find releases owed to an application.
-            if self.active_paste_confirmation() != prior_confirmation {
+            // Every transition into, out of, or within a paste modal
+            // requires a new input read before dispatching any more presses.
+            if self.paste_input_scope() != initial_scope {
                 scope = InputScope::ReleasesOnly;
             }
             let incoming_scope = if offset < carried_prefix_len {
@@ -116,7 +116,7 @@ impl App {
             self.input
                 .refresh_pending_input_timestamp(self.clock.now_ms());
         }
-        if self.active_paste_confirmation() != prior_confirmation {
+        if self.paste_input_scope() != initial_scope {
             scope = InputScope::ReleasesOnly;
         }
         Ok(scope)
@@ -130,7 +130,7 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<bool> {
         let mut dispatched = false;
-        let prior_confirmation = self.active_paste_confirmation();
+        let initial_scope = self.paste_input_scope();
         loop {
             match self.input.next_pending_step() {
                 PendingInputStep::NeedMoreBytes => return Ok(dispatched),
@@ -141,9 +141,15 @@ impl App {
                     } else {
                         "recognized focus-out sequence"
                     });
-                    if scope != InputScope::ReleasesOnly {
-                        self.handle_focus_event(sr, focused, pty_out, term_out)?;
-                    }
+                    // Focus notifications still update Lector's focus when
+                    // they follow a modal transition in the same read.
+                    self.handle_focus_event(
+                        sr,
+                        focused,
+                        scope == InputScope::Normal,
+                        pty_out,
+                        term_out,
+                    )?;
                 }
                 PendingInputStep::Event {
                     event,
@@ -162,7 +168,7 @@ impl App {
                     }
                 }
             }
-            if self.active_paste_confirmation() != prior_confirmation {
+            if self.paste_input_scope() != initial_scope {
                 scope = self.input.input_scope(InputScope::ReleasesOnly);
             }
         }
@@ -172,6 +178,7 @@ impl App {
         &mut self,
         sr: &mut ScreenReader,
         focused: bool,
+        allow_application_input: bool,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
@@ -180,12 +187,13 @@ impl App {
         sr.clear_pending_visual_focus_input();
         sr.clear_pending_forwarded_text();
         let was_focused = sr.terminal_focused();
-        let forward_to_app = self
-            .view_stack
-            .active_mut()
-            .model()
-            .live_screen()
-            .focus_reporting();
+        let forward_to_app = allow_application_input
+            && self
+                .view_stack
+                .active_mut()
+                .model()
+                .live_screen()
+                .focus_reporting();
         if self.log_enabled {
             self.log_event(&format!(
                 "focus event: {} (forward_to_app={})",
@@ -217,9 +225,7 @@ impl App {
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        let scope = self
-            .active_paste_confirmation()
-            .map_or(InputScope::Normal, InputScope::Confirmation);
+        let scope = self.paste_input_scope();
         let scope = self.input.input_scope(scope);
         let Some(raw) = self.input.take_timed_out_pending_input(self.clock.now_ms()) else {
             return Ok(());
@@ -286,11 +292,17 @@ impl App {
             key_id,
         };
         if scope != InputScope::Normal && !key.is_release() {
-            self.input.consume_modal_key(key_id, key_event.kind);
-            if matches!(scope, InputScope::Confirmation(_)) {
-                self.handle_paste_confirmation_key(sr, key_event, pty_out, term_out)?;
-            }
-            return Ok(());
+            let owner = self.input.modal_key_scope(key_id, key_event.kind, scope);
+            let result = if let InputScope::PasteModal { popup, active } = scope
+                && scope == owner
+                && (popup != active || key_event.kind == KeyEventKind::Press)
+            {
+                self.handle_paste_modal_key(sr, ctx, popup == active, pty_out, term_out)
+            } else {
+                Ok(())
+            };
+            self.input.consume_modal_key(key_id, key_event.kind, owner);
+            return result;
         }
         if self.input.suppress_modal_repeat(key_id, key_event.kind) {
             return Ok(());
@@ -323,7 +335,7 @@ impl App {
 
         let mut binding_buf = [0u8; 64];
         let binding_name = format_key_event_binding_name(key_event, &mut binding_buf);
-        let resolved = self.resolve_key_binding(sr, binding_name);
+        let resolved = self.resolve_key_binding(sr, sr.input_mode(), binding_name);
         let (is_speech_control_command, preempts_tmux_prefix) = match &resolved {
             Some(ResolvedKeyBinding::Builtin {
                 is_speech_control,
@@ -346,6 +358,70 @@ impl App {
         }
 
         self.execute_resolved_binding(sr, ctx, binding_name, resolved, pty_out, term_out)
+    }
+
+    fn handle_paste_modal_key(
+        &mut self,
+        sr: &mut ScreenReader,
+        ctx: KeyPressContext<'_>,
+        at_confirmation: bool,
+        pty_out: &mut dyn Write,
+        term_out: &mut dyn Write,
+    ) -> Result<()> {
+        let event = ctx.key.event();
+        if at_confirmation
+            && event.modifiers.is_empty()
+            && matches!(event.code, KeyCode::Enter | KeyCode::Esc)
+        {
+            return self.handle_paste_confirmation_key(sr, event, pty_out, term_out);
+        }
+        let in_review = !at_confirmation
+            && matches!(
+                self.view_stack.active_mut().kind(),
+                views::ViewKind::Review | views::ViewKind::TableSetup
+            );
+        let mut binding_buf = [0u8; 64];
+        let binding_name = format_key_event_binding_name(event, &mut binding_buf);
+        // The covered view keeps its table session while the popup and
+        // Review use the normal overlay bindings.
+        match self.resolve_key_binding(sr, InputMode::Normal, binding_name) {
+            Some(ResolvedKeyBinding::Builtin {
+                action,
+                is_speech_control,
+                ..
+            }) if action.is_review_cursor_action()
+                || matches!(
+                    action,
+                    commands::Action::OpenReview | commands::Action::ToggleHelp
+                )
+                || (in_review
+                    && matches!(
+                        action,
+                        commands::Action::Backspace
+                            | commands::Action::Delete
+                            | commands::Action::LeftClick
+                            | commands::Action::SetMark
+                            | commands::Action::Copy
+                    )) =>
+            {
+                // Review snapshots the presented view. A scheduled modal
+                // handoff can still be displaying the previous document.
+                if action.uses_presented_view() && !self.logical_accessibility_view_is_presented() {
+                    return Ok(());
+                }
+                self.update_last_key(sr, ctx.raw, true, !is_speech_control)?;
+                if sr.help_mode() && action != commands::Action::ToggleHelp {
+                    sr.speak(action.help_text(), false)?;
+                    return Ok(());
+                }
+                self.execute_builtin_binding(sr, ctx, action, pty_out, term_out)
+            }
+            None if !at_confirmation && !sr.help_mode() => {
+                self.update_last_key(sr, ctx.raw, true, true)?;
+                self.dispatch_key_to_view(sr, ctx, pty_out, term_out)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn handle_key_release(
@@ -412,10 +488,11 @@ impl App {
     fn resolve_key_binding(
         &self,
         sr: &ScreenReader,
+        mode: InputMode,
         binding_name: Option<&str>,
     ) -> Option<ResolvedKeyBinding> {
-        let binding = binding_name
-            .and_then(|name| sr.key_bindings().binding_for_mode(sr.input_mode(), name))?;
+        let binding =
+            binding_name.and_then(|name| sr.key_bindings().binding_for_mode(mode, name))?;
         match binding {
             Binding::Builtin(action) => {
                 let action = *action;
@@ -825,7 +902,7 @@ impl App {
     }
 
     fn release_input_view(&mut self) -> &mut dyn ViewController {
-        if self.active_paste_confirmation().is_some() {
+        if self.paste_input_scope() != InputScope::Normal {
             self.view_stack.base_mut()
         } else {
             self.view_stack.active_mut()
@@ -893,7 +970,7 @@ impl App {
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
-        if self.active_paste_confirmation().is_some() {
+        if self.paste_input_scope() != InputScope::Normal {
             return Ok(());
         }
         self.log_bytes("forwarding raw bytes to active view", raw);

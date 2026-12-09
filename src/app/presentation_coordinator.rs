@@ -588,15 +588,7 @@ impl PresentationCoordinator {
         let has_overlay = view_stack.has_overlay();
         // A modal popup can own presses while the underlying application
         // still owns releases. Keep the physical terminal reporting them.
-        let retained_keyboard_flags = if has_overlay {
-            view_stack
-                .active_mut()
-                .as_any()
-                .downcast_ref::<views::PopupView>()
-                .map_or(0, views::PopupView::retained_keyboard_flags)
-        } else {
-            0
-        };
+        let retained_keyboard_flags = view_stack.retained_keyboard_flags();
         let root_geometry = view_stack.root_mut().model().live_screen().geometry;
         if let Some(connection) = view_stack.presented_tmux_connection_mut()
             && connection.is_ready()

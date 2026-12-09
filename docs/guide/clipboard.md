@@ -67,8 +67,10 @@ gets an empty answer.
 
 Lector asks for confirmation before it sends text containing line breaks,
 tabs, Escape, or other control characters to an application. Press Enter
-to paste or Escape to cancel and keep the clipboard entry. Only confirm
-when you trust the text and want the application to receive it. A line break
+to paste or Escape to cancel and keep the clipboard entry. To read the
+warning with [Review](review.md), press `M-r` and use the usual navigation
+keys. Press `q` to return to the pending confirmation. Only confirm when
+you trust the text and want the application to receive it. A line break
 can submit a command immediately, especially when the application does not
 use bracketed paste.
 
