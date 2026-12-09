@@ -6,9 +6,11 @@ import tarfile
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import zipfile
 
 from publish_release import (
     TARGETS,
+    TTS_TARGETS,
     archive_binary_digest,
     main,
     publish,
@@ -16,6 +18,17 @@ from publish_release import (
     release_tag,
     write_attestation_subjects,
 )
+
+
+def write_zip(path, members):
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in members:
+            info = zipfile.ZipInfo(name)
+            if isinstance(content, bytes):
+                archive.writestr(info, content)
+            else:
+                info.external_attr = (0o120777 << 16)
+                archive.writestr(info, content.encode())
 
 
 def write_tarball(path, members):
@@ -49,6 +62,10 @@ class ReleaseTests(unittest.TestCase):
                 release_assets(directory)
             for target in TARGETS:
                 (directory / f"lector-{target}.tar.gz").write_bytes(target.encode())
+            with self.assertRaises(SystemExit):
+                release_assets(directory)
+            for target in TTS_TARGETS:
+                (directory / f"lector-tts-{target}.zip").write_bytes(target.encode())
             assets = release_assets(directory)
             checksums = [
                 f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}"
@@ -105,6 +122,13 @@ class ReleaseTests(unittest.TestCase):
                     directory / f"lector-{target}.tar.gz",
                     [("lector", binary), ("LICENSE", b"MIT\n")],
                 )
+            for target in TTS_TARGETS:
+                binary = f"tts-binary-{target}".encode()
+                binaries[target] = binary
+                write_zip(
+                    directory / f"lector-tts-{target}.zip",
+                    [("lector-tts.exe", binary), ("LICENSE", b"MIT\n")],
+                )
             subjects_path = Path(tmp) / "subjects" / "attestation.sha256"
             write_attestation_subjects(directory, subjects_path)
             expected = []
@@ -114,6 +138,12 @@ class ReleaseTests(unittest.TestCase):
                 binary_digest = hashlib.sha256(binaries[target]).hexdigest()
                 expected.append(f"{archive_digest}  {archive_name}")
                 expected.append(f"{binary_digest}  lector-{target}/lector")
+            for target in TTS_TARGETS:
+                archive_name = f"lector-tts-{target}.zip"
+                archive_digest = hashlib.sha256((directory / archive_name).read_bytes()).hexdigest()
+                binary_digest = hashlib.sha256(binaries[target]).hexdigest()
+                expected.append(f"{archive_digest}  {archive_name}")
+                expected.append(f"{binary_digest}  lector-tts-{target}/lector-tts.exe")
             checksums_digest = hashlib.sha256((directory / "SHA256SUMS").read_bytes()).hexdigest()
             expected.append(f"{checksums_digest}  SHA256SUMS")
             self.assertEqual(subjects_path.read_text().splitlines(), expected)
@@ -134,6 +164,23 @@ class ReleaseTests(unittest.TestCase):
             write_tarball(duplicate, [("lector", b"a"), ("./lector", b"b")])
             with self.assertRaisesRegex(SystemExit, "single regular lector executable"):
                 archive_binary_digest(duplicate)
+
+    def test_zip_binary_digest_requires_single_regular_executable(self):
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.zip"
+            write_zip(missing, [("LICENSE", b"MIT\n")])
+            with self.assertRaisesRegex(SystemExit, "single regular lector-tts.exe executable"):
+                archive_binary_digest(missing, "lector-tts.exe")
+
+            symlink = Path(tmp) / "symlink.zip"
+            write_zip(symlink, [("lector-tts.exe", "target.exe")])
+            with self.assertRaisesRegex(SystemExit, "single regular lector-tts.exe executable"):
+                archive_binary_digest(symlink, "lector-tts.exe")
+
+            duplicate = Path(tmp) / "duplicate.zip"
+            write_zip(duplicate, [("lector-tts.exe", b"a"), ("./lector-tts.exe", b"b")])
+            with self.assertRaisesRegex(SystemExit, "single regular lector-tts.exe executable"):
+                archive_binary_digest(duplicate, "lector-tts.exe")
 
     @patch("publish_release.write_attestation_subjects")
     @patch("publish_release.tag_commit", return_value="other")

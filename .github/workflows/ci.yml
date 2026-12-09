@@ -538,11 +538,20 @@ jobs:
           env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
       - name: Build and inspect release lector-tts
         if: needs.changes.outputs.build == 'true'
+        id: executable
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked --release -p lector-tts
-          target\cargo\release\lector-tts.exe --version
+          $artifact = "target/cargo/release/lector-tts.exe"
+          & $artifact --version
+          "path=$artifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: ./.github/actions/package-binary
+        if: needs.changes.outputs.build == 'true'
+        with:
+          executable: ${{ steps.executable.outputs.path }}
+          target: x86_64-pc-windows-msvc
+          name: lector-tts
       - name: Lint lector-tts
         if: needs.changes.outputs.build == 'true'
         shell: pwsh

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tomllib
+import zipfile
 
 
 TARGETS = (
@@ -19,6 +20,27 @@ TARGETS = (
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-musl",
 )
+
+TTS_TARGETS = (
+    "x86_64-pc-windows-msvc",
+)
+
+
+def release_packages():
+    return [
+        *[
+            (f"lector-{target}.tar.gz", "lector", f"lector-{target}/lector")
+            for target in TARGETS
+        ],
+        *[
+            (
+                f"lector-tts-{target}.zip",
+                "lector-tts.exe",
+                f"lector-tts-{target}/lector-tts.exe",
+            )
+            for target in TTS_TARGETS
+        ],
+    ]
 
 
 def version_at(revision):
@@ -37,24 +59,46 @@ def release_tag(commit, previous, version):
     return f"v{version}", False
 
 
-def archive_binary_digest(archive_path):
+def archive_binary_digest(archive_path, binary_name="lector"):
+    if archive_path.suffix == ".zip":
+        with zipfile.ZipFile(archive_path, "r") as archive:
+            members = [
+                info for info in archive.infolist()
+                if info.filename in (binary_name, f"./{binary_name}")
+            ]
+            if (
+                len(members) != 1
+                or members[0].is_dir()
+                or ((members[0].external_attr >> 16) & 0o170000) == 0o120000
+            ):
+                raise SystemExit(
+                    f"Expected a single regular {binary_name} executable in {archive_path.name}"
+                )
+            with archive.open(members[0], "r") as stream:
+                return hashlib.file_digest(stream, "sha256").hexdigest()
     with tarfile.open(archive_path, "r:gz") as archive:
         members = [
             member for member in archive.getmembers()
-            if member.name in ("lector", "./lector")
+            if member.name in (binary_name, f"./{binary_name}")
         ]
         if len(members) != 1 or not members[0].isfile():
-            raise SystemExit(f"Expected a single regular lector executable in {archive_path.name}")
+            raise SystemExit(
+                f"Expected a single regular {binary_name} executable in {archive_path.name}"
+            )
         stream = archive.extractfile(members[0])
         if stream is None:
-            raise SystemExit(f"Could not read lector executable from {archive_path.name}")
+            raise SystemExit(f"Could not read {binary_name} executable from {archive_path.name}")
         with stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def release_assets(directory):
-    names = [f"lector-{target}.tar.gz" for target in TARGETS]
-    if set(names) != {path.name for path in directory.glob("*.tar.gz")}:
+    names = [archive_name for archive_name, _, _ in release_packages()]
+    found = {
+        path.name for path in directory.iterdir()
+        if path.name.endswith((".tar.gz", ".zip"))
+    }
+    if set(names) != found:
         raise SystemExit("Expected one release archive for each supported target")
     with (directory / "SHA256SUMS").open("w", encoding="utf-8") as checksums:
         for name in names:
@@ -67,14 +111,13 @@ def release_assets(directory):
 def write_attestation_subjects(directory, output_path):
     assets = release_assets(directory)
     lines = []
-    for target in TARGETS:
-        archive_name = f"lector-{target}.tar.gz"
+    for archive_name, binary_name, subject_binary in release_packages():
         archive_path = directory / archive_name
         with archive_path.open("rb") as archive:
             archive_digest = hashlib.file_digest(archive, "sha256").hexdigest()
-        binary_digest = archive_binary_digest(archive_path)
+        binary_digest = archive_binary_digest(archive_path, binary_name)
         lines.append(f"{archive_digest}  {archive_name}\n")
-        lines.append(f"{binary_digest}  lector-{target}/lector\n")
+        lines.append(f"{binary_digest}  {subject_binary}\n")
     checksums_path = directory / "SHA256SUMS"
     with checksums_path.open("rb") as checksums:
         checksums_digest = hashlib.file_digest(checksums, "sha256").hexdigest()

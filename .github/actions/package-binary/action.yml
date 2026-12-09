@@ -1,32 +1,60 @@
-name: Package Lector binary
+name: Package release binary
 description: Preserve the executable and license in a platform-specific release archive
 inputs:
   executable:
-    description: Path to the built Lector executable
+    description: Path to the built executable
     required: true
   target:
     description: Rust target triple
     required: true
+  name:
+    description: Packaged binary and archive prefix
+    required: false
+    default: lector
 runs:
   using: composite
   steps:
-    - name: Create release archive
+    - name: Create Unix release archive
+      if: runner.os != 'Windows'
       shell: bash
       env:
         EXECUTABLE: ${{ inputs.executable }}
+        NAME: ${{ inputs.name }}
         TARGET: ${{ inputs.target }}
       run: |
         staging=$(mktemp -d)
         trap 'rm -rf "$staging"' EXIT
-        install -m 755 "$EXECUTABLE" "$staging/lector"
+        install -m 755 "$EXECUTABLE" "$staging/$NAME"
         cp LICENSE "$staging/"
         mkdir -p dist
-        tar -czf "dist/lector-$TARGET.tar.gz" -C "$staging" lector LICENSE
+        tar -czf "dist/$NAME-$TARGET.tar.gz" -C "$staging" "$NAME" LICENSE
+    - name: Create Windows release archive
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        EXECUTABLE: ${{ inputs.executable }}
+        NAME: ${{ inputs.name }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        @'
+        import os
+        from pathlib import Path
+        import zipfile
+
+        dist = Path("dist")
+        dist.mkdir(exist_ok=True)
+        name = os.environ["NAME"]
+        target = os.environ["TARGET"]
+        archive = dist / f"{name}-{target}.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(os.environ["EXECUTABLE"], f"{name}.exe")
+            zf.write("LICENSE", "LICENSE")
+        '@ | python -
     # actions/upload-artifact v7.0.2
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
       with:
-        name: lector-${{ inputs.target }}
-        path: dist/lector-${{ inputs.target }}.tar.gz
+        name: ${{ inputs.name }}-${{ inputs.target }}
+        path: dist/${{ inputs.name }}-${{ inputs.target }}.${{ runner.os == 'Windows' && 'zip' || 'tar.gz' }}
         if-no-files-found: error
         overwrite: true
         compression-level: 0
