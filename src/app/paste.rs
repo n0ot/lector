@@ -66,9 +66,16 @@ impl App {
         Some((owner, view.model().live_screen().bracketed_paste()))
     }
 
-    pub(super) fn active_paste_confirmation(&mut self) -> Option<ViewId> {
-        let popup = self.input.pending_paste.as_ref()?.popup;
-        (self.view_stack.logical_active_view_id() == popup).then_some(popup)
+    pub(super) fn paste_input_scope(&mut self) -> InputScope {
+        if let Some(paste) = &self.input.pending_paste
+            && self.view_stack.has_overlay_view(paste.popup)
+        {
+            return InputScope::PasteModal {
+                popup: paste.popup,
+                active: self.view_stack.logical_active_view_id(),
+            };
+        }
+        InputScope::Normal
     }
 
     pub(super) fn request_paste(

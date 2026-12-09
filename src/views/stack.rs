@@ -593,6 +593,22 @@ impl ViewStack {
         self.active_mut().model().view_id()
     }
 
+    pub(crate) fn has_overlay_view(&mut self, view_id: crate::presentation::ViewId) -> bool {
+        self.views[self.base_count..]
+            .iter_mut()
+            .any(|view| view.model().view_id() == view_id)
+    }
+
+    pub(crate) fn retained_keyboard_flags(&self) -> u8 {
+        self.views[self.base_count..]
+            .iter()
+            .rev()
+            .filter_map(|view| view.as_any().downcast_ref::<super::PopupView>())
+            .map(super::PopupView::retained_keyboard_flags)
+            .find(|&flags| flags != 0)
+            .unwrap_or_default()
+    }
+
     pub(crate) fn contains_view_id(&mut self, view_id: crate::presentation::ViewId) -> bool {
         self.model_by_id_mut(view_id).is_some()
     }

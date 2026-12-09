@@ -3116,6 +3116,121 @@ fn scheduled_paste_confirmation_waits_for_the_accessible_warning() {
 }
 
 #[test]
+fn paste_confirmation_supports_configured_review_and_fresh_confirmation() {
+    let (mut app, mut sr, recorder, _clock) = make_app();
+    let config_dir = tempfile::tempdir().unwrap();
+    let config = config_dir.path().join("init.lua");
+    fs::write(
+        &config,
+        r#"
+            lector.bindings["M-z"] = "lector.open_review"
+            lector.bindings["M-v"] = "lector.review_line_read"
+        "#,
+    )
+    .unwrap();
+    lua::setup(config, true, &mut sr, |_| Ok(())).unwrap();
+    app.enable_output_scheduler(OutputSchedulerConfig::default());
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    sr.push_clipboard("a\nb".to_owned()).unwrap();
+
+    app.handle_stdin(&mut sr, b"\x1b[18~\x1bz", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\x1bz", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.drain_scheduled_output(&mut term_out, true).unwrap();
+    app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+        .unwrap();
+    recorder.inner.borrow_mut().speaks.clear();
+
+    // The ordinary review cursor can read directly from the popup.
+    app.handle_stdin(&mut sr, b"\x1by\x1bv", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| { text == "Pasted text may execute commands." })
+    );
+
+    recorder.inner.borrow_mut().speaks.clear();
+    app.handle_stdin(&mut sr, b"\x1bzq\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.drain_scheduled_output(&mut term_out, true).unwrap();
+    app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| text == "Review")
+    );
+
+    recorder.inner.borrow_mut().speaks.clear();
+    app.handle_stdin(&mut sr, b"jj\x1bv", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.drain_scheduled_output(&mut term_out, true).unwrap();
+    app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(
+        recorder
+            .inner
+            .borrow()
+            .speaks
+            .iter()
+            .any(|(text, _)| { text.contains("Press Enter to confirm or Escape to cancel.") })
+    );
+
+    app.handle_stdin(&mut sr, b"q\x1b[13;", &mut pty_out, &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"1:1u\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(pty_out.is_empty(), "confirmation was not yet presented");
+    app.drain_scheduled_output(&mut term_out, true).unwrap();
+    app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[13;1:2u", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(pty_out.is_empty(), "typeahead repeat confirmed the paste");
+    assert!(app.has_overlay());
+    app.handle_stdin(&mut sr, b"\x1b[13;1:1u", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"a\nb");
+    assert!(!app.has_overlay());
+}
+
+#[test]
+fn paste_review_preserves_focus_change_in_the_closing_read() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+
+    for input in [
+        b"\x1b[200~a\nb\x1b[201~".as_slice(),
+        b"\x1br",
+        b"q\x1b[O",
+        b"\r",
+    ] {
+        app.handle_stdin(&mut sr, input, &mut pty_out, &mut term_out)
+            .unwrap();
+    }
+    assert!(app.has_overlay());
+    assert!(
+        pty_out.is_empty(),
+        "confirmation while unfocused sent the paste"
+    );
+
+    app.handle_stdin(&mut sr, b"\x1b[I\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, b"a\nb");
+    assert!(!app.has_overlay());
+}
+
+#[test]
 fn bracketed_paste_rejects_framing_controls_before_any_write() {
     let (mut app, mut sr, recorder, _clock) = make_app();
     let mut pty_out = Vec::new();

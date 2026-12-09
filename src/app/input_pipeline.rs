@@ -51,7 +51,7 @@ pub(super) struct KittyInputHandoff {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum InputScope {
     Normal,
-    Confirmation(ViewId),
+    PasteModal { popup: ViewId, active: ViewId },
     ReleasesOnly,
 }
 
@@ -84,7 +84,7 @@ pub(super) enum PendingInputStep {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConsumedKeyPress {
     Binding,
-    Modal,
+    Modal(InputScope),
 }
 
 pub(super) enum ReleaseTracking {
@@ -352,20 +352,43 @@ impl InputPipeline {
         self.view_transition_key_presses.remove(&key_id);
     }
 
-    pub(super) fn consume_modal_key(&mut self, key_id: KeyId, kind: KeyEventKind) {
+    pub(super) fn modal_key_scope(
+        &self,
+        key_id: KeyId,
+        kind: KeyEventKind,
+        scope: InputScope,
+    ) -> InputScope {
+        if kind == KeyEventKind::Press {
+            return scope;
+        }
+        match self.consumed_key_presses.get(&key_id) {
+            Some(ConsumedKeyPress::Modal(owner)) => *owner,
+            _ => InputScope::ReleasesOnly,
+        }
+    }
+
+    pub(super) fn consume_modal_key(
+        &mut self,
+        key_id: KeyId,
+        kind: KeyEventKind,
+        owner: InputScope,
+    ) {
         if kind == KeyEventKind::Press {
             self.clear_key_tracking(key_id);
         }
         if !self.forwarded_key_presses.contains_key(&key_id) {
             self.consumed_key_presses
-                .insert(key_id, ConsumedKeyPress::Modal);
+                .insert(key_id, ConsumedKeyPress::Modal(owner));
         }
     }
 
     /// A popup or discarded typeahead can still own a key after the input
     /// scope ends. A fresh press starts a new lifecycle.
     pub(super) fn suppress_modal_repeat(&mut self, key_id: KeyId, kind: KeyEventKind) -> bool {
-        if self.consumed_key_presses.get(&key_id) != Some(&ConsumedKeyPress::Modal) {
+        if !matches!(
+            self.consumed_key_presses.get(&key_id),
+            Some(ConsumedKeyPress::Modal(_))
+        ) {
             return false;
         }
         if kind == KeyEventKind::Press {

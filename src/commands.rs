@@ -57,7 +57,7 @@ macro_rules! define_actions {
             /// input and coordinate-dependent UI actions intentionally keep
             /// targeting the current logical view.
             pub(crate) fn uses_presented_view(self) -> bool {
-                matches!(
+                self.is_review_cursor_action() || matches!(
                     self,
                     Action::SayOverlay
                         | Action::SayLocation
@@ -65,24 +65,6 @@ macro_rules! define_actions {
                         | Action::ToggleReviewCursorFollowsScreenCursor
                         | Action::OpenReview
                         | Action::OpenBindings
-                        | Action::RevLinePrev
-                        | Action::RevLineNext
-                        | Action::RevLinePrevNonBlank
-                        | Action::RevLineNextNonBlank
-                        | Action::RevLineRead
-                        | Action::RevCharPrev
-                        | Action::RevCharNext
-                        | Action::RevCharRead
-                        | Action::RevCharReadPhonetic
-                        | Action::RevWordPrev
-                        | Action::RevWordNext
-                        | Action::RevWordRead
-                        | Action::RevWordReadPhonetic
-                        | Action::RevTop
-                        | Action::RevBottom
-                        | Action::RevFirst
-                        | Action::RevLast
-                        | Action::RevReadAttributes
                         | Action::SetMark
                         | Action::Copy
                         | Action::ToggleTableMode
@@ -105,6 +87,29 @@ macro_rules! define_actions {
                         | Action::TableCharPrev
                         | Action::TableCharNext
                         | Action::TableCharRead
+                )
+            }
+            pub(crate) fn is_review_cursor_action(self) -> bool {
+                matches!(
+                    self,
+                    Action::RevLinePrev
+                        | Action::RevLineNext
+                        | Action::RevLinePrevNonBlank
+                        | Action::RevLineNextNonBlank
+                        | Action::RevLineRead
+                        | Action::RevCharPrev
+                        | Action::RevCharNext
+                        | Action::RevCharRead
+                        | Action::RevCharReadPhonetic
+                        | Action::RevWordPrev
+                        | Action::RevWordNext
+                        | Action::RevWordRead
+                        | Action::RevWordReadPhonetic
+                        | Action::RevTop
+                        | Action::RevBottom
+                        | Action::RevFirst
+                        | Action::RevLast
+                        | Action::RevReadAttributes
                 )
             }
         }

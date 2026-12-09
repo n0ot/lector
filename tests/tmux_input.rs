@@ -504,6 +504,62 @@ fn tmux_paste_confirmation_delivers_an_owed_release_to_its_pane() {
 }
 
 #[test]
+fn tmux_paste_review_preserves_pane_key_ownership_and_confirmation() {
+    let (mut app, mut sr, mut physical) = ready_split_app();
+    let mut pty_out = Vec::new();
+    let mut terminal = GhosttyEngine::new_with_scrollback(24, 80, 0).unwrap();
+    app.handle_pty(
+        &mut sr,
+        b"%output %21 \\033[>15u\\033[?2004h\n",
+        &mut physical,
+    )
+    .unwrap();
+
+    let press = b"\x1b[97;1:1u";
+    app.handle_stdin(&mut sr, press, &mut pty_out, &mut physical)
+        .unwrap();
+    assert_eq!(
+        decode_send_keys(&tick_commands(&mut app, &mut sr, &mut physical), PaneId(21)),
+        press
+    );
+
+    let paste = b"\x1b[200~a\nb\x1b[201~";
+    app.handle_stdin(&mut sr, paste, &mut pty_out, &mut physical)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"\x1br", &mut pty_out, &mut physical)
+        .unwrap();
+    terminal.advance(&std::mem::take(&mut physical)).unwrap();
+    assert_eq!(terminal.snapshot().kitty_keyboard_flags(), 15);
+    assert!(
+        app.debug_active_view_contents()
+            .contains("may execute commands")
+    );
+
+    let release = b"\x1b[97;1:3u";
+    app.handle_stdin(&mut sr, release, &mut pty_out, &mut physical)
+        .unwrap();
+    assert_eq!(
+        decode_send_keys(&tick_commands(&mut app, &mut sr, &mut physical), PaneId(21)),
+        release
+    );
+
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut physical)
+        .unwrap();
+    app.handle_stdin(&mut sr, b"q\r", &mut pty_out, &mut physical)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(tick_commands(&mut app, &mut sr, &mut physical).is_empty());
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut physical)
+        .unwrap();
+    assert_eq!(
+        decode_send_keys(&tick_commands(&mut app, &mut sr, &mut physical), PaneId(21)),
+        paste
+    );
+    assert!(!app.has_overlay());
+    assert!(pty_out.is_empty());
+}
+
+#[test]
 fn tmux_paste_confirmation_cancels_after_an_application_screen_handoff() {
     let (mut app, mut sr, mut physical) = ready_split_app();
     app.handle_pty(
