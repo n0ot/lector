@@ -32,6 +32,21 @@ impl KeyInput {
         self.event.normalize_case()
     }
 
+    /// Key lifecycle identity is independent of held modifiers and lock
+    /// state. Kitty's primary code still identifies a shifted alternate.
+    pub(crate) fn ownership_key(&self, raw: &[u8]) -> (KeyCode, bool) {
+        let event = kitty_primary_key(raw).unwrap_or(self.event);
+        let code = match event.code {
+            KeyCode::Char(ch) => KeyCode::Char(ch.to_ascii_lowercase()),
+            code => code,
+        };
+        (code, event.state.contains(KeyEventState::KEYPAD))
+    }
+
+    pub(crate) fn is_kitty_ctrl_c(&self, raw: &[u8]) -> bool {
+        self.control_code() == Some(3) && is_kitty_key_encoding(raw)
+    }
+
     pub fn is_release(&self) -> bool {
         self.event.kind == KeyEventKind::Release
     }
@@ -240,6 +255,22 @@ pub(crate) fn is_kitty_key_encoding(raw: &[u8]) -> bool {
     raw.strip_prefix(b"\x1B[")
         .or_else(|| raw.strip_prefix(b"\x9B"))
         .is_some_and(|body| body.ends_with(b"u") || body.contains(&b':'))
+}
+
+fn kitty_primary_key(raw: &[u8]) -> Option<KeyEvent> {
+    let body = raw
+        .strip_prefix(b"\x1b[")
+        .or_else(|| raw.strip_prefix(b"\x9b"))?
+        .strip_suffix(b"u")?;
+    let key_codes = body.split(|&byte| byte == b';').next()?;
+    let alternate_start = key_codes.iter().position(|&byte| byte == b':')?;
+    let mut primary = smallvec::SmallVec::<[u8; 16]>::from_slice(b"\x1b[");
+    primary.extend_from_slice(&key_codes[..alternate_start]);
+    primary.push(b'u');
+    match Event::parse_from(&primary).ok()?? {
+        Event::Key(event) => Some(event),
+        _ => None,
+    }
 }
 
 fn strip_kitty_alternate_key_codes(raw: &[u8]) -> Option<Vec<u8>> {

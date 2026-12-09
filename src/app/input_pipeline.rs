@@ -7,7 +7,7 @@ use super::*;
 use smallvec::{SmallVec, smallvec};
 
 pub(super) type RawBytes = SmallVec<[u8; 64]>;
-pub(super) type KeyId = (KeyCode, KeyModifiers, KeyEventState);
+pub(super) type KeyId = (KeyCode, bool);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ForwardedInputTarget {
@@ -26,13 +26,18 @@ pub(super) struct ApplicationInputOwner {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ForwardedKeyPress {
+pub(super) struct ApplicationKeyTarget {
     pub(super) owner: ApplicationInputOwner,
     pub(super) kitty_keyboard_flags: u8,
 }
 
+pub(super) struct ForwardedKeyPress {
+    pub(super) target: ApplicationKeyTarget,
+    pub(super) defer_release: bool,
+}
+
 pub(super) struct DeferredKittyRelease {
-    pub(super) press: ForwardedKeyPress,
+    pub(super) target: ApplicationKeyTarget,
     pub(super) bytes: Vec<u8>,
     pub(super) release_at_ms: u128,
 }
@@ -48,6 +53,16 @@ pub(super) enum InputScope {
     Normal,
     Confirmation(ViewId),
     ReleasesOnly,
+}
+
+impl InputScope {
+    pub(super) fn intersect(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            Self::ReleasesOnly
+        }
+    }
 }
 
 pub(super) enum PendingInputStep {
@@ -77,6 +92,7 @@ pub(super) enum ReleaseTracking {
 pub(super) struct InputPipeline {
     pending_input: VecDeque<u8>,
     input_scope: InputScope,
+    pub(super) probe_input_scope: InputScope,
     osc_scan_cursor: usize,
     pending_input_last_at: Option<u128>,
     pending_input_timeout_ms: u128,
@@ -97,6 +113,7 @@ impl InputPipeline {
         Self {
             pending_input: VecDeque::new(),
             input_scope: InputScope::Normal,
+            probe_input_scope: InputScope::Normal,
             osc_scan_cursor: 0,
             pending_input_last_at: None,
             pending_input_timeout_ms: DEFAULT_LEGACY_ESCAPE_TIMEOUT_MS,
@@ -154,8 +171,8 @@ impl InputPipeline {
     pub(super) fn input_scope(&mut self, incoming: InputScope) -> InputScope {
         if self.pending_input.is_empty() && self.physical_paste.is_none() {
             self.input_scope = incoming;
-        } else if self.input_scope != incoming {
-            self.input_scope = InputScope::ReleasesOnly;
+        } else {
+            self.input_scope = self.input_scope.intersect(incoming);
         }
         self.input_scope
     }
@@ -357,7 +374,7 @@ impl InputPipeline {
     /// `MAX_DEFERRED_KITTY_RELEASES`.
     pub(super) fn defer_kitty_release(
         &mut self,
-        press: ForwardedKeyPress,
+        target: ApplicationKeyTarget,
         bytes: &[u8],
         now_ms: u128,
     ) -> bool {
@@ -369,7 +386,7 @@ impl InputPipeline {
         };
         self.deferred_kitty_releases
             .push_back(DeferredKittyRelease {
-                press,
+                target,
                 bytes: bytes.to_vec(),
                 release_at_ms: now_ms.saturating_add(KITTY_CTRL_C_RELEASE_HANDOFF_MS),
             });
@@ -607,7 +624,7 @@ mod tests {
         pipeline.push_pending_byte(b'\x1B', 100, 30);
         assert_eq!(pipeline.next_deadline_ms(100), Some(130));
 
-        let press = ForwardedKeyPress {
+        let target = ApplicationKeyTarget {
             owner: ApplicationInputOwner {
                 route: ForwardedInputTarget::RootPty,
                 view_id: ViewId(1),
@@ -615,7 +632,7 @@ mod tests {
             },
             kitty_keyboard_flags: 1,
         };
-        assert!(!pipeline.defer_kitty_release(press, b"\x1b[99;5:3u", 105));
+        assert!(!pipeline.defer_kitty_release(target, b"\x1b[99;5:3u", 105));
         assert_eq!(
             pipeline.next_deadline_ms(105),
             Some(130.min(105 + KITTY_CTRL_C_RELEASE_HANDOFF_MS))

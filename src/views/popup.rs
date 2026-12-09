@@ -14,6 +14,7 @@ pub struct PopupView {
     title: String,
     text: String,
     confirmation: bool,
+    retained_keyboard_flags: u8,
 }
 
 impl PopupView {
@@ -47,9 +48,21 @@ impl PopupView {
             title: title.into(),
             text: text.into(),
             confirmation,
+            retained_keyboard_flags: 0,
         };
         popup.render();
         popup
+    }
+
+    pub(crate) fn retaining_application_key_releases(mut self, flags: u8) -> Self {
+        if flags & 2 != 0 {
+            self.retained_keyboard_flags = flags;
+        }
+        self
+    }
+
+    pub(crate) fn retained_keyboard_flags(&self) -> u8 {
+        self.retained_keyboard_flags
     }
 
     fn response(&self, enter: bool) -> PopupResponse {

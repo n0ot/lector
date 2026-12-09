@@ -3302,6 +3302,120 @@ fn split_confirmation_typeahead_cannot_answer_the_popup() {
 }
 
 #[test]
+fn paste_confirmation_keeps_key_ownership_when_modifiers_change() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.handle_pty(&mut sr, b"\x1b[>15u", &mut term_out)
+        .unwrap();
+    let presses = b"\x1b[91:123;2:1u\x1b[57441;2:1u\x1b[57414;129:1u";
+    app.handle_stdin(&mut sr, presses, &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, presses);
+    pty_out.clear();
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~\x1b[57441;1:3u\x1b[91;1:3u",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    assert!(app.has_overlay());
+    assert_eq!(pty_out, b"\x1b[57441;1:3u\x1b[91;1:3u");
+    pty_out.clear();
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[13;1:1u\x1b[57414;1:3u\x1b[13;2:3u",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    assert!(!app.has_overlay());
+    assert_eq!(pty_out, b"a\nb\x1b[57414;1:3u");
+}
+
+#[test]
+fn startup_probe_carries_confirmation_typeahead_scope_across_reads() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.start_capability_probes(&mut term_out).unwrap();
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~\x1b[13;",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    app.handle_stdin(&mut sr, b"1:1u", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(pty_out.is_empty());
+
+    app.handle_stdin(&mut sr, b"\x1b[?64;22c\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(!app.has_overlay());
+    assert_eq!(pty_out, b"a\nb");
+}
+
+#[test]
+fn timed_out_startup_probe_prefix_cannot_cancel_paste_confirmation() {
+    let (mut app, mut sr, _recorder, clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.start_capability_probes(&mut term_out).unwrap();
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~\x1b",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+
+    // Expire the probe broker's hold and then the ordinary escape timer.
+    for _ in 0..2 {
+        clock.advance_ms(2_000);
+        app.handle_tick(&mut sr, &mut pty_out, &mut term_out)
+            .unwrap();
+    }
+    assert!(app.has_overlay());
+    assert!(pty_out.is_empty());
+}
+
+#[test]
+fn paste_confirmation_retains_physical_keyboard_event_reporting() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    let mut physical = GhosttyEngine::new_with_scrollback(24, 80, 0).unwrap();
+    app.handle_pty(&mut sr, b"\x1b[>15u", &mut term_out)
+        .unwrap();
+    physical.advance(&std::mem::take(&mut term_out)).unwrap();
+    assert_eq!(physical.snapshot().kitty_keyboard_flags(), 15);
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    physical.advance(&std::mem::take(&mut term_out)).unwrap();
+    assert!(app.has_overlay());
+    assert_eq!(physical.snapshot().kitty_keyboard_flags(), 15);
+
+    app.handle_pty(&mut sr, b"\x1b[=1u", &mut term_out).unwrap();
+    app.handle_stdin(&mut sr, b"\x1b[27u", &mut pty_out, &mut term_out)
+        .unwrap();
+    physical.advance(&term_out).unwrap();
+    assert!(!app.has_overlay());
+    assert_eq!(physical.snapshot().kitty_keyboard_flags(), 1);
+}
+
+#[test]
 fn paste_confirmation_does_not_release_to_another_application_context_or_mode() {
     for handoff in [b"\x1b[?1049h".as_slice(), b"\x1b[=3u"] {
         let (mut app, mut sr, _recorder, _clock) = make_app();

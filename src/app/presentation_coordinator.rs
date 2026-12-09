@@ -284,11 +284,11 @@ impl PresentationCoordinator {
         &mut self,
         input: &'a [u8],
         now_ms: u128,
-    ) -> std::borrow::Cow<'a, [u8]> {
+    ) -> crate::terminal_protocol::FilteredProbeInput<'a> {
         if let Some(broker) = self.startup_probe_broker.as_mut() {
-            broker.ingest(input, now_ms)
+            broker.ingest_with_provenance(input, now_ms)
         } else {
-            std::borrow::Cow::Borrowed(input)
+            crate::terminal_protocol::FilteredProbeInput::unbuffered(input)
         }
     }
 
@@ -586,6 +586,17 @@ impl PresentationCoordinator {
     ) -> Result<Scene> {
         let scheduled = self.output_scheduler.is_some();
         let has_overlay = view_stack.has_overlay();
+        // A modal popup can own presses while the underlying application
+        // still owns releases. Keep the physical terminal reporting them.
+        let retained_keyboard_flags = if has_overlay {
+            view_stack
+                .active_mut()
+                .as_any()
+                .downcast_ref::<views::PopupView>()
+                .map_or(0, views::PopupView::retained_keyboard_flags)
+        } else {
+            0
+        };
         let root_geometry = view_stack.root_mut().model().live_screen().geometry;
         if let Some(connection) = view_stack.presented_tmux_connection_mut()
             && connection.is_ready()
@@ -629,6 +640,7 @@ impl PresentationCoordinator {
             if let Some(active) = scene.overlays.last_mut() {
                 active.surface.snapshot.modes.focus_reporting = true;
                 active.surface.snapshot.modes.bracketed_paste = true;
+                active.surface.snapshot.modes.kitty_keyboard_flags |= retained_keyboard_flags;
             }
             view_stack.append_overlay_media(&mut scene)?;
             return Ok(scene);
@@ -690,6 +702,7 @@ impl PresentationCoordinator {
         } {
             active.snapshot.modes.focus_reporting = true;
             active.snapshot.modes.bracketed_paste = true;
+            active.snapshot.modes.kitty_keyboard_flags |= retained_keyboard_flags;
         }
         scene.cursor_owner = if scene.overlays.is_empty() {
             CursorOwner::Pane(active_id)

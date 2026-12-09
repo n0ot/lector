@@ -3,7 +3,7 @@ use lector::{
     presentation::GridPoint,
     screen_reader::ScreenReader,
     speech,
-    terminal::{MouseEncoding, MouseProtocol, TerminalGeometry},
+    terminal::{GhosttyEngine, MouseEncoding, MouseProtocol, TerminalGeometry},
     tmux_input::{
         MAX_SEND_KEYS_COMMAND_BYTES, continue_pane_command, encode_send_keys, pause_pane_command,
         refresh_client_command, refresh_client_report_commands, translate_mouse,
@@ -476,8 +476,11 @@ fn tmux_clipboard_paste_uses_the_same_confirmation_and_framing_policy() {
 fn tmux_paste_confirmation_delivers_an_owed_release_to_its_pane() {
     let (mut app, mut sr, mut physical) = ready_split_app();
     let mut pty_out = Vec::new();
-    app.handle_pty(&mut sr, b"%output %21 \\033[>11u\n", &mut physical)
+    let mut terminal = GhosttyEngine::new_with_scrollback(24, 80, 0).unwrap();
+    app.handle_pty(&mut sr, b"%output %21 \\033[>15u\n", &mut physical)
         .unwrap();
+    terminal.advance(&std::mem::take(&mut physical)).unwrap();
+    assert_eq!(terminal.snapshot().kitty_keyboard_flags(), 15);
     let press = b"\x1b[97;1:1u";
     let release = b"\x1b[97;1:3u";
     app.handle_stdin(&mut sr, press, &mut pty_out, &mut physical)
@@ -491,6 +494,8 @@ fn tmux_paste_confirmation_delivers_an_owed_release_to_its_pane() {
     app.handle_stdin(&mut sr, &input, &mut pty_out, &mut physical)
         .unwrap();
     assert!(app.has_overlay());
+    terminal.advance(&std::mem::take(&mut physical)).unwrap();
+    assert_eq!(terminal.snapshot().kitty_keyboard_flags(), 15);
     assert_eq!(
         decode_send_keys(&tick_commands(&mut app, &mut sr, &mut physical), PaneId(21)),
         release

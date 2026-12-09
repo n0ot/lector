@@ -31,7 +31,18 @@ impl App {
             .presentation
             .ingest_startup_probe_input(input, self.clock.now_ms());
         self.refresh_probed_profile(term_out)?;
-        self.handle_filtered_terminal_input(sr, &input, pty_out, term_out)?;
+        let scope = self.handle_filtered_terminal_input(
+            sr,
+            &input.bytes,
+            input.carried_prefix_len,
+            pty_out,
+            term_out,
+        )?;
+        self.input.probe_input_scope = if input.retains_carried_prefix {
+            self.input.probe_input_scope.intersect(scope)
+        } else {
+            scope
+        };
         self.flush_pending_clipboard_writes(sr, term_out)
     }
 
@@ -42,20 +53,26 @@ impl App {
         &mut self,
         sr: &mut ScreenReader,
         input: &[u8],
+        carried_prefix_len: usize,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
-    ) -> Result<()> {
+    ) -> Result<InputScope> {
         let prior_confirmation = self.active_paste_confirmation();
         let mut scope = prior_confirmation.map_or(InputScope::Normal, InputScope::Confirmation);
         let mut cached_now_ms = None;
         let mut pushed_pending_byte = false;
-        for &byte in input {
+        for (offset, &byte) in input.iter().enumerate() {
             // A confirmation requires a new input dispatch. Parse buffered
             // typeahead only to find releases owed to an application.
             if self.active_paste_confirmation() != prior_confirmation {
                 scope = InputScope::ReleasesOnly;
             }
-            let buffered_scope = self.input.input_scope(scope);
+            let incoming_scope = if offset < carried_prefix_len {
+                self.input.probe_input_scope.intersect(scope)
+            } else {
+                scope
+            };
+            let buffered_scope = self.input.input_scope(incoming_scope);
             if self.input.is_in_physical_paste() {
                 if let Some(paste_result) = self.input.push_physical_paste_byte(byte) {
                     cached_now_ms = None;
@@ -99,7 +116,10 @@ impl App {
             self.input
                 .refresh_pending_input_timestamp(self.clock.now_ms());
         }
-        Ok(())
+        if self.active_paste_confirmation() != prior_confirmation {
+            scope = InputScope::ReleasesOnly;
+        }
+        Ok(scope)
     }
 
     fn parse_pending_input(
@@ -259,7 +279,12 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let key_event = key.event();
-        let key_id: KeyId = (key_event.code, key_event.modifiers, key_event.state);
+        let key_id = key.ownership_key(raw);
+        let ctx = KeyPressContext {
+            key: &key,
+            raw,
+            key_id,
+        };
         if scope != InputScope::Normal && !key.is_release() {
             self.input.consume_modal_key(key_id, key_event.kind);
             if matches!(scope, InputScope::Confirmation(_)) {
@@ -274,9 +299,7 @@ impl App {
             self.log_event("physical key cancelled Lua reader and resumed its binding");
             return Ok(());
         }
-        let is_kitty_ctrl_c =
-            key.control_code() == Some(3) && raw.starts_with(b"\x1b[") && raw.ends_with(b"u");
-        if is_kitty_ctrl_c && self.should_quarantine_kitty_ctrl_c() {
+        if key.is_kitty_ctrl_c(raw) && self.should_quarantine_kitty_ctrl_c() {
             self.input.clear_key_tracking(key_id);
             if key_event.kind != KeyEventKind::Release {
                 sr.clear_pending_visual_focus_input();
@@ -285,25 +308,14 @@ impl App {
             return Ok(());
         }
         if key_event.kind == KeyEventKind::Release {
-            return self.handle_key_release(
-                sr,
-                KeyPressContext {
-                    key: &key,
-                    raw,
-                    key_id,
-                },
-                is_kitty_ctrl_c,
-                scope,
-                pty_out,
-                term_out,
-            );
+            return self.handle_key_release(sr, ctx, scope, pty_out, term_out);
         }
         self.input.clear_view_transition_key(key_id);
 
         if sr.take_pass_through() {
             self.update_last_key(sr, raw, true, true)?;
             self.input.unmark_key_consumed(key_id);
-            return self.dispatch_key_to_view(sr, &key, raw, pty_out, term_out);
+            return self.dispatch_key_to_view(sr, ctx, pty_out, term_out);
         }
 
         let mut binding_buf = [0u8; 64];
@@ -330,25 +342,13 @@ impl App {
             ));
         }
 
-        self.execute_resolved_binding(
-            sr,
-            KeyPressContext {
-                key: &key,
-                raw,
-                key_id,
-            },
-            binding_name,
-            resolved,
-            pty_out,
-            term_out,
-        )
+        self.execute_resolved_binding(sr, ctx, binding_name, resolved, pty_out, term_out)
     }
 
     fn handle_key_release(
         &mut self,
         sr: &mut ScreenReader,
         ctx: KeyPressContext<'_>,
-        is_kitty_ctrl_c: bool,
         scope: InputScope,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
@@ -362,37 +362,38 @@ impl App {
         };
         if let Some(press) = forwarded_press {
             let view = self.release_input_view();
-            if Self::forwarded_input_owner(view) != Some(press) {
+            let target = press.target;
+            if Self::forwarded_input_owner(view) != Some(target) {
                 // An application can change while its release is in flight.
                 // Lector must not deliver the release to a new input owner.
                 self.log_event("swallowing release after application input owner changed");
                 return Ok(());
             }
-            if press.kitty_keyboard_flags & 2 != 0
-                && (is_kitty_ctrl_c || scope != InputScope::Normal)
+            if target.kitty_keyboard_flags & 2 != 0
+                && (press.defer_release || scope != InputScope::Normal)
             {
                 // Retain the child's encoding even when the popup owns the
                 // normal keyboard route.
                 let screen = view.model().live_screen();
                 let bytes = ctx.key.kitty_child_bytes(
                     ctx.raw,
-                    press.kitty_keyboard_flags,
+                    target.kitty_keyboard_flags,
                     screen.application_cursor(),
                     screen.application_keypad(),
                 );
-                if is_kitty_ctrl_c {
+                if press.defer_release {
                     // The child may reset its input mode after the press.
                     // Give it a short handoff window before sending key-up.
                     if self
                         .input
-                        .defer_kitty_release(press, &bytes, self.clock.now_ms())
+                        .defer_kitty_release(target, &bytes, self.clock.now_ms())
                     {
                         self.log_event("dropping oldest deferred Kitty release at resource bound");
                     }
                     self.log_event("deferring Ctrl-C release across possible application handoff");
                 } else {
-                    self.write_tracked_release(press.owner.route, &bytes, pty_out)?;
-                    if press.owner.route == ForwardedInputTarget::RootPty {
+                    self.write_tracked_release(target.owner.route, &bytes, pty_out)?;
+                    if target.owner.route == ForwardedInputTarget::RootPty {
                         pty_out.flush()?;
                     }
                 }
@@ -400,7 +401,7 @@ impl App {
             }
         }
         if scope == InputScope::Normal {
-            self.dispatch_key_to_view(sr, ctx.key, ctx.raw, pty_out, term_out)?;
+            self.dispatch_key_to_view(sr, ctx, pty_out, term_out)?;
         }
         Ok(())
     }
@@ -476,7 +477,7 @@ impl App {
                 return Ok(());
             }
             self.input.unmark_key_consumed(ctx.key_id);
-            return self.dispatch_key_to_view(sr, ctx.key, ctx.raw, pty_out, term_out);
+            return self.dispatch_key_to_view(sr, ctx, pty_out, term_out);
         };
 
         match resolved {
@@ -672,7 +673,7 @@ impl App {
         let consumed = match command_result {
             commands::CommandResult::Handled => true,
             commands::CommandResult::ForwardInput => {
-                self.dispatch_key_to_view(sr, ctx.key, ctx.raw, pty_out, term_out)?;
+                self.dispatch_key_to_view(sr, ctx, pty_out, term_out)?;
                 false
             }
             commands::CommandResult::Paste(contents) => {
@@ -695,11 +696,15 @@ impl App {
     fn dispatch_key_to_view(
         &mut self,
         sr: &mut ScreenReader,
-        key: &KeyInput,
-        input: &[u8],
+        ctx: KeyPressContext<'_>,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
+        let KeyPressContext {
+            key,
+            raw: input,
+            key_id,
+        } = ctx;
         let event = key.event();
         let visual_focus_context = (!key.is_release()).then(|| {
             let view = self.view_stack.active_mut().model();
@@ -765,10 +770,15 @@ impl App {
         }
         if track_press
             && forwarded
-            && let Some(press) = Self::forwarded_input_owner(self.view_stack.active_mut())
+            && let Some(target) = Self::forwarded_input_owner(self.view_stack.active_mut())
         {
-            self.input
-                .record_forwarded_key_press((event.code, event.modifiers, event.state), press);
+            self.input.record_forwarded_key_press(
+                key_id,
+                ForwardedKeyPress {
+                    target,
+                    defer_release: key.is_kitty_ctrl_c(ctx.raw),
+                },
+            );
         }
         if matches!(
             &action,
@@ -776,8 +786,7 @@ impl App {
                 | views::ViewAction::PopupResponse(_)
                 | views::ViewAction::ActivateTmuxConnection(_)
         ) {
-            self.input
-                .mark_view_transition_key((event.code, event.modifiers, event.state));
+            self.input.mark_view_transition_key(key_id);
         }
         self.handle_view_action(sr, action, term_out)?;
         if let Some((view_id, revision_boundary, forwarded)) = visual_focus_claim {
@@ -791,7 +800,7 @@ impl App {
 
     pub(super) fn forwarded_input_owner(
         view: &mut dyn ViewController,
-    ) -> Option<ForwardedKeyPress> {
+    ) -> Option<ApplicationKeyTarget> {
         let route = if view.kind() == views::ViewKind::Terminal {
             ForwardedInputTarget::RootPty
         } else {
@@ -802,7 +811,7 @@ impl App {
             }
         };
         let model = view.model();
-        Some(ForwardedKeyPress {
+        Some(ApplicationKeyTarget {
             owner: ApplicationInputOwner {
                 route,
                 view_id: model.view_id(),
@@ -856,7 +865,7 @@ impl App {
             let Some(release) = self.input.pop_deferred_kitty_release() else {
                 break;
             };
-            if Self::forwarded_input_owner(self.release_input_view()) != Some(release.press) {
+            if Self::forwarded_input_owner(self.release_input_view()) != Some(release.target) {
                 self.log_event("discarding deferred release after application handoff");
                 continue;
             }
@@ -864,7 +873,7 @@ impl App {
                 self.input.requeue_deferred_kitty_release(release);
                 continue;
             }
-            let route = release.press.owner.route;
+            let route = release.target.owner.route;
             self.write_tracked_release(route, &release.bytes, pty_out)?;
             wrote_root_pty |= route == ForwardedInputTarget::RootPty;
         }

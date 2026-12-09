@@ -111,12 +111,21 @@ impl App {
             return Ok(PasteOutcome::Rejected(PASTE_UNSAFE_FRAME));
         }
         if classification != PasteControls::Plain {
-            self.show_popup_confirmation(
-                sr,
+            let flags = self
+                .view_stack
+                .active_mut()
+                .model()
+                .live_screen()
+                .kitty_keyboard_flags();
+            let (rows, cols) = self.view_stack.root_mut().model().live_size();
+            let popup = views::PopupView::confirmation(
+                rows,
+                cols,
                 "Pasted text may execute commands. Press Enter to confirm or Escape to cancel.",
                 PASTE_WARNING,
-                term_out,
-            )?;
+            )
+            .retaining_application_key_releases(flags);
+            self.handle_view_action(sr, views::ViewAction::Push(Box::new(popup)), term_out)?;
             let popup = self.view_stack.logical_active_view_id();
             self.input.pending_paste = Some(PendingPaste {
                 popup,

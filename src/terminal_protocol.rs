@@ -432,6 +432,24 @@ pub struct StartupProbeBroker {
     primary_device_attributes_received: bool,
 }
 
+pub(crate) struct FilteredProbeInput<'a> {
+    pub(crate) bytes: Cow<'a, [u8]>,
+    /// Bytes released from the previous read's probe buffer.
+    pub(crate) carried_prefix_len: usize,
+    /// Some bytes in the current probe buffer still came from previous reads.
+    pub(crate) retains_carried_prefix: bool,
+}
+
+impl<'a> FilteredProbeInput<'a> {
+    pub(crate) fn unbuffered(input: &'a [u8]) -> Self {
+        Self {
+            bytes: Cow::Borrowed(input),
+            carried_prefix_len: 0,
+            retains_carried_prefix: false,
+        }
+    }
+}
+
 /// Ownership of the terminal-input byte stream during startup probing.
 ///
 /// A timeout makes startup non-blocking, but it cannot prove that replies are
@@ -486,6 +504,14 @@ impl StartupProbeBroker {
     }
 
     pub fn ingest<'a>(&mut self, input: &'a [u8], now_ms: u128) -> Cow<'a, [u8]> {
+        self.ingest_with_provenance(input, now_ms).bytes
+    }
+
+    pub(crate) fn ingest_with_provenance<'a>(
+        &mut self,
+        input: &'a [u8],
+        now_ms: u128,
+    ) -> FilteredProbeInput<'a> {
         // Readable input wins a race with the fallback deadline. A large
         // initial render can make an immediate terminal reply reach this
         // method after the inactivity deadline has elapsed even though it was
@@ -495,10 +521,12 @@ impl StartupProbeBroker {
             self.last_activity_at_ms = now_ms;
         }
         if self.state == StartupProbeState::Fenced {
-            return Cow::Borrowed(input);
+            return FilteredProbeInput::unbuffered(input);
         }
 
         let mut output = Vec::new();
+        let mut carried_prefix_len = 0;
+        let mut carried_pending_len = self.pending.len();
         for (input_index, &byte) in input.iter().enumerate() {
             if self.state == StartupProbeState::Fenced {
                 output.extend_from_slice(&input[input_index..]);
@@ -518,11 +546,15 @@ impl StartupProbeBroker {
                 }
                 if !matches!(self.pending[0], b'\x1b' | b'\x9b') {
                     output.push(self.pending.remove(0));
+                    carried_prefix_len += carried_pending_len.min(1);
+                    carried_pending_len = carried_pending_len.saturating_sub(1);
                     continue;
                 }
                 let sequence_len = match probe_reply_status(&self.pending, self.policy) {
                     ProbeReplyStatus::NotReply => {
                         output.push(self.pending.remove(0));
+                        carried_prefix_len += carried_pending_len.min(1);
+                        carried_pending_len = carried_pending_len.saturating_sub(1);
                         continue;
                     }
                     ProbeReplyStatus::Incomplete => {
@@ -530,6 +562,7 @@ impl StartupProbeBroker {
                             self.discarding_oversized =
                                 OversizedSequence::from_prefix(&self.pending);
                             self.pending.clear();
+                            carried_pending_len = 0;
                             self.malformed_replies = self.malformed_replies.saturating_add(1);
                         }
                         break;
@@ -538,16 +571,23 @@ impl StartupProbeBroker {
                 };
                 let sequence = self.pending[..sequence_len].to_vec();
                 self.pending.drain(..sequence_len);
+                let carried = carried_pending_len.min(sequence_len);
+                carried_pending_len -= carried;
                 if sequence.len() > MAX_PROBE_REPLY_BYTES {
                     self.malformed_replies = self.malformed_replies.saturating_add(1);
                     continue;
                 }
                 if !self.consume_reply(&sequence) {
                     output.extend_from_slice(&sequence);
+                    carried_prefix_len += carried;
                 }
             }
         }
-        Cow::Owned(output)
+        FilteredProbeInput {
+            bytes: Cow::Owned(output),
+            carried_prefix_len,
+            retains_carried_prefix: carried_pending_len != 0,
+        }
     }
 
     pub fn finish_if_timed_out(&mut self, now_ms: u128) -> Vec<u8> {
