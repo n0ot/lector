@@ -1,6 +1,6 @@
 use super::protocol::{FOCUS_IN_EVENT, FOCUS_OUT_EVENT, timed_out_event};
 use super::*;
-use crate::views::ViewController;
+use crate::{terminal_input::is_kitty_key_encoding, views::ViewController};
 
 struct KeyPressContext<'a> {
     key: &'a KeyInput,
@@ -46,20 +46,26 @@ impl App {
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let prior_confirmation = self.active_paste_confirmation();
+        let mut scope = prior_confirmation.map_or(InputScope::Normal, InputScope::Confirmation);
         let mut cached_now_ms = None;
         let mut pushed_pending_byte = false;
         for &byte in input {
+            // A confirmation requires a new input dispatch. Parse buffered
+            // typeahead only to find releases owed to an application.
+            if self.active_paste_confirmation() != prior_confirmation {
+                scope = InputScope::ReleasesOnly;
+            }
+            let buffered_scope = self.input.input_scope(scope);
             if self.input.is_in_physical_paste() {
                 if let Some(paste_result) = self.input.push_physical_paste_byte(byte) {
                     cached_now_ms = None;
-                    match paste_result {
-                        Ok(contents) => self.request_paste(sr, contents, pty_out, term_out)?,
-                        Err(message) => {
-                            sr.speak(message, true)?;
+                    if buffered_scope != InputScope::ReleasesOnly {
+                        match paste_result {
+                            Ok(contents) => self.request_paste(sr, contents, pty_out, term_out)?,
+                            Err(message) => {
+                                sr.speak(message, true)?;
+                            }
                         }
-                    }
-                    if self.active_paste_confirmation() != prior_confirmation {
-                        break;
                     }
                 }
                 continue;
@@ -69,21 +75,22 @@ impl App {
             self.input.push_pending_byte(byte, now_ms, timeout_ms);
             pushed_pending_byte = true;
 
-            if self.parse_pending_input(sr, pty_out, term_out)? {
+            if self.parse_pending_input(sr, buffered_scope, pty_out, term_out)? {
                 cached_now_ms = None;
-            }
-            // A confirmation requires a new input dispatch. Bytes in the same
-            // read as the request or response may be buffered typeahead.
-            if self.active_paste_confirmation() != prior_confirmation {
-                break;
             }
             if let Some(raw) = self.input.take_oversized_pending_input() {
                 cached_now_ms = None;
-                self.log_event(&format!(
-                    "flushing oversized incomplete terminal input sequence: {} bytes",
-                    raw.len()
-                ));
-                self.handle_raw_bytes(sr, &raw, pty_out, term_out)?;
+                if buffered_scope == InputScope::ReleasesOnly {
+                    // The sequence boundary is unknown. Quarantine the rest
+                    // of this read even if it started in a fresh dispatch.
+                    scope = InputScope::ReleasesOnly;
+                } else {
+                    self.log_event(&format!(
+                        "flushing oversized incomplete terminal input sequence: {} bytes",
+                        raw.len()
+                    ));
+                    self.handle_raw_bytes(sr, &raw, pty_out, term_out)?;
+                }
             }
         }
         if pushed_pending_byte && self.input.has_pending_input() {
@@ -98,10 +105,12 @@ impl App {
     fn parse_pending_input(
         &mut self,
         sr: &mut ScreenReader,
+        mut scope: InputScope,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<bool> {
         let mut dispatched = false;
+        let prior_confirmation = self.active_paste_confirmation();
         loop {
             match self.input.next_pending_step() {
                 PendingInputStep::NeedMoreBytes => return Ok(dispatched),
@@ -112,7 +121,9 @@ impl App {
                     } else {
                         "recognized focus-out sequence"
                     });
-                    self.handle_focus_event(sr, focused, pty_out, term_out)?;
+                    if scope != InputScope::ReleasesOnly {
+                        self.handle_focus_event(sr, focused, pty_out, term_out)?;
+                    }
                 }
                 PendingInputStep::Event {
                     event,
@@ -121,13 +132,18 @@ impl App {
                 } => {
                     dispatched = true;
                     self.log_bytes(log_label, &raw);
-                    self.handle_event(sr, event, &raw, pty_out, term_out)?;
+                    self.handle_event(sr, event, &raw, scope, pty_out, term_out)?;
                 }
                 PendingInputStep::Raw { raw, log_label } => {
                     dispatched = true;
                     self.log_bytes(log_label, &raw);
-                    self.handle_raw_bytes(sr, &raw, pty_out, term_out)?;
+                    if scope != InputScope::ReleasesOnly {
+                        self.handle_raw_bytes(sr, &raw, pty_out, term_out)?;
+                    }
                 }
+            }
+            if self.active_paste_confirmation() != prior_confirmation {
+                scope = self.input.input_scope(InputScope::ReleasesOnly);
             }
         }
     }
@@ -181,15 +197,21 @@ impl App {
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
+        let scope = self
+            .active_paste_confirmation()
+            .map_or(InputScope::Normal, InputScope::Confirmation);
+        let scope = self.input.input_scope(scope);
         let Some(raw) = self.input.take_timed_out_pending_input(self.clock.now_ms()) else {
             return Ok(());
         };
         self.log_bytes("flushing pending input after timeout", &raw);
 
         if let Some(event) = timed_out_event(&raw) {
-            self.handle_event(sr, event, &raw, pty_out, term_out)
-        } else {
+            self.handle_event(sr, event, &raw, scope, pty_out, term_out)
+        } else if scope != InputScope::ReleasesOnly {
             self.handle_raw_bytes(sr, &raw, pty_out, term_out)
+        } else {
+            Ok(())
         }
     }
 
@@ -198,14 +220,16 @@ impl App {
         sr: &mut ScreenReader,
         event: Event,
         raw: &[u8],
+        scope: InputScope,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
         match event {
             Event::Key(key_event) => {
                 let key = KeyInput::new(key_event, raw);
-                self.handle_key_event(sr, key, raw, pty_out, term_out)
+                self.handle_key_event(sr, key, raw, scope, pty_out, term_out)
             }
+            _ if scope == InputScope::ReleasesOnly => Ok(()),
             Event::Paste(contents) => self.request_paste(sr, contents, pty_out, term_out),
             Event::Mouse(mouse) => {
                 sr.clear_pending_visual_focus_input();
@@ -230,17 +254,16 @@ impl App {
         sr: &mut ScreenReader,
         key: KeyInput,
         raw: &[u8],
+        scope: InputScope,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
         let key_event = key.event();
         let key_id: KeyId = (key_event.code, key_event.modifiers, key_event.state);
-        if self.active_paste_confirmation().is_some() {
-            if key_event.kind != KeyEventKind::Release {
-                self.input.mark_key_consumed(key_id);
+        if scope != InputScope::Normal && !key.is_release() {
+            self.input.consume_modal_key(key_id, key_event.kind);
+            if matches!(scope, InputScope::Confirmation(_)) {
                 self.handle_paste_confirmation_key(sr, key_event, pty_out, term_out)?;
-            } else {
-                self.input.clear_key_tracking(key_id);
             }
             return Ok(());
         }
@@ -270,6 +293,7 @@ impl App {
                     key_id,
                 },
                 is_kitty_ctrl_c,
+                scope,
                 pty_out,
                 term_out,
             );
@@ -325,6 +349,7 @@ impl App {
         sr: &mut ScreenReader,
         ctx: KeyPressContext<'_>,
         is_kitty_ctrl_c: bool,
+        scope: InputScope,
         pty_out: &mut dyn Write,
         term_out: &mut dyn Write,
     ) -> Result<()> {
@@ -335,36 +360,49 @@ impl App {
             }
             ReleaseTracking::Forwarded(press) => press,
         };
-        let current_target = self.active_forwarded_input_target();
-        if forwarded_press
-            .is_some_and(|press| current_target != Some((press.target, press.kitty_keyboard_flags)))
-        {
-            // A full-screen application can exit in response to the key
-            // press and restore a shell which no longer owns Kitty input.
-            // The physical terminal may deliver the matching release one
-            // scheduling turn later; forwarding it would type CSI-u text
-            // into the new input owner.
-            self.log_event("swallowing release after application input owner changed");
-            return Ok(());
-        }
-        if let Some(press) = forwarded_press
-            && is_kitty_ctrl_c
-        {
-            // Ctrl-C commonly tears down a full-screen program. A real
-            // terminal can put its press and release in the same read, so
-            // the child cannot report its mode reset before this branch.
-            // Hold only this control-key release for a short handoff
-            // window; ordinary key-up events retain their normal latency.
-            if self
-                .input
-                .defer_kitty_release(press, ctx.raw, self.clock.now_ms())
-            {
-                self.log_event("dropping oldest deferred Kitty release at resource bound");
+        if let Some(press) = forwarded_press {
+            let view = self.release_input_view();
+            if Self::forwarded_input_owner(view) != Some(press) {
+                // An application can change while its release is in flight.
+                // Lector must not deliver the release to a new input owner.
+                self.log_event("swallowing release after application input owner changed");
+                return Ok(());
             }
-            self.log_event("deferring Ctrl-C release across possible application handoff");
-            return Ok(());
+            if press.kitty_keyboard_flags & 2 != 0
+                && (is_kitty_ctrl_c || scope != InputScope::Normal)
+            {
+                // Retain the child's encoding even when the popup owns the
+                // normal keyboard route.
+                let screen = view.model().live_screen();
+                let bytes = ctx.key.kitty_child_bytes(
+                    ctx.raw,
+                    press.kitty_keyboard_flags,
+                    screen.application_cursor(),
+                    screen.application_keypad(),
+                );
+                if is_kitty_ctrl_c {
+                    // The child may reset its input mode after the press.
+                    // Give it a short handoff window before sending key-up.
+                    if self
+                        .input
+                        .defer_kitty_release(press, &bytes, self.clock.now_ms())
+                    {
+                        self.log_event("dropping oldest deferred Kitty release at resource bound");
+                    }
+                    self.log_event("deferring Ctrl-C release across possible application handoff");
+                } else {
+                    self.write_tracked_release(press.owner.route, &bytes, pty_out)?;
+                    if press.owner.route == ForwardedInputTarget::RootPty {
+                        pty_out.flush()?;
+                    }
+                }
+                return Ok(());
+            }
         }
-        self.dispatch_key_to_view(sr, ctx.key, ctx.raw, pty_out, term_out)
+        if scope == InputScope::Normal {
+            self.dispatch_key_to_view(sr, ctx.key, ctx.raw, pty_out, term_out)?;
+        }
+        Ok(())
     }
 
     fn resolve_key_binding(
@@ -676,9 +714,8 @@ impl App {
                 screen.screen,
             )
         };
-        let kitty_press_mode =
-            (!key.is_release() && input.starts_with(b"\x1b[") && input.ends_with(b"u"))
-                .then_some(child_kitty_keyboard_flags);
+        let track_press = !key.is_release()
+            && (child_kitty_keyboard_flags & 2 != 0 || is_kitty_key_encoding(input));
         let history_navigation = !key.is_release()
             && event.modifiers.is_empty()
             && matches!(event.code, KeyCode::Up | KeyCode::Down);
@@ -726,26 +763,12 @@ impl App {
                 _ => sr.clear_pending_forwarded_text(),
             }
         }
-        if let Some(mode) = kitty_press_mode {
-            let target = match &action {
-                views::ViewAction::PtyInput => Some(ForwardedInputTarget::RootPty),
-                views::ViewAction::TmuxInput {
-                    connection_id,
-                    pane_id,
-                    ..
-                } => Some(ForwardedInputTarget::TmuxPane {
-                    connection_id: *connection_id,
-                    pane_id: *pane_id,
-                }),
-                _ => None,
-            };
-            if let Some(target) = target {
-                self.input.record_forwarded_key_press(
-                    (event.code, event.modifiers, event.state),
-                    target,
-                    mode,
-                );
-            }
+        if track_press
+            && forwarded
+            && let Some(press) = Self::forwarded_input_owner(self.view_stack.active_mut())
+        {
+            self.input
+                .record_forwarded_key_press((event.code, event.modifiers, event.state), press);
         }
         if matches!(
             &action,
@@ -766,36 +789,63 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn active_forwarded_input_target(&mut self) -> Option<(ForwardedInputTarget, u8)> {
-        if self.view_stack.active_mut().kind() == views::ViewKind::Terminal {
-            let mode = self
-                .view_stack
-                .active_mut()
-                .model()
-                .live_screen()
-                .kitty_keyboard_flags();
-            return Some((ForwardedInputTarget::RootPty, mode));
-        }
-        let view = self.view_stack.active_tmux_connection_mut()?;
-        let connection_id = view.connection_id();
-        let pane_id = view.active_input_pane()?;
-        let mode = view.model().live_screen().kitty_keyboard_flags();
-        Some((
+    pub(super) fn forwarded_input_owner(
+        view: &mut dyn ViewController,
+    ) -> Option<ForwardedKeyPress> {
+        let route = if view.kind() == views::ViewKind::Terminal {
+            ForwardedInputTarget::RootPty
+        } else {
+            let connection = view.as_any().downcast_ref::<views::TmuxConnectionView>()?;
             ForwardedInputTarget::TmuxPane {
-                connection_id,
-                pane_id,
+                connection_id: connection.connection_id(),
+                pane_id: connection.active_input_pane()?,
+            }
+        };
+        let model = view.model();
+        Some(ForwardedKeyPress {
+            owner: ApplicationInputOwner {
+                route,
+                view_id: model.view_id(),
+                application_context_epoch: model.application_context_epoch(),
             },
-            mode,
-        ))
+            kitty_keyboard_flags: model.live_screen().kitty_keyboard_flags(),
+        })
+    }
+
+    fn release_input_view(&mut self) -> &mut dyn ViewController {
+        if self.active_paste_confirmation().is_some() {
+            self.view_stack.base_mut()
+        } else {
+            self.view_stack.active_mut()
+        }
     }
 
     fn should_quarantine_kitty_ctrl_c(&mut self) -> bool {
         if !self.input.has_kitty_ctrl_c_handoff() {
             return false;
         }
-        let current_target = self.active_forwarded_input_target();
+        let current_target = Self::forwarded_input_owner(self.release_input_view())
+            .map(|press| (press.owner.route, press.kitty_keyboard_flags));
         self.input
             .should_quarantine_kitty_ctrl_c(self.clock.now_ms(), current_target)
+    }
+
+    fn write_tracked_release(
+        &mut self,
+        route: ForwardedInputTarget,
+        bytes: &[u8],
+        pty_out: &mut dyn Write,
+    ) -> Result<()> {
+        self.log_bytes("forwarding tracked key release", bytes);
+        match route {
+            ForwardedInputTarget::RootPty => pty_out.write_all(bytes)?,
+            ForwardedInputTarget::TmuxPane {
+                connection_id,
+                pane_id,
+            } => self.tmux.queue_input(connection_id, pane_id, bytes)?,
+        }
+        self.input.record_stdin_update(self.clock.now_ms());
+        Ok(())
     }
 
     pub(super) fn flush_deferred_kitty_releases(&mut self, pty_out: &mut dyn Write) -> Result<()> {
@@ -806,9 +856,7 @@ impl App {
             let Some(release) = self.input.pop_deferred_kitty_release() else {
                 break;
             };
-            if self.active_forwarded_input_target()
-                != Some((release.target, release.kitty_keyboard_flags))
-            {
+            if Self::forwarded_input_owner(self.release_input_view()) != Some(release.press) {
                 self.log_event("discarding deferred release after application handoff");
                 continue;
             }
@@ -816,20 +864,9 @@ impl App {
                 self.input.requeue_deferred_kitty_release(release);
                 continue;
             }
-            self.log_bytes("forwarding deferred Kitty release", &release.bytes);
-            match release.target {
-                ForwardedInputTarget::RootPty => {
-                    pty_out.write_all(&release.bytes)?;
-                    wrote_root_pty = true;
-                }
-                ForwardedInputTarget::TmuxPane {
-                    connection_id,
-                    pane_id,
-                } => self
-                    .tmux
-                    .queue_input(connection_id, pane_id, &release.bytes)?,
-            }
-            self.input.record_stdin_update(now_ms);
+            let route = release.press.owner.route;
+            self.write_tracked_release(route, &release.bytes, pty_out)?;
+            wrote_root_pty |= route == ForwardedInputTarget::RootPty;
         }
         if wrote_root_pty {
             pty_out.flush()?;

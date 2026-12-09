@@ -1842,9 +1842,9 @@ mod stabilization_tests {
 #[cfg(test)]
 mod wake_deadline_tests {
     use super::{
-        App, Clock, DeferredKittyRelease, ExpectedTmuxReply, ForwardedInputTarget,
-        GracefulTeardownMode, PendingDirectGatewayInput, PendingForceAbandon,
-        PendingGracefulTeardown, PendingTmuxCommand, PendingTmuxCommandKind,
+        App, ApplicationInputOwner, Clock, DeferredKittyRelease, ExpectedTmuxReply,
+        ForwardedInputTarget, ForwardedKeyPress, GracefulTeardownMode, PendingDirectGatewayInput,
+        PendingForceAbandon, PendingGracefulTeardown, PendingTmuxCommand, PendingTmuxCommandKind,
     };
     use crate::{
         output_scheduler::OutputSchedulerConfig,
@@ -1969,8 +1969,14 @@ mod wake_deadline_tests {
         app.presentation.pending_view_announcement = false;
         app.input
             .push_deferred_kitty_release_for_test(DeferredKittyRelease {
-                target: ForwardedInputTarget::RootPty,
-                kitty_keyboard_flags: 1,
+                press: ForwardedKeyPress {
+                    owner: ApplicationInputOwner {
+                        route: ForwardedInputTarget::RootPty,
+                        view_id: crate::presentation::ViewId(1),
+                        application_context_epoch: 1,
+                    },
+                    kitty_keyboard_flags: 1,
+                },
                 bytes: b"\x1b[97;1:3u".to_vec(),
                 release_at_ms: 250,
             });

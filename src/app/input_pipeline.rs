@@ -18,15 +18,21 @@ pub(super) enum ForwardedInputTarget {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ApplicationInputOwner {
+    pub(super) route: ForwardedInputTarget,
+    pub(super) view_id: ViewId,
+    pub(super) application_context_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ForwardedKeyPress {
-    pub(super) target: ForwardedInputTarget,
+    pub(super) owner: ApplicationInputOwner,
     pub(super) kitty_keyboard_flags: u8,
 }
 
 pub(super) struct DeferredKittyRelease {
-    pub(super) target: ForwardedInputTarget,
-    pub(super) kitty_keyboard_flags: u8,
+    pub(super) press: ForwardedKeyPress,
     pub(super) bytes: Vec<u8>,
     pub(super) release_at_ms: u128,
 }
@@ -35,6 +41,13 @@ pub(super) struct DeferredKittyRelease {
 pub(super) struct KittyInputHandoff {
     pub(super) target: ForwardedInputTarget,
     pub(super) deadline_ms: u128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputScope {
+    Normal,
+    Confirmation(ViewId),
+    ReleasesOnly,
 }
 
 pub(super) enum PendingInputStep {
@@ -63,6 +76,7 @@ pub(super) enum ReleaseTracking {
 /// lifecycle state on behalf of `App`.
 pub(super) struct InputPipeline {
     pending_input: VecDeque<u8>,
+    input_scope: InputScope,
     osc_scan_cursor: usize,
     pending_input_last_at: Option<u128>,
     pending_input_timeout_ms: u128,
@@ -82,6 +96,7 @@ impl InputPipeline {
     pub(super) fn new() -> Self {
         Self {
             pending_input: VecDeque::new(),
+            input_scope: InputScope::Normal,
             osc_scan_cursor: 0,
             pending_input_last_at: None,
             pending_input_timeout_ms: DEFAULT_LEGACY_ESCAPE_TIMEOUT_MS,
@@ -132,6 +147,17 @@ impl InputPipeline {
             .take()
             .expect("physical paste completed");
         Some(paste.into_contents())
+    }
+
+    /// A partial sequence or paste frame keeps its original dispatch scope.
+    /// When the scope changes mid-frame, only an owed key release is safe.
+    pub(super) fn input_scope(&mut self, incoming: InputScope) -> InputScope {
+        if self.pending_input.is_empty() && self.physical_paste.is_none() {
+            self.input_scope = incoming;
+        } else if self.input_scope != incoming {
+            self.input_scope = InputScope::ReleasesOnly;
+        }
+        self.input_scope
     }
 
     pub(super) fn push_pending_byte(&mut self, byte: u8, now_ms: u128, timeout_ms: u128) {
@@ -302,19 +328,17 @@ impl InputPipeline {
         self.view_transition_key_presses.remove(&key_id);
     }
 
-    pub(super) fn record_forwarded_key_press(
-        &mut self,
-        key_id: KeyId,
-        target: ForwardedInputTarget,
-        kitty_keyboard_flags: u8,
-    ) {
-        self.forwarded_key_presses.insert(
-            key_id,
-            ForwardedKeyPress {
-                target,
-                kitty_keyboard_flags,
-            },
-        );
+    pub(super) fn consume_modal_key(&mut self, key_id: KeyId, kind: KeyEventKind) {
+        if kind == KeyEventKind::Press {
+            self.clear_key_tracking(key_id);
+        }
+        if !self.forwarded_key_presses.contains_key(&key_id) {
+            self.mark_key_consumed(key_id);
+        }
+    }
+
+    pub(super) fn record_forwarded_key_press(&mut self, key_id: KeyId, press: ForwardedKeyPress) {
+        self.forwarded_key_presses.insert(key_id, press);
     }
 
     pub(super) fn take_key_release(&mut self, key_id: KeyId) -> ReleaseTracking {
@@ -345,8 +369,7 @@ impl InputPipeline {
         };
         self.deferred_kitty_releases
             .push_back(DeferredKittyRelease {
-                target: press.target,
-                kitty_keyboard_flags: press.kitty_keyboard_flags,
+                press,
                 bytes: bytes.to_vec(),
                 release_at_ms: now_ms.saturating_add(KITTY_CTRL_C_RELEASE_HANDOFF_MS),
             });
@@ -585,7 +608,11 @@ mod tests {
         assert_eq!(pipeline.next_deadline_ms(100), Some(130));
 
         let press = ForwardedKeyPress {
-            target: ForwardedInputTarget::RootPty,
+            owner: ApplicationInputOwner {
+                route: ForwardedInputTarget::RootPty,
+                view_id: ViewId(1),
+                application_context_epoch: 1,
+            },
             kitty_keyboard_flags: 1,
         };
         assert!(!pipeline.defer_kitty_release(press, b"\x1b[99;5:3u", 105));

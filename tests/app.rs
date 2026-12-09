@@ -3218,6 +3218,127 @@ fn physical_terminal_keeps_paste_framing_through_confirmation() {
 }
 
 #[test]
+fn paste_confirmation_filters_typeahead_and_delivers_owed_releases() {
+    const PASTE: &[u8] = b"\x1b[200~a\nb\x1b[201~";
+    const OPENING_RELEASE: &[u8] = b"\x1b[97;1:3u";
+    const CLOSING_RELEASE: &[u8] = b"\x1b[1;1:3D";
+
+    for split in 0..=OPENING_RELEASE.len() {
+        let (mut app, mut sr, _recorder, _clock) = make_app();
+        let mut pty_out = Vec::new();
+        let mut term_out = Vec::new();
+        app.handle_pty(&mut sr, b"\x1b[>11u\x1b[?2004h", &mut term_out)
+            .unwrap();
+        let presses = b"\x1b[97;1:1u\x1b[98;1:1u\x1b[1;1:1D";
+        app.handle_stdin(&mut sr, presses, &mut pty_out, &mut term_out)
+            .unwrap();
+        assert_eq!(pty_out, presses);
+        pty_out.clear();
+
+        let opening_read = [PASTE, b"\r", &OPENING_RELEASE[..split]].concat();
+        app.handle_stdin(&mut sr, &opening_read, &mut pty_out, &mut term_out)
+            .unwrap();
+        assert!(app.has_overlay(), "opening typeahead confirmed the paste");
+        app.handle_stdin(
+            &mut sr,
+            &OPENING_RELEASE[split..],
+            &mut pty_out,
+            &mut term_out,
+        )
+        .unwrap();
+        assert_eq!(pty_out, OPENING_RELEASE);
+        pty_out.clear();
+
+        app.handle_stdin(
+            &mut sr,
+            b"\x1b[98;1:2u\x1b[98;1:3u\x1b[99;1:1u\x1b[99;1:3u",
+            &mut pty_out,
+            &mut term_out,
+        )
+        .unwrap();
+        assert_eq!(
+            pty_out, b"\x1b[98;1:3u",
+            "the active popup owns only new presses"
+        );
+        pty_out.clear();
+
+        let closing_read = [b"\x1b[13;1:1uignored".as_slice(), &CLOSING_RELEASE[..5]].concat();
+        app.handle_stdin(&mut sr, &closing_read, &mut pty_out, &mut term_out)
+            .unwrap();
+        assert!(!app.has_overlay());
+        assert_eq!(pty_out, PASTE);
+        app.handle_stdin(
+            &mut sr,
+            &[&CLOSING_RELEASE[5..], b"\x1b[13;1:3u"].concat(),
+            &mut pty_out,
+            &mut term_out,
+        )
+        .unwrap();
+        assert_eq!(pty_out, [PASTE, CLOSING_RELEASE].concat());
+    }
+}
+
+#[test]
+fn split_confirmation_typeahead_cannot_answer_the_popup() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~\x1b[13;",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    app.handle_stdin(&mut sr, b"1:1u", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(app.has_overlay());
+    assert!(pty_out.is_empty());
+
+    app.handle_stdin(&mut sr, b"\r", &mut pty_out, &mut term_out)
+        .unwrap();
+    assert!(!app.has_overlay());
+    assert_eq!(pty_out, b"a\nb");
+}
+
+#[test]
+fn paste_confirmation_does_not_release_to_another_application_context_or_mode() {
+    for handoff in [b"\x1b[?1049h".as_slice(), b"\x1b[=3u"] {
+        let (mut app, mut sr, _recorder, _clock) = make_app();
+        let mut pty_out = Vec::new();
+        let mut term_out = Vec::new();
+        app.handle_pty(&mut sr, b"\x1b[>11u", &mut term_out)
+            .unwrap();
+        let presses = b"\x1b[97;1:1u\x1b[98;1:1u";
+        app.handle_stdin(&mut sr, presses, &mut pty_out, &mut term_out)
+            .unwrap();
+        assert_eq!(pty_out, presses);
+        pty_out.clear();
+
+        app.handle_stdin(
+            &mut sr,
+            b"\x1b[200~a\nb\x1b[201~",
+            &mut pty_out,
+            &mut term_out,
+        )
+        .unwrap();
+        assert!(app.has_overlay());
+        app.handle_pty(&mut sr, handoff, &mut term_out).unwrap();
+        app.handle_stdin(&mut sr, b"\x1b[97;1:3u", &mut pty_out, &mut term_out)
+            .unwrap();
+        app.handle_stdin(
+            &mut sr,
+            b"\x1b[27;1:1u\x1b[98;1:3u",
+            &mut pty_out,
+            &mut term_out,
+        )
+        .unwrap();
+        assert!(!app.has_overlay());
+        assert!(pty_out.is_empty());
+    }
+}
+
+#[test]
 fn split_physical_paste_is_never_forwarded_as_timed_out_key_input() {
     let (mut app, mut sr, _recorder, clock) = make_app();
     let mut pty_out = Vec::new();

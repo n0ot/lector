@@ -236,7 +236,7 @@ fn is_extended_key_encoding(event: KeyEvent, raw: &[u8]) -> bool {
             .is_some_and(|body| body.ends_with(b"~"))
 }
 
-fn is_kitty_key_encoding(raw: &[u8]) -> bool {
+pub(crate) fn is_kitty_key_encoding(raw: &[u8]) -> bool {
     raw.strip_prefix(b"\x1B[")
         .or_else(|| raw.strip_prefix(b"\x9B"))
         .is_some_and(|body| body.ends_with(b"u") || body.contains(&b':'))
