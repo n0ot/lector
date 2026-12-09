@@ -3337,6 +3337,49 @@ fn paste_confirmation_keeps_key_ownership_when_modifiers_change() {
 }
 
 #[test]
+fn paste_confirmation_quarantines_modal_key_repeats_until_release_or_new_press() {
+    let (mut app, mut sr, _recorder, _clock) = make_app();
+    let mut pty_out = Vec::new();
+    let mut term_out = Vec::new();
+    app.handle_pty(&mut sr, b"\x1b[>15u", &mut term_out)
+        .unwrap();
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[200~a\nb\x1b[201~",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+
+    // Enter answers the popup. The key press in its read's discarded
+    // suffix also stays away from the application for its entire cycle.
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[13;1:1u\x1b[97;1:1u\x1b[98;1:1u",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    assert!(!app.has_overlay());
+    assert_eq!(pty_out, b"a\nb");
+    pty_out.clear();
+
+    app.handle_stdin(
+        &mut sr,
+        b"\x1b[13;1:2u\x1b[97;1:2u\x1b[98;1:2u\x1b[13;1:3u\x1b[97;1:3u",
+        &mut pty_out,
+        &mut term_out,
+    )
+    .unwrap();
+    assert!(pty_out.is_empty());
+
+    let fresh = b"\x1b[13;1:1u\x1b[13;1:2u\x1b[13;1:3u\x1b[98;1:1u\x1b[98;1:3u";
+    app.handle_stdin(&mut sr, fresh, &mut pty_out, &mut term_out)
+        .unwrap();
+    assert_eq!(pty_out, fresh);
+}
+
+#[test]
 fn startup_probe_carries_confirmation_typeahead_scope_across_reads() {
     let (mut app, mut sr, _recorder, _clock) = make_app();
     let mut pty_out = Vec::new();

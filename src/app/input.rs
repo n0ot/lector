@@ -292,6 +292,9 @@ impl App {
             }
             return Ok(());
         }
+        if self.input.suppress_modal_repeat(key_id, key_event.kind) {
+            return Ok(());
+        }
         if key_event.kind != KeyEventKind::Release
             && self.cancel_lua_reader_for_key(sr, pty_out, term_out)?
         {

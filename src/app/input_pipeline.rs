@@ -81,6 +81,12 @@ pub(super) enum PendingInputStep {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsumedKeyPress {
+    Binding,
+    Modal,
+}
+
 pub(super) enum ReleaseTracking {
     SwallowConsumed,
     Forwarded(Option<ForwardedKeyPress>),
@@ -98,7 +104,7 @@ pub(super) struct InputPipeline {
     pending_input_timeout_ms: u128,
     physical_paste: Option<PhysicalPaste>,
     pub(super) pending_paste: Option<PendingPaste>,
-    consumed_key_presses: HashSet<KeyId>,
+    consumed_key_presses: HashMap<KeyId, ConsumedKeyPress>,
     view_transition_key_presses: HashSet<KeyId>,
     forwarded_key_presses: HashMap<KeyId, ForwardedKeyPress>,
     deferred_kitty_releases: VecDeque<DeferredKittyRelease>,
@@ -119,7 +125,7 @@ impl InputPipeline {
             pending_input_timeout_ms: DEFAULT_LEGACY_ESCAPE_TIMEOUT_MS,
             physical_paste: None,
             pending_paste: None,
-            consumed_key_presses: HashSet::new(),
+            consumed_key_presses: HashMap::new(),
             view_transition_key_presses: HashSet::new(),
             forwarded_key_presses: HashMap::new(),
             deferred_kitty_releases: VecDeque::new(),
@@ -324,7 +330,8 @@ impl InputPipeline {
     }
 
     pub(super) fn mark_key_consumed(&mut self, key_id: KeyId) {
-        self.consumed_key_presses.insert(key_id);
+        self.consumed_key_presses
+            .insert(key_id, ConsumedKeyPress::Binding);
     }
 
     pub(super) fn unmark_key_consumed(&mut self, key_id: KeyId) {
@@ -350,8 +357,21 @@ impl InputPipeline {
             self.clear_key_tracking(key_id);
         }
         if !self.forwarded_key_presses.contains_key(&key_id) {
-            self.mark_key_consumed(key_id);
+            self.consumed_key_presses
+                .insert(key_id, ConsumedKeyPress::Modal);
         }
+    }
+
+    /// A popup or discarded typeahead can still own a key after the input
+    /// scope ends. A fresh press starts a new lifecycle.
+    pub(super) fn suppress_modal_repeat(&mut self, key_id: KeyId, kind: KeyEventKind) -> bool {
+        if self.consumed_key_presses.get(&key_id) != Some(&ConsumedKeyPress::Modal) {
+            return false;
+        }
+        if kind == KeyEventKind::Press {
+            self.consumed_key_presses.remove(&key_id);
+        }
+        kind == KeyEventKind::Repeat
     }
 
     pub(super) fn record_forwarded_key_press(&mut self, key_id: KeyId, press: ForwardedKeyPress) {
@@ -360,7 +380,7 @@ impl InputPipeline {
 
     pub(super) fn take_key_release(&mut self, key_id: KeyId) -> ReleaseTracking {
         let forwarded_press = self.forwarded_key_presses.remove(&key_id);
-        let command_consumed = self.consumed_key_presses.remove(&key_id);
+        let command_consumed = self.consumed_key_presses.remove(&key_id).is_some();
         let transition_consumed = self.view_transition_key_presses.remove(&key_id);
         if command_consumed || transition_consumed {
             ReleaseTracking::SwallowConsumed
