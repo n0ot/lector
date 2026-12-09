@@ -23,12 +23,14 @@ print(json.dumps({'args': sys.argv[1:], 'target': os.environ['CARGO_BUILD_TARGET
                   'static': os.environ.get('LECTOR_STATIC'),
                   'rustflags': os.environ.get('RUSTFLAGS'),
                   'encoded': os.environ.get('CARGO_ENCODED_RUSTFLAGS'),
+                  'wrapper': os.environ.get('CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'),
                   'cc': os.environ.get('CC_' + os.environ['CARGO_BUILD_TARGET'].replace('-', '_'))}))
 """)
             compiler.chmod(0o755)
             cargo.chmod(0o755)
             env = {key: value for key, value in os.environ.items()
                    if key not in ('CARGO_BUILD_TARGET', 'LECTOR_ZIG_CC_TARGET',
+                                  'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER',
                                   'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS')
                    and not key.startswith('CC_')}
             env.update(PATH=f"{root}:{env['PATH']}", FIXTURE_HOST=host)
@@ -49,6 +51,7 @@ print(json.dumps({'args': sys.argv[1:], 'target': os.environ['CARGO_BUILD_TARGET
                 self.assertEqual(call['static'], '1')
                 self.assertIn('target-feature=+crt-static', call['rustflags'])
                 self.assertEqual(call['cc'], str(ROOT / 'scripts/zig-cc'))
+                self.assertEqual(call['wrapper'], str(ROOT / 'scripts/rustc-static-linux'))
                 self.assertEqual(call['args'], ['build', '--locked'])
 
     def test_explicit_target_controls_native_dependencies_and_nested_cargo(self):
@@ -60,6 +63,7 @@ print(json.dumps({'args': sys.argv[1:], 'target': os.environ['CARGO_BUILD_TARGET
             call = json.loads(result.stdout)
             self.assertEqual(call['target'], 'aarch64-unknown-linux-musl')
             self.assertEqual(call['zig'], 'aarch64-linux-musl')
+            self.assertEqual(call['wrapper'], str(ROOT / 'scripts/rustc-static-linux'))
 
     def test_program_arguments_cannot_change_build_target(self):
         result = self.run_helper('x86_64-unknown-linux-gnu',
@@ -85,6 +89,7 @@ print(json.dumps({'args': sys.argv[1:], 'target': os.environ['CARGO_BUILD_TARGET
         self.assertEqual(call['target'], 'x86_64-alpine-linux-musl')
         self.assertIsNone(call['zig'])
         self.assertIsNone(call['cc'])
+        self.assertIsNone(call['wrapper'])
 
     def test_unsupported_abi_host_or_incomplete_target_never_calls_cargo(self):
         for host, args, target in [('x86_64-unknown-linux-gnu', ['build'], 'x86_64-unknown-linux-gnu'),

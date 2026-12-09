@@ -42,6 +42,7 @@ case "$CARGO_BUILD_TARGET" in
         export LECTOR_ZIG_CC_TARGET=${CARGO_BUILD_TARGET/-unknown/}
         export CC_aarch64_unknown_linux_musl="$repo_dir/scripts/zig-cc"
         export CC_x86_64_unknown_linux_musl="$repo_dir/scripts/zig-cc"
+        export CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER="$repo_dir/scripts/rustc-static-linux"
         ;;
     aarch64-alpine-linux-musl|x86_64-alpine-linux-musl)
         # Alpine's packaged Rust uses the distribution's native musl linker.
