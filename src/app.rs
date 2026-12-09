@@ -29,7 +29,7 @@ use std::{
     sync::{Arc, LazyLock},
     time,
 };
-use terminput::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+use terminput::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 mod deferred_tmux_output;
 mod input;
@@ -1842,9 +1842,9 @@ mod stabilization_tests {
 #[cfg(test)]
 mod wake_deadline_tests {
     use super::{
-        App, Clock, DeferredKittyRelease, ExpectedTmuxReply, ForwardedInputTarget,
-        GracefulTeardownMode, PendingDirectGatewayInput, PendingForceAbandon,
-        PendingGracefulTeardown, PendingTmuxCommand, PendingTmuxCommandKind,
+        App, ApplicationInputOwner, ApplicationKeyTarget, Clock, DeferredKittyRelease,
+        ExpectedTmuxReply, ForwardedInputTarget, GracefulTeardownMode, PendingDirectGatewayInput,
+        PendingForceAbandon, PendingGracefulTeardown, PendingTmuxCommand, PendingTmuxCommandKind,
     };
     use crate::{
         output_scheduler::OutputSchedulerConfig,
@@ -1969,8 +1969,14 @@ mod wake_deadline_tests {
         app.presentation.pending_view_announcement = false;
         app.input
             .push_deferred_kitty_release_for_test(DeferredKittyRelease {
-                target: ForwardedInputTarget::RootPty,
-                kitty_keyboard_flags: 1,
+                target: ApplicationKeyTarget {
+                    owner: ApplicationInputOwner {
+                        route: ForwardedInputTarget::RootPty,
+                        view_id: crate::presentation::ViewId(1),
+                        application_context_epoch: 1,
+                    },
+                    kitty_keyboard_flags: 1,
+                },
                 bytes: b"\x1b[97;1:3u".to_vec(),
                 release_at_ms: 250,
             });

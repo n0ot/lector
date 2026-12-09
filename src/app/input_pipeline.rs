@@ -7,7 +7,7 @@ use super::*;
 use smallvec::{SmallVec, smallvec};
 
 pub(super) type RawBytes = SmallVec<[u8; 64]>;
-pub(super) type KeyId = (KeyCode, KeyModifiers, KeyEventState);
+pub(super) type KeyId = (KeyCode, bool);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ForwardedInputTarget {
@@ -18,15 +18,26 @@ pub(super) enum ForwardedInputTarget {
     },
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ForwardedKeyPress {
-    pub(super) target: ForwardedInputTarget,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ApplicationInputOwner {
+    pub(super) route: ForwardedInputTarget,
+    pub(super) view_id: ViewId,
+    pub(super) application_context_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ApplicationKeyTarget {
+    pub(super) owner: ApplicationInputOwner,
     pub(super) kitty_keyboard_flags: u8,
 }
 
+pub(super) struct ForwardedKeyPress {
+    pub(super) target: ApplicationKeyTarget,
+    pub(super) defer_release: bool,
+}
+
 pub(super) struct DeferredKittyRelease {
-    pub(super) target: ForwardedInputTarget,
-    pub(super) kitty_keyboard_flags: u8,
+    pub(super) target: ApplicationKeyTarget,
     pub(super) bytes: Vec<u8>,
     pub(super) release_at_ms: u128,
 }
@@ -35,6 +46,23 @@ pub(super) struct DeferredKittyRelease {
 pub(super) struct KittyInputHandoff {
     pub(super) target: ForwardedInputTarget,
     pub(super) deadline_ms: u128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputScope {
+    Normal,
+    Confirmation(ViewId),
+    ReleasesOnly,
+}
+
+impl InputScope {
+    pub(super) fn intersect(self, other: Self) -> Self {
+        if self == other {
+            self
+        } else {
+            Self::ReleasesOnly
+        }
+    }
 }
 
 pub(super) enum PendingInputStep {
@@ -53,6 +81,12 @@ pub(super) enum PendingInputStep {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsumedKeyPress {
+    Binding,
+    Modal,
+}
+
 pub(super) enum ReleaseTracking {
     SwallowConsumed,
     Forwarded(Option<ForwardedKeyPress>),
@@ -63,12 +97,14 @@ pub(super) enum ReleaseTracking {
 /// lifecycle state on behalf of `App`.
 pub(super) struct InputPipeline {
     pending_input: VecDeque<u8>,
+    input_scope: InputScope,
+    pub(super) probe_input_scope: InputScope,
     osc_scan_cursor: usize,
     pending_input_last_at: Option<u128>,
     pending_input_timeout_ms: u128,
     physical_paste: Option<PhysicalPaste>,
     pub(super) pending_paste: Option<PendingPaste>,
-    consumed_key_presses: HashSet<KeyId>,
+    consumed_key_presses: HashMap<KeyId, ConsumedKeyPress>,
     view_transition_key_presses: HashSet<KeyId>,
     forwarded_key_presses: HashMap<KeyId, ForwardedKeyPress>,
     deferred_kitty_releases: VecDeque<DeferredKittyRelease>,
@@ -82,12 +118,14 @@ impl InputPipeline {
     pub(super) fn new() -> Self {
         Self {
             pending_input: VecDeque::new(),
+            input_scope: InputScope::Normal,
+            probe_input_scope: InputScope::Normal,
             osc_scan_cursor: 0,
             pending_input_last_at: None,
             pending_input_timeout_ms: DEFAULT_LEGACY_ESCAPE_TIMEOUT_MS,
             physical_paste: None,
             pending_paste: None,
-            consumed_key_presses: HashSet::new(),
+            consumed_key_presses: HashMap::new(),
             view_transition_key_presses: HashSet::new(),
             forwarded_key_presses: HashMap::new(),
             deferred_kitty_releases: VecDeque::new(),
@@ -132,6 +170,17 @@ impl InputPipeline {
             .take()
             .expect("physical paste completed");
         Some(paste.into_contents())
+    }
+
+    /// A partial sequence or paste frame keeps its original dispatch scope.
+    /// When the scope changes mid-frame, only an owed key release is safe.
+    pub(super) fn input_scope(&mut self, incoming: InputScope) -> InputScope {
+        if self.pending_input.is_empty() && self.physical_paste.is_none() {
+            self.input_scope = incoming;
+        } else {
+            self.input_scope = self.input_scope.intersect(incoming);
+        }
+        self.input_scope
     }
 
     pub(super) fn push_pending_byte(&mut self, byte: u8, now_ms: u128, timeout_ms: u128) {
@@ -281,7 +330,8 @@ impl InputPipeline {
     }
 
     pub(super) fn mark_key_consumed(&mut self, key_id: KeyId) {
-        self.consumed_key_presses.insert(key_id);
+        self.consumed_key_presses
+            .insert(key_id, ConsumedKeyPress::Binding);
     }
 
     pub(super) fn unmark_key_consumed(&mut self, key_id: KeyId) {
@@ -302,24 +352,35 @@ impl InputPipeline {
         self.view_transition_key_presses.remove(&key_id);
     }
 
-    pub(super) fn record_forwarded_key_press(
-        &mut self,
-        key_id: KeyId,
-        target: ForwardedInputTarget,
-        kitty_keyboard_flags: u8,
-    ) {
-        self.forwarded_key_presses.insert(
-            key_id,
-            ForwardedKeyPress {
-                target,
-                kitty_keyboard_flags,
-            },
-        );
+    pub(super) fn consume_modal_key(&mut self, key_id: KeyId, kind: KeyEventKind) {
+        if kind == KeyEventKind::Press {
+            self.clear_key_tracking(key_id);
+        }
+        if !self.forwarded_key_presses.contains_key(&key_id) {
+            self.consumed_key_presses
+                .insert(key_id, ConsumedKeyPress::Modal);
+        }
+    }
+
+    /// A popup or discarded typeahead can still own a key after the input
+    /// scope ends. A fresh press starts a new lifecycle.
+    pub(super) fn suppress_modal_repeat(&mut self, key_id: KeyId, kind: KeyEventKind) -> bool {
+        if self.consumed_key_presses.get(&key_id) != Some(&ConsumedKeyPress::Modal) {
+            return false;
+        }
+        if kind == KeyEventKind::Press {
+            self.consumed_key_presses.remove(&key_id);
+        }
+        kind == KeyEventKind::Repeat
+    }
+
+    pub(super) fn record_forwarded_key_press(&mut self, key_id: KeyId, press: ForwardedKeyPress) {
+        self.forwarded_key_presses.insert(key_id, press);
     }
 
     pub(super) fn take_key_release(&mut self, key_id: KeyId) -> ReleaseTracking {
         let forwarded_press = self.forwarded_key_presses.remove(&key_id);
-        let command_consumed = self.consumed_key_presses.remove(&key_id);
+        let command_consumed = self.consumed_key_presses.remove(&key_id).is_some();
         let transition_consumed = self.view_transition_key_presses.remove(&key_id);
         if command_consumed || transition_consumed {
             ReleaseTracking::SwallowConsumed
@@ -333,7 +394,7 @@ impl InputPipeline {
     /// `MAX_DEFERRED_KITTY_RELEASES`.
     pub(super) fn defer_kitty_release(
         &mut self,
-        press: ForwardedKeyPress,
+        target: ApplicationKeyTarget,
         bytes: &[u8],
         now_ms: u128,
     ) -> bool {
@@ -345,8 +406,7 @@ impl InputPipeline {
         };
         self.deferred_kitty_releases
             .push_back(DeferredKittyRelease {
-                target: press.target,
-                kitty_keyboard_flags: press.kitty_keyboard_flags,
+                target,
                 bytes: bytes.to_vec(),
                 release_at_ms: now_ms.saturating_add(KITTY_CTRL_C_RELEASE_HANDOFF_MS),
             });
@@ -584,11 +644,15 @@ mod tests {
         pipeline.push_pending_byte(b'\x1B', 100, 30);
         assert_eq!(pipeline.next_deadline_ms(100), Some(130));
 
-        let press = ForwardedKeyPress {
-            target: ForwardedInputTarget::RootPty,
+        let target = ApplicationKeyTarget {
+            owner: ApplicationInputOwner {
+                route: ForwardedInputTarget::RootPty,
+                view_id: ViewId(1),
+                application_context_epoch: 1,
+            },
             kitty_keyboard_flags: 1,
         };
-        assert!(!pipeline.defer_kitty_release(press, b"\x1b[99;5:3u", 105));
+        assert!(!pipeline.defer_kitty_release(target, b"\x1b[99;5:3u", 105));
         assert_eq!(
             pipeline.next_deadline_ms(105),
             Some(130.min(105 + KITTY_CTRL_C_RELEASE_HANDOFF_MS))

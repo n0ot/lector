@@ -57,6 +57,10 @@ impl ViewStack {
             .as_mut()
     }
 
+    pub(crate) fn base_mut(&mut self) -> &mut dyn ViewController {
+        self.views[self.active_base].as_mut()
+    }
+
     pub fn root_mut(&mut self) -> &mut dyn ViewController {
         self.views
             .first_mut()

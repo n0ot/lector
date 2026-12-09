@@ -47,16 +47,9 @@ impl PhysicalPaste {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct PasteTarget {
-    route: ForwardedInputTarget,
-    view_id: ViewId,
-    application_context_epoch: u64,
-}
-
 pub(super) struct PendingPaste {
     popup: ViewId,
-    target: PasteTarget,
+    target: ApplicationInputOwner,
     contents: String,
 }
 
@@ -67,17 +60,10 @@ pub(super) enum PasteOutcome {
 }
 
 impl App {
-    pub(super) fn application_paste_target(&mut self) -> Option<(PasteTarget, bool)> {
-        let (route, _) = self.active_forwarded_input_target()?;
-        let view = self.view_stack.active_mut().model();
-        Some((
-            PasteTarget {
-                route,
-                view_id: view.view_id(),
-                application_context_epoch: view.application_context_epoch(),
-            },
-            view.live_screen().bracketed_paste(),
-        ))
+    pub(super) fn application_paste_target(&mut self) -> Option<(ApplicationInputOwner, bool)> {
+        let view = self.view_stack.active_mut();
+        let owner = Self::forwarded_input_owner(view)?.owner;
+        Some((owner, view.model().live_screen().bracketed_paste()))
     }
 
     pub(super) fn active_paste_confirmation(&mut self) -> Option<ViewId> {
@@ -113,7 +99,7 @@ impl App {
     pub(super) fn stage_application_paste(
         &mut self,
         sr: &mut ScreenReader,
-        target: PasteTarget,
+        target: ApplicationInputOwner,
         bracketed: bool,
         contents: String,
         pty_out: &mut dyn Write,
@@ -125,12 +111,21 @@ impl App {
             return Ok(PasteOutcome::Rejected(PASTE_UNSAFE_FRAME));
         }
         if classification != PasteControls::Plain {
-            self.show_popup_confirmation(
-                sr,
+            let flags = self
+                .view_stack
+                .active_mut()
+                .model()
+                .live_screen()
+                .kitty_keyboard_flags();
+            let (rows, cols) = self.view_stack.root_mut().model().live_size();
+            let popup = views::PopupView::confirmation(
+                rows,
+                cols,
                 "Pasted text may execute commands. Press Enter to confirm or Escape to cancel.",
                 PASTE_WARNING,
-                term_out,
-            )?;
+            )
+            .retaining_application_key_releases(flags);
+            self.handle_view_action(sr, views::ViewAction::Push(Box::new(popup)), term_out)?;
             let popup = self.view_stack.logical_active_view_id();
             self.input.pending_paste = Some(PendingPaste {
                 popup,

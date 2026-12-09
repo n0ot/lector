@@ -2080,7 +2080,13 @@ impl App {
             .finish_startup_probe_if_timed_out(self.clock.now_ms());
         self.refresh_probed_profile(term_out)?;
         if !released_probe_input.is_empty() {
-            self.handle_filtered_terminal_input(sr, &released_probe_input, pty_out, term_out)?;
+            self.handle_filtered_terminal_input(
+                sr,
+                &released_probe_input,
+                released_probe_input.len(),
+                pty_out,
+                term_out,
+            )?;
         }
         self.flush_application_replies(pty_out)?;
         self.flush_pending_input(sr, pty_out, term_out)?;
