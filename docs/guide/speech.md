@@ -168,8 +168,9 @@ server while speaking on your Mac or Windows machine.
 
 On machines that run Lector, the same speech server is available as
 `lector tts`. Use the standalone `lector-tts` server on a speech host where
-you cannot build Lector, such as Windows. Install it explicitly there with
-Cargo.
+you cannot build Lector, such as Windows. Download the Windows archive from
+[GitHub Releases](https://github.com/n0ot/lector/releases) or install it with
+Cargo:
 
 ```bash
 cargo install --locked lector-tts

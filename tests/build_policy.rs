@@ -141,8 +141,12 @@ fn maintainer_aliases_use_the_same_verified_automatic_bootstrap() {
     assert!(!cargo_config.contains("ghostty-debug"));
     assert!(cargo_config.contains("ghostty-bench"));
     assert!(cargo_config.contains("--package lector-xtask"));
-    assert!(cargo_config.contains("rustc-workspace-wrapper"));
-    assert!(cargo_config.contains("scripts/rustc-static-linux"));
+    assert!(!cargo_config.contains("rustc-workspace-wrapper"));
+    assert!(!cargo_config.contains("scripts/rustc-static-linux"));
+
+    let cargo_musl = include_str!("../scripts/cargo-musl");
+    assert!(cargo_musl.contains("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"));
+    assert!(cargo_musl.contains("scripts/rustc-static-linux"));
 
     let static_wrapper = include_str!("../scripts/rustc-static-linux");
     assert!(static_wrapper.contains("aarch64-unknown-linux-musl"));
@@ -210,6 +214,8 @@ fn maintainer_aliases_use_the_same_verified_automatic_bootstrap() {
     assert!(ci.contains("scripts/cargo-musl build --locked --release"));
     assert!(ci.contains("scripts/check-static-pie"));
     assert!(ci.contains("tests/docker/alpine.Dockerfile"));
+    assert!(ci.contains("windows-tts:"));
+    assert!(ci.contains("cargo build --locked --release -p lector-tts"));
     let alpine = include_str!("docker/alpine.Dockerfile");
     assert!(alpine.contains("FROM alpine:3.24"));
 }

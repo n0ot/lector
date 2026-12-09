@@ -12,7 +12,9 @@ This crate contains two things:
 You only need `lector-tts` when speech runs on a different machine from
 Lector. Lector itself includes the same server as `lector tts`.
 
-Install the standalone server from crates.io:
+On Windows, you can download `lector-tts-x86_64-pc-windows-msvc.zip` from
+[GitHub Releases](https://github.com/n0ot/lector/releases), or install the
+standalone server from crates.io:
 
 ```shell
 cargo install --locked lector-tts

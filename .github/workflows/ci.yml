@@ -43,7 +43,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [changes, macos, linux-native, linux-static, alpine-native]
+    needs: [changes, macos, linux-native, linux-static, alpine-native, windows-tts]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -496,6 +496,70 @@ jobs:
             "$CARGO_TARGET_DIR/release/lector" --version
           '
           # Keep this disposable container alive for rust-cache's post-job pruning.
+
+  windows-tts:
+    needs: changes
+    name: Windows x86-64 lector-tts
+    runs-on: ${{ needs.changes.outputs.build == 'true' && 'windows-2025' || 'ubuntu-24.04' }}
+    env:
+      CARGO_TARGET_DIR: target/cargo
+      CARGO_INCREMENTAL: 0
+    steps:
+      # actions/checkout v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: needs.changes.outputs.build == 'true'
+      - name: Install repository Rust toolchain
+        if: needs.changes.outputs.build == 'true'
+        shell: bash
+        run: >-
+          rustup toolchain install "$(scripts/check-rust-toolchain --channel)"
+          --profile minimal --component clippy,llvm-tools,rustfmt --target x86_64-pc-windows-msvc
+      - name: Verify canonical compiler and native architecture
+        if: needs.changes.outputs.build == 'true'
+        shell: bash
+        run: >-
+          scripts/check-rust-toolchain --host x86_64-pc-windows-msvc
+          --target x86_64-pc-windows-msvc
+      - name: Identify Cargo cache inputs
+        if: needs.changes.outputs.build == 'true'
+        id: cargo-cache-key
+        shell: pwsh
+        run: python .github/scripts/cargo_cache_key.py --target x86_64-pc-windows-msvc --lane windows-tts-release-test
+      - name: Cache Cargo dependencies
+        if: needs.changes.outputs.build == 'true'
+        # Swatinem/rust-cache v2.9.3: prunes workspace binaries and incremental artifacts.
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        continue-on-error: true
+        with:
+          prefix-key: lector-cargo-v1
+          key: ${{ steps.cargo-cache-key.outputs.key }}
+          workspaces: . -> target/cargo
+          cache-bin: false
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
+      - name: Build and inspect release lector-tts
+        if: needs.changes.outputs.build == 'true'
+        id: executable
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release -p lector-tts
+          $artifact = "target/cargo/release/lector-tts.exe"
+          & $artifact --version
+          "path=$artifact" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - uses: ./.github/actions/package-binary
+        if: needs.changes.outputs.build == 'true'
+        with:
+          executable: ${{ steps.executable.outputs.path }}
+          target: x86_64-pc-windows-msvc
+          name: lector-tts
+      - name: Lint lector-tts
+        if: needs.changes.outputs.build == 'true'
+        shell: pwsh
+        run: cargo clippy --locked -p lector-tts --all-targets -- -D warnings
+      - name: Test lector-tts
+        if: needs.changes.outputs.build == 'true'
+        shell: pwsh
+        run: cargo test --locked -p lector-tts --all-targets
 
   publish:
     name: Publish binaries

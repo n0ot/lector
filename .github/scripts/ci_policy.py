@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 
-BUILD_JOBS = ("macos", "linux-native", "linux-static", "alpine-native")
+BUILD_JOBS = ("macos", "linux-native", "linux-static", "alpine-native", "windows-tts")
 
 
 def requires_build(paths):

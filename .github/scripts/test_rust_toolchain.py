@@ -57,6 +57,23 @@ class RustToolchainTests(unittest.TestCase):
         (libdir / "libcore-example.rlib").touch()
         self.assertEqual(self.check("--target", "example-target").returncode, 0)
 
+    def test_accepts_crlf_metadata_and_manifest(self):
+        (self.root / "rust-toolchain.toml").write_bytes(b'[toolchain]\r\nchannel = "1.2.3"\r\n')
+        self.compiler.write_text(
+            '#!/bin/sh\n'
+            'if [ "$1" = -vV ]; then\n'
+            '  printf "release: %s\\r\\nhost: %s\\r\\n" "$TEST_RELEASE" "$TEST_HOST"\n'
+            'else printf "%s\\r\\n" "$TEST_LIBDIR"; fi\n'
+        )
+        self.compiler.chmod(0o755)
+        libdir = Path(self.env["TEST_LIBDIR"])
+        libdir.mkdir()
+        (libdir / "libcore-example.rlib").touch()
+        self.assertEqual(
+            self.check("--host", self.env["TEST_HOST"], "--target", "example-target").returncode,
+            0,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
