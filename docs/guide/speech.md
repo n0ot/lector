@@ -92,7 +92,10 @@ enabled and the active speech host supports them.
 
 Platform requirements for the bundled speech host:
 
-- **macOS:** macOS 13 or later (AVFoundation).
+- **macOS:** macOS 13 or later (AVFoundation), or the built-in `orator` backend.
+- **Linux:** the built-in `orator` backend (requires PulseAudio or PipeWire).
+- **Windows (Orator):** the built-in `orator` backend plays synchronized cues
+  directly alongside speech.
 - **Windows (NVDA):** NVDA 2024.1 or later with a version 2 or newer NVDA
   Controller Client DLL matching `lector-tts.exe`'s architecture. Place the
   DLL beside the executable and start NVDA before launching the host. Older
@@ -136,12 +139,14 @@ still speak the announcement.
 ## Choosing a speech engine
 
 Lector's built-in speech server supports several engines ("backends"), such as
-AVFoundation on macOS, Speech Dispatcher on Linux, and NVDA on Windows. It
-picks the first one available. To see and choose:
+AVFoundation on macOS, Orca and Speech Dispatcher on Linux, NVDA and WinRT on
+Windows, and the built-in `orator` synthesizer on macOS, Linux, and Windows.
+With `--backend auto`, it picks the first available platform engine and falls
+back to `orator` if no other engine is available. To see and choose:
 
 ```bash
 lector tts --list-backends
-lector tts --backend av-foundation --list-voices
+lector tts --backend orator --list-voices
 ```
 
 To use a specific backend, start the speech server yourself with the options
@@ -150,7 +155,7 @@ you want:
 ```lua
 lector.o.speech.server = {
   program = "lector",
-  args = { "tts", "--backend", "speech-dispatcher" },
+  args = { "tts", "--backend", "orator" },
 }
 ```
 

@@ -4,14 +4,23 @@
 //!  *   * NVDA via the [NVDA Controller Client](https://github.com/nvaccess/nvda/tree/master/extras/controllerClient) (requires shipping `nvdaControllerClient.dll` with your application)
 //!  *   * Screen readers/SAPI via Tolk (requires `tolk` Cargo feature)
 //!  *   * `WinRT`
-//!  * * Linux via [Speech Dispatcher](https://freebsoft.org/speechd)
-//!  * * macOS/iOS/tvOS/watchOS/visionOS via `AVFoundation` (macOS 10.14 and above)
+//!  *   * Orator (built-in statically linked synthesizer)
+//!  * * Linux
+//!  *   * Orca
+//!  *   * [Speech Dispatcher](https://freebsoft.org/speechd)
+//!  *   * Orator (built-in statically linked synthesizer)
+//!  * * macOS/iOS/tvOS/watchOS/visionOS via `AVFoundation` (macOS 10.14 and above) and Orator (macOS)
 //!  * * Android (`minSdkVersion` 26 and above; see the README for its one setup requirement)
 //!  * * WebAssembly
 
 use std::{boxed::Box, fmt, str::FromStr, sync::Arc};
 
-#[cfg(any(windows, target_os = "android", target_vendor = "apple"))]
+#[cfg(any(
+    windows,
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "linux"
+))]
 use std::io::Cursor;
 #[cfg(windows)]
 use std::string::FromUtf16Error;
@@ -33,7 +42,7 @@ mod nvda_schedule;
 mod nvda_ssml;
 
 mod backends;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 mod cue_pcm;
 pub mod host;
 pub mod protocol;
@@ -56,6 +65,8 @@ pub enum Backends {
     AvFoundation,
     #[cfg(windows)]
     Nvda,
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    Orator,
     #[cfg(target_os = "linux")]
     Orca,
     #[cfg(target_os = "linux")]
@@ -83,6 +94,8 @@ impl Backends {
             Backends::SpeechDispatcher,
             #[cfg(target_vendor = "apple")]
             Backends::AvFoundation,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Backends::Orator,
             #[cfg(target_os = "android")]
             Backends::Android,
             #[cfg(target_arch = "wasm32")]
@@ -100,6 +113,8 @@ impl Backends {
             Backends::AvFoundation => "av-foundation",
             #[cfg(windows)]
             Backends::Nvda => "nvda",
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Backends::Orator => "orator",
             #[cfg(target_os = "linux")]
             Backends::Orca => "orca",
             #[cfg(target_os = "linux")]
@@ -124,6 +139,8 @@ impl Backends {
             Backends::AvFoundation => backends::AvFoundation::NAME,
             #[cfg(windows)]
             Backends::Nvda => backends::Nvda::NAME,
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Backends::Orator => backends::Orator::NAME,
             #[cfg(target_os = "linux")]
             Backends::Orca => backends::Orca::NAME,
             #[cfg(target_os = "linux")]
@@ -151,6 +168,8 @@ impl Backends {
             Backends::AvFoundation => backends::AvFoundation::is_available(),
             #[cfg(windows)]
             Backends::Nvda => backends::Nvda::is_available(),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Backends::Orator => backends::Orator::is_available(),
             #[cfg(target_os = "linux")]
             Backends::Orca => backends::Orca::is_available(),
             #[cfg(target_os = "linux")]
@@ -196,6 +215,8 @@ pub enum UtteranceId {
     AvFoundation(usize),
     #[cfg(windows)]
     Nvda(u64),
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    Orator(u64),
     #[cfg(target_vendor = "apple")]
     SoundCue(usize),
     #[cfg(target_os = "linux")]
@@ -217,6 +238,8 @@ impl fmt::Display for UtteranceId {
             UtteranceId::AvFoundation(id) => write!(f, "AvFoundation({id})"),
             #[cfg(windows)]
             UtteranceId::Nvda(id) => write!(f, "NVDA({id})"),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            UtteranceId::Orator(id) => write!(f, "Orator({id})"),
             #[cfg(target_vendor = "apple")]
             UtteranceId::SoundCue(id) => write!(f, "SoundCue({id})"),
             #[cfg(target_arch = "wasm32")]
@@ -236,7 +259,12 @@ pub struct SynthesizedAudio {
 
 impl SynthesizedAudio {
     /// Validates that `bytes` is a well-formed WAV file and captures its format.
-    #[cfg(any(windows, target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "linux"
+    ))]
     pub(crate) fn from_wav(bytes: Vec<u8>) -> Result<Self, Error> {
         let spec = hound::WavReader::new(Cursor::new(&bytes))?.spec();
         Ok(Self { spec, bytes })
@@ -295,7 +323,7 @@ pub struct Features {
     pub stop: bool,
     pub synthesis: bool,
     pub utterance_callbacks: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[cfg_attr(feature = "serde", serde(default))]
     pub sound_cues: bool,
     pub voice: bool,
@@ -363,13 +391,18 @@ pub(crate) trait Backend: Clone {
     ///
     /// Returns an error if synthesis fails.
     fn speak(&mut self, text: &str, interrupt: bool) -> Result<Option<UtteranceId>, Error>;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn speak_with_cues(
         &mut self,
         _text: &str,
         _cues: &[protocol::SoundCueAt],
     ) -> Result<Option<UtteranceId>, Error> {
         Err(Error::UnsupportedFeature)
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn play_status_cue(&mut self) -> Result<bool, Error> {
+        Ok(false)
     }
 
     /// # Errors
@@ -462,11 +495,11 @@ pub trait UtteranceCallback: FnMut(UtteranceId) + 'static {}
 #[cfg(target_arch = "wasm32")]
 impl<T: FnMut(UtteranceId) + 'static> UtteranceCallback for T {}
 
-/// A spoken text range expressed only in UTF-8 byte offsets. Apple backends
-/// convert their native UTF-16 `NSRange` before invoking this callback.
-#[cfg(target_vendor = "apple")]
+/// A spoken text range expressed only in UTF-8 byte offsets. Backends convert
+/// any native indexing convention before invoking this callback.
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 pub trait UtteranceRangeCallback: FnMut(UtteranceId, usize, usize) + Send + 'static {}
-#[cfg(target_vendor = "apple")]
+#[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
 impl<T: FnMut(UtteranceId, usize, usize) + Send + 'static> UtteranceRangeCallback for T {}
 
 #[derive(Default)]
@@ -474,11 +507,11 @@ struct Callbacks {
     begin: Option<Box<dyn UtteranceCallback>>,
     end: Option<Box<dyn UtteranceCallback>>,
     stop: Option<Box<dyn UtteranceCallback>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     failure: Option<Box<dyn UtteranceCallback>>,
     pause: Option<Box<dyn UtteranceCallback>>,
     resume: Option<Box<dyn UtteranceCallback>>,
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
     range: Option<Box<dyn UtteranceRangeCallback>>,
     synthesis_begin: Option<Box<dyn UtteranceCallback>>,
     synthesis_complete: Option<Box<dyn UtteranceCallback>>,
@@ -506,7 +539,7 @@ impl Callbacks {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn utterance_failure(&mut self, id: UtteranceId) {
         if let Some(callback) = self.failure.as_mut() {
             callback(id);
@@ -541,7 +574,7 @@ impl Callbacks {
         }
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
     #[instrument(level = "trace", skip(self))]
     fn utterance_range(&mut self, utterance_id: UtteranceId, start: usize, length: usize) {
         if let Some(callback) = self.range.as_mut() {
@@ -549,7 +582,12 @@ impl Callbacks {
         }
     }
 
-    #[cfg(any(windows, target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "linux"
+    ))]
     #[instrument(level = "trace", skip(self))]
     fn synthesis_begin(&mut self, utterance_id: UtteranceId) {
         if let Some(callback) = self.synthesis_begin.as_mut() {
@@ -557,7 +595,12 @@ impl Callbacks {
         }
     }
 
-    #[cfg(any(windows, target_os = "android", target_vendor = "apple"))]
+    #[cfg(any(
+        windows,
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "linux"
+    ))]
     #[instrument(level = "trace", skip(self))]
     fn synthesis_complete(&mut self, utterance_id: UtteranceId) {
         if let Some(callback) = self.synthesis_complete.as_mut() {
@@ -575,9 +618,9 @@ impl fmt::Debug for Callbacks {
             .field("stop", &self.stop.is_some())
             .field("pause", &self.pause.is_some())
             .field("resume", &self.resume.is_some());
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
         debug.field("range", &self.range.is_some());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         debug.field("failure", &self.failure.is_some());
         debug
             .field("synthesis_begin", &self.synthesis_begin.is_some())
@@ -637,6 +680,8 @@ impl Tts {
             Backends::WinRt => Box::new(backends::WinRt::new(callbacks.clone())?),
             #[cfg(target_vendor = "apple")]
             Backends::AvFoundation => Box::new(backends::AvFoundation::new(callbacks.clone())?),
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            Backends::Orator => Box::new(backends::Orator::new(callbacks.clone())?),
             #[cfg(target_os = "android")]
             Backends::Android => Box::new(backends::Android::new(callbacks.clone())?),
         };
@@ -696,16 +741,24 @@ impl Tts {
         self.backend.write().speak(text, interrupt)
     }
 
-    /// Submits speech with synchronized cues on a supporting Windows backend.
+    /// Submits speech with synchronized cues on a supporting backend.
     /// # Errors
     /// Returns an error if the backend cannot play the supplied cues.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn speak_with_cues(
         &self,
         text: &str,
         cues: &[protocol::SoundCueAt],
     ) -> Result<Option<UtteranceId>, Error> {
         self.backend.write().speak_with_cues(text, cues)
+    }
+
+    /// Plays an immediate status notification cue without interrupting speech.
+    /// # Errors
+    /// Returns an error if the backend fails to play the cue.
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub fn play_status_cue(&self) -> Result<bool, Error> {
+        self.backend.write().play_status_cue()
     }
 
     /// Synthesizes the specified text to audio, returned as a complete WAV file.
@@ -1223,7 +1276,7 @@ impl Tts {
     /// Observes an asynchronous utterance failure.
     /// # Errors
     /// Returns an error if the backend cannot report utterance callbacks.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub fn on_utterance_failure(&self, callback: impl UtteranceCallback) -> Result<(), Error> {
         if !self.supported_features().utterance_callbacks {
             return Err(Error::UnsupportedFeature);
@@ -1264,7 +1317,7 @@ impl Tts {
         }
     }
 
-    /// Called immediately before the Apple synthesizer speaks a text range.
+    /// Called immediately before the synthesizer speaks a text range.
     /// `start` and `length` are UTF-8 bytes and always lie on character
     /// boundaries, regardless of the platform's native indexing convention.
     ///
@@ -1272,7 +1325,7 @@ impl Tts {
     ///
     /// Returns [`Error::UnsupportedFeature`] if the backend cannot report
     /// utterance lifecycle callbacks.
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
     #[instrument(level = "debug", skip(self, callback), err)]
     pub fn on_utterance_range(&self, callback: impl UtteranceRangeCallback) -> Result<(), Error> {
         let Features {
@@ -1294,13 +1347,13 @@ impl Tts {
         callbacks.begin = None;
         callbacks.end = None;
         callbacks.stop = None;
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             callbacks.failure = None;
         }
         callbacks.pause = None;
         callbacks.resume = None;
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
         {
             callbacks.range = None;
         }

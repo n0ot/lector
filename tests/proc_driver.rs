@@ -646,6 +646,68 @@ fn proc_driver_keeps_transport_alive_on_well_formed_rpc_errors() {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+#[test]
+fn orator_host_advertises_capabilities_voices_and_settings_without_audio() {
+    let mut host = NativeTestHost::spawn(Command::new(env!("CARGO_BIN_EXE_lector")).args([
+        "tts",
+        "--backend",
+        "orator",
+    ]));
+    let initialized = host.rpc(
+        1,
+        "initialize",
+        serde_json::json!({
+            "protocol": {"major": 2, "minimumMinor": 0, "maximumMinor": 8},
+            "client": {"name": "lector-test", "version": "1"},
+            "clientCapabilities": {"speechEvents": true, "progressModes": ["utf8ByteOffset"]}
+        }),
+    );
+    let result = &initialized["result"];
+    assert_eq!(result["backend"]["id"], "orator");
+    assert_eq!(result["backend"]["name"], "Orator");
+    assert_eq!(result["capabilities"]["soundCues"], true);
+    assert_eq!(result["capabilities"]["controls"]["stop"], "confirmed");
+    assert_eq!(
+        result["capabilities"]["controls"]["pauseResume"],
+        "restartFromWord"
+    );
+    assert_eq!(result["capabilities"]["settings"]["rate"], "readWrite");
+    assert_eq!(result["capabilities"]["settings"]["pitch"], "readWrite");
+    assert_eq!(result["capabilities"]["settings"]["volume"], "readWrite");
+    assert_eq!(
+        result["capabilities"]["progress"]["modes"][0]["kind"],
+        "utf8ByteOffset"
+    );
+
+    let voices = host.rpc(2, "speech.listVoices", serde_json::json!({}));
+    let voice_list = voices["result"]["voices"].as_array().expect("voice list");
+    assert!(!voice_list.is_empty());
+    assert_eq!(voice_list[0]["id"], "cedar");
+
+    let current = host.rpc(3, "speech.getVoice", serde_json::json!({}));
+    assert_eq!(current["result"]["voice"]["id"], "cedar");
+
+    let selected = host.rpc(
+        4,
+        "speech.setVoice",
+        serde_json::json!({"voiceId": "cedar"}),
+    );
+    assert_eq!(selected["result"]["voice"]["id"], "cedar");
+
+    let rate = host.rpc(5, "speech.setRate", serde_json::json!({"rate": 60.0}));
+    let got_rate = rate["result"]["rate"].as_f64().expect("rate");
+    assert!((got_rate - 60.0).abs() < 0.01);
+
+    let pitch = host.rpc(6, "speech.setPitch", serde_json::json!({"pitch": 1.25}));
+    assert!((pitch["result"]["pitch"].as_f64().expect("pitch") - 1.25).abs() < 0.01);
+
+    let volume = host.rpc(7, "speech.setVolume", serde_json::json!({"volume": 0.5}));
+    assert!((volume["result"]["volume"].as_f64().expect("volume") - 0.5).abs() < 0.01);
+
+    host.finish();
+}
+
 #[cfg(target_os = "macos")]
 mod native_speech {
     use super::*;
@@ -797,6 +859,79 @@ mod native_speech {
             true
         );
         host.wait_for_completion("reading");
+        host.finish();
+    }
+
+    #[test]
+    #[ignore = "requires native audio; run scripts/test-native-speech"]
+    fn orator_plays_with_cues_reports_word_progress_and_stops() {
+        let mut host = NativeTestHost::spawn(
+            Command::new(env!("CARGO_BIN_EXE_lector"))
+                .args(["tts", "--backend", "orator"])
+                .env("LECTOR_SPEECH_TEST_MUTE", "1"),
+        );
+        let initialized = host.rpc(
+            1,
+            "initialize",
+            serde_json::json!({
+                "protocol": {"major": 2, "minimumMinor": 8, "maximumMinor": 8},
+                "client": {"name": "lector-test", "version": "1"},
+                "clientCapabilities": {"speechEvents": true, "progressModes": ["utf8ByteOffset"]}
+            }),
+        );
+        assert_eq!(initialized["result"]["backend"]["id"], "orator");
+        assert_eq!(initialized["result"]["capabilities"]["soundCues"], true);
+
+        let standalone = host.rpc(
+            2,
+            "speech.speak",
+            serde_json::json!({
+                "utteranceId": "orator-standalone",
+                "text": "",
+                "cues": [{"cue": "right", "offset": 0}]
+            }),
+        );
+        assert_eq!(standalone["result"]["accepted"], true);
+        host.wait_for_completion("orator-standalone");
+
+        let spoken = host.rpc(
+            3,
+            "speech.speak",
+            serde_json::json!({
+                "utteranceId": "orator-link",
+                "text": "Alpha beta gamma delta epsilon.",
+                "cues": [{"cue": "link", "offset": 6}]
+            }),
+        );
+        assert_eq!(spoken["result"]["accepted"], true);
+        host.frames
+            .as_mut()
+            .unwrap()
+            .wait_for(NATIVE_TEST_DEADLINE, "orator word progress", |frame| {
+                frame["params"]["utteranceId"] == "orator-link"
+                    && frame["params"]["event"]["type"] == "progress"
+            })
+            .unwrap();
+        assert_eq!(
+            host.rpc(4, "speech.playStatusCue", serde_json::json!({}))["result"]["played"],
+            true
+        );
+        let stopped = host.rpc(
+            5,
+            "speech.stop",
+            serde_json::json!({"utteranceId": "orator-link"}),
+        );
+        assert_eq!(stopped["result"]["accepted"], true);
+        let ended = host
+            .frames
+            .as_mut()
+            .unwrap()
+            .wait_for(NATIVE_TEST_DEADLINE, "orator cancellation", |frame| {
+                frame["params"]["utteranceId"] == "orator-link"
+                    && frame["params"]["event"]["type"] == "ended"
+            })
+            .unwrap();
+        assert_eq!(ended["params"]["event"]["reason"], "cancelled");
         host.finish();
     }
 
@@ -1041,19 +1176,19 @@ mod native_speech {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 const NATIVE_TEST_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Frame reception is asynchronous so an unresponsive project-built host cannot
 /// block the test in read_line. Unrelated notifications remain available to the
 /// next expectation, including events received while waiting for an RPC reply.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct NativeTestFrames {
     receiver: mpsc::Receiver<Result<Value, String>>,
     pending: std::collections::VecDeque<Value>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl NativeTestFrames {
     fn wait_for(
         &mut self,
@@ -1086,6 +1221,7 @@ impl NativeTestFrames {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn completion(&mut self, id: &str, timeout: Duration) -> Result<(), String> {
         let event = self.wait_for(
             timeout,
@@ -1109,7 +1245,7 @@ impl NativeTestFrames {
 /// Own the host, its pipes and its reader together. Assertion unwinding closes
 /// stdin and terminates/reaps the child instead of leaving a native synthesizer
 /// behind to interfere with the next test.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct NativeTestHost {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
@@ -1118,7 +1254,7 @@ struct NativeTestHost {
     reader_done: mpsc::Receiver<()>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl NativeTestHost {
     fn spawn(command: &mut Command) -> Self {
         let mut child = command
@@ -1187,6 +1323,7 @@ impl NativeTestHost {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
+    #[cfg(target_os = "macos")]
     fn wait_for_completion(&mut self, id: &str) {
         self.frames
             .as_mut()
@@ -1215,7 +1352,7 @@ impl NativeTestHost {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl Drop for NativeTestHost {
     fn drop(&mut self) {
         self.stdin.take();

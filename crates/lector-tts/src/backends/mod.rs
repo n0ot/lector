@@ -1,3 +1,6 @@
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+mod orator;
+
 #[cfg(target_os = "linux")]
 mod orca;
 
@@ -21,6 +24,9 @@ mod av_foundation;
 
 #[cfg(target_os = "android")]
 pub(crate) mod android;
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+pub(crate) use self::orator::*;
 
 #[cfg(target_os = "linux")]
 pub(crate) use self::orca::*;

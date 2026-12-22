@@ -58,6 +58,7 @@ class CargoCacheKeyTests(unittest.TestCase):
     def test_manifests_build_scripts_and_native_inputs_partition_fallbacks(self):
         for name in ("crates/sample/Cargo.toml", "crates/sample/build.rs",
                      "crates/lector-ghostty/abi/build_info_probe.c",
+                     "crates/lector-tts/abi/orator_abi_probe.c",
                      "crates/lector-tts/android/Bridge.java", "build_support/helper.rs",
                      "scripts/zig-cc", "scripts/cargo-musl"):
             path = self.root / name

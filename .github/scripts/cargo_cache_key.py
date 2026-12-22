@@ -32,6 +32,7 @@ def fingerprint(root, compiler, target, lane):
                     or relative.startswith((".cargo/", "build_support/", "scripts/lib/",
                                             "crates/lector-ghostty/bootstrap/",
                                             "crates/lector-ghostty/abi/",
+                                            "crates/lector-tts/abi/",
                                             "crates/lector-tts/android/"))):
                 paths.add(relative)
     for name in sorted(paths):

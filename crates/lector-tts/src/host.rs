@@ -80,9 +80,9 @@ enum NativeEvent {
     Started(NativeUtteranceId),
     Completed(NativeUtteranceId),
     Cancelled(NativeUtteranceId),
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     Failed(NativeUtteranceId),
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
     Range {
         id: NativeUtteranceId,
         start: usize,
@@ -94,9 +94,9 @@ impl NativeEvent {
     fn id(self) -> NativeUtteranceId {
         match self {
             Self::Started(id) | Self::Completed(id) | Self::Cancelled(id) => id,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Self::Failed(id) => id,
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
             Self::Range { id, .. } => id,
         }
     }
@@ -363,7 +363,12 @@ impl<'a> State<'a> {
             .map(|voice_id| select_voice(&tts, voice_id).map(|voice| voice.id))
             .transpose()?;
         let capabilities = native_capabilities(backend, features);
-        let cues = CueCoordinator::new(&tts, capabilities.sound_cues, test_event_log.as_ref())?;
+        let cues = CueCoordinator::new(
+            backend,
+            &tts,
+            capabilities.sound_cues,
+            test_event_log.as_ref(),
+        )?;
         let (native_event_tx, native_events) = mpsc::channel();
         install_native_callbacks(
             &tts,
@@ -998,7 +1003,7 @@ impl<'a> State<'a> {
                 active.started = true;
                 self.emit_active("started", None, None, None);
             }
-            #[cfg(target_vendor = "apple")]
+            #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
             NativeEvent::Range { start, length, .. } => {
                 let Some(position) = self.cues.on_word_range(
                     &mut active.cues,
@@ -1045,7 +1050,7 @@ impl<'a> State<'a> {
                 let reason = active.completion_reason();
                 self.emit_for(&active, "ended", None, Some(reason), None);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             NativeEvent::Failed(_) => {
                 let active = self.active.take().expect("active checked");
                 self.emit_for(
@@ -1135,13 +1140,19 @@ fn resumable_suffix(text: &str, offset: usize) -> Option<&str> {
     (offset <= text.len() && text.is_char_boundary(offset)).then(|| &text[offset..])
 }
 
-fn native_lifecycle(callbacks: bool, controller_markers: bool) -> LifecycleCapabilities {
+fn native_lifecycle_with_failures(
+    callbacks: bool,
+    controller_markers: bool,
+    reports_failure: bool,
+) -> LifecycleCapabilities {
     if !callbacks {
         return LifecycleCapabilities::default();
     }
     let mut reasons = vec!["completed".to_owned(), "cancelled".to_owned()];
-    let started = if controller_markers {
+    if controller_markers || reports_failure {
         reasons.push("failed".to_owned());
+    }
+    let started = if controller_markers {
         DeliveryGuarantee::BestEffort
     } else {
         DeliveryGuarantee::Reliable
@@ -1160,20 +1171,52 @@ fn native_lifecycle(callbacks: bool, controller_markers: bool) -> LifecycleCapab
     }
 }
 
+#[cfg(test)]
+fn native_lifecycle(callbacks: bool, controller_markers: bool) -> LifecycleCapabilities {
+    native_lifecycle_with_failures(callbacks, controller_markers, false)
+}
+
+fn is_orator_backend(backend: Backends) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        backend == Backends::Orator
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = backend;
+        false
+    }
+}
+
+fn is_av_foundation_backend(backend: Backends) -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        backend == Backends::AvFoundation
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = backend;
+        false
+    }
+}
+
 fn native_capabilities(backend: Backends, features: Features) -> SpeechCapabilities {
     let sound_cues = cues::supported(backend, features);
     #[cfg(windows)]
     let controller_markers = backend == Backends::Nvda;
     #[cfg(not(windows))]
-    let controller_markers = {
-        let _ = backend;
-        false
-    };
+    let controller_markers = false;
+    let is_orator = is_orator_backend(backend);
+    let has_word_tracking = is_av_foundation_backend(backend) || is_orator;
     SpeechCapabilities {
         sound_cues,
-        lifecycle: native_lifecycle(features.utterance_callbacks, controller_markers),
+        lifecycle: native_lifecycle_with_failures(
+            features.utterance_callbacks,
+            controller_markers,
+            is_orator,
+        ),
         progress: ProgressCapabilities {
-            modes: if cfg!(target_vendor = "apple") && features.utterance_callbacks {
+            modes: if has_word_tracking && features.utterance_callbacks {
                 vec![ProgressMode {
                     kind: "utf8ByteOffset".to_owned(),
                     granularity: vec!["word".to_owned()],
@@ -1186,7 +1229,7 @@ fn native_capabilities(backend: Backends, features: Features) -> SpeechCapabilit
         },
         controls: ControlCapabilities {
             stop: if features.stop {
-                if cfg!(target_vendor = "apple") {
+                if has_word_tracking {
                     StopSupport::Confirmed
                 } else {
                     StopSupport::BestEffort
@@ -1194,10 +1237,7 @@ fn native_capabilities(backend: Backends, features: Features) -> SpeechCapabilit
             } else {
                 StopSupport::Unsupported
             },
-            pause_resume: if cfg!(target_vendor = "apple")
-                && features.stop
-                && features.utterance_callbacks
-            {
+            pause_resume: if has_word_tracking && features.stop && features.utterance_callbacks {
                 PauseResumeSupport::RestartFromWord
             } else {
                 PauseResumeSupport::Unsupported
@@ -1299,9 +1339,12 @@ fn install_native_callbacks(
     tts.on_utterance_end(move |id| completed(NativeEvent::Completed(id)))?;
     let cancelled = send.clone();
     tts.on_utterance_stop(move |id| cancelled(NativeEvent::Cancelled(id)))?;
-    #[cfg(windows)]
-    tts.on_utterance_failure(move |id| send(NativeEvent::Failed(id)))?;
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    {
+        let failed = send.clone();
+        tts.on_utterance_failure(move |id| failed(NativeEvent::Failed(id)))?;
+    }
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
     {
         tts.on_utterance_range(move |id, start, length| {
             send(NativeEvent::Range { id, start, length });
@@ -1567,5 +1610,38 @@ mod tests {
         let failure = classify_backend_attempt::<()>(Err(Error::OperationFailed("speak")))
             .expect_err("a real backend failure remains an RPC error");
         assert_eq!(failure.code, -32603);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn orator_is_compiled_as_fallback_and_advertises_full_capabilities() {
+        let compiled = crate::Backends::compiled();
+        assert_eq!(compiled.last(), Some(&crate::Backends::Orator));
+        assert!(compiled.len() >= 2);
+
+        let tts = crate::Tts::new(crate::Backends::Orator).expect("construct Orator");
+        let caps = native_capabilities(crate::Backends::Orator, tts.supported_features());
+        assert!(caps.sound_cues);
+        assert!(caps.lifecycle.started.delivery.is_reliable());
+        assert!(caps.lifecycle.terminal.delivery.is_reliable());
+        assert!(
+            caps.lifecycle
+                .terminal
+                .distinguishes
+                .iter()
+                .any(|reason| reason == "failed")
+        );
+        assert_eq!(caps.progress.modes.len(), 1);
+        assert_eq!(caps.progress.modes[0].kind, "utf8ByteOffset");
+        assert_eq!(caps.progress.modes[0].granularity, vec!["word"]);
+        assert_eq!(caps.controls.stop, super::StopSupport::Confirmed);
+        assert_eq!(
+            caps.controls.pause_resume,
+            super::PauseResumeSupport::RestartFromWord
+        );
+        assert_eq!(caps.settings.rate, SettingSupport::ReadWrite);
+        assert_eq!(caps.settings.pitch, SettingSupport::ReadWrite);
+        assert_eq!(caps.settings.volume, SettingSupport::ReadWrite);
+        assert!(caps.voices.list && caps.voices.current && caps.voices.select);
     }
 }

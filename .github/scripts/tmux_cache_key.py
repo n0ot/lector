@@ -36,15 +36,17 @@ BUILD_SCRIPTS = frozenset({
 GHOSTTY_FILES = frozenset({
     'build_support/ghostty.rs',
     'crates/lector-ghostty/build.rs',
+    'crates/lector-tts/build.rs',
     'scripts/bootstrap_ghostty.sh',
     'scripts/bootstrap_zig.sh',
     '.github/scripts/tmux_cache_key.py',
 })
 GHOSTTY_DIRECTORIES = ('scripts/lib/', 'crates/lector-ghostty/bootstrap/',
-                       'crates/lector-ghostty/abi/')
+                       'crates/lector-ghostty/abi/', 'crates/lector-tts/abi/')
 
 CARGO_DIRECTORIES = ('.cargo/', 'build_support/', 'scripts/lib/', 'tests/docker/',
-                     'crates/lector-ghostty/bootstrap/', 'crates/lector-ghostty/abi/')
+                     'crates/lector-ghostty/bootstrap/', 'crates/lector-ghostty/abi/',
+                     'crates/lector-tts/abi/')
 
 
 def _walk(root):
