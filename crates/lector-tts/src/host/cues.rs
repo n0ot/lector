@@ -29,11 +29,12 @@ pub(super) struct CueCoordinator(imp::Coordinator);
 
 impl CueCoordinator {
     pub(super) fn new(
+        backend: Backends,
         tts: &Tts,
         sound_cues: bool,
         event_log: Option<&SpeechEventLog>,
     ) -> Result<Self> {
-        imp::Coordinator::new(tts, sound_cues, event_log).map(Self)
+        imp::Coordinator::new(backend, tts, sound_cues, event_log).map(Self)
     }
 
     pub(super) fn maintain(&mut self) {
@@ -136,7 +137,7 @@ impl CueCoordinator {
         self.0.finish_batch_events();
     }
 
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows))]
     pub(super) fn on_word_range(
         &self,
         utterance: &mut UtteranceCues,
@@ -181,7 +182,13 @@ mod imp {
     use anyhow::Result;
     use std::{sync::mpsc, time::Duration};
 
-    pub(super) fn supported(backend: Backends, _features: Features) -> bool {
+    pub(super) fn supported(backend: Backends, features: Features) -> bool {
+        #[cfg(target_os = "macos")]
+        if backend == Backends::Orator {
+            return features.sound_cues;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = features;
         backend == Backends::AvFoundation && cue_playback::supported()
     }
 
@@ -377,6 +384,7 @@ mod imp {
     }
 
     pub(super) struct Coordinator {
+        backend_managed_cues: bool,
         cue_playback: Option<CuePlayback>,
         prepared_cues: PreparedCues,
         readback_cache: ReadbackCache,
@@ -388,16 +396,25 @@ mod imp {
 
     impl Coordinator {
         pub(super) fn new(
+            backend: Backends,
             tts: &Tts,
             sound_cues: bool,
             event_log: Option<&SpeechEventLog>,
         ) -> Result<Self> {
-            let prepared_cues = if sound_cues {
+            #[cfg(target_os = "macos")]
+            let backend_managed_cues = backend == Backends::Orator;
+            #[cfg(not(target_os = "macos"))]
+            let backend_managed_cues = {
+                let _ = backend;
+                false
+            };
+            let prepared_cues = if sound_cues && !backend_managed_cues {
                 PreparedCues::new(tts.get_volume()?)
             } else {
                 PreparedCues::default()
             };
             Ok(Self {
+                backend_managed_cues,
                 cue_playback: None,
                 prepared_cues,
                 readback_cache: ReadbackCache::default(),
@@ -409,6 +426,9 @@ mod imp {
         }
 
         pub(super) fn maintain(&mut self) {
+            if self.backend_managed_cues {
+                return;
+            }
             if self.readback_cache.advance(&self.prepared_cues)
                 && let Some(log) = &self.cue_event_log
             {
@@ -418,6 +438,10 @@ mod imp {
         }
 
         pub(super) fn play_status_cue(&mut self, tts: &Tts) -> bool {
+            #[cfg(target_os = "macos")]
+            if self.backend_managed_cues {
+                return tts.play_status_cue().unwrap_or(false);
+            }
             tts.get_volume()
                 .and_then(|volume| self.prepared_cues.play_status_notification(volume))
                 .is_ok()
@@ -483,6 +507,16 @@ mod imp {
             base: usize,
             utterance: &mut Utterance,
         ) -> Result<CueStartResult, RpcError> {
+            #[cfg(target_os = "macos")]
+            if self.backend_managed_cues {
+                let cues = utterance.cues_from(base);
+                if !cues.is_empty() {
+                    let result = classify_backend_attempt(tts.speak_with_cues(suffix, &cues))?;
+                    let update_base = matches!(result, BackendAttempt::Completed(_));
+                    return Ok(Some((result, update_base)));
+                }
+                return Ok(None);
+            }
             if let Some(label) = &utterance.completion_label {
                 return Ok(Some((
                     classify_backend_attempt(tts.speak(label, false))?,
@@ -1115,9 +1149,26 @@ mod imp {
         pub(super) fn save_on_pause(&mut self, current_word: usize) {
             let _ = current_word;
         }
+
+        fn cues_from(&self, base: usize) -> Vec<SoundCueAt> {
+            self.cues
+                .iter()
+                .filter_map(|cue| {
+                    Some(SoundCueAt {
+                        cue: cue.cue,
+                        offset: if cue.cue == crate::protocol::SoundCue::Link {
+                            cue.offset.checked_sub(base)?
+                        } else {
+                            0
+                        },
+                    })
+                })
+                .collect()
+        }
     }
 
     pub(super) struct Coordinator {
+        backend: Backends,
         notification_audio: Option<crate::backends::NotificationAudio>,
     }
 
@@ -1125,12 +1176,14 @@ mod imp {
     impl Coordinator {
         #[allow(clippy::unnecessary_wraps)]
         pub(super) fn new(
+            backend: Backends,
             tts: &Tts,
             sound_cues: bool,
             event_log: Option<&SpeechEventLog>,
         ) -> Result<Self> {
             let _ = (tts, sound_cues, event_log);
             Ok(Self {
+                backend,
                 notification_audio: None,
             })
         }
@@ -1138,7 +1191,9 @@ mod imp {
         pub(super) fn maintain(&mut self) {}
 
         pub(super) fn play_status_cue(&mut self, tts: &Tts) -> bool {
-            let _ = tts;
+            if self.backend == Backends::Orator {
+                return tts.play_status_cue().unwrap_or(false);
+            }
             if self.notification_audio.is_none() {
                 self.notification_audio = crate::backends::NotificationAudio::new().ok();
             }
@@ -1182,6 +1237,15 @@ mod imp {
             utterance: &mut Utterance,
         ) -> Result<CueStartResult, RpcError> {
             let _ = (selected_voice, default_volume);
+            if self.backend == Backends::Orator {
+                let cues = utterance.cues_from(base);
+                if !cues.is_empty() {
+                    let result = classify_backend_attempt(tts.speak_with_cues(suffix, &cues))?;
+                    let update_base = matches!(result, BackendAttempt::Completed(_));
+                    return Ok(Some((result, update_base)));
+                }
+                return Ok(None);
+            }
             if !utterance.cues.is_empty() {
                 // NVDA restarts at the beginning. Its markers use offsets in the original text.
                 debug_assert_eq!(base, 0);
@@ -1257,6 +1321,27 @@ mod imp {
 
         pub(super) fn finish_batch_events(&mut self) {}
 
+        pub(super) fn on_word_range(
+            &self,
+            utterance: &mut Utterance,
+            text: &str,
+            native_base: usize,
+            start: usize,
+            length: usize,
+        ) -> Option<usize> {
+            if text.is_empty() {
+                return None;
+            }
+            let position = native_base.saturating_add(start);
+            if position > text.len() || !text.is_char_boundary(position) {
+                return None;
+            }
+            utterance
+                .cues
+                .retain(|cue| cue.offset >= position.saturating_add(length));
+            Some(position)
+        }
+
         #[allow(clippy::unnecessary_wraps)]
         pub(super) fn complete_utterance(
             &mut self,
@@ -1272,7 +1357,207 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_vendor = "apple", windows)))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::super::{
+        BackendAttempt, NativeEvent, NativeUtteranceId, SpeechEventLog, classify_backend_attempt,
+    };
+    use super::CueStartResult;
+    use crate::{
+        Backends, Error as TtsError, Features, Tts,
+        protocol::{SoundCue, SoundCueAt},
+        server::RpcError,
+    };
+    use anyhow::Result;
+    use std::{sync::mpsc, time::Duration};
+
+    pub(super) fn supported(_backend: Backends, features: Features) -> bool {
+        features.sound_cues
+    }
+
+    pub(super) struct Utterance {
+        cues: Vec<SoundCueAt>,
+    }
+
+    #[allow(clippy::unused_self)]
+    impl Utterance {
+        pub(super) fn new(cues: Vec<SoundCueAt>) -> Self {
+            Self { cues }
+        }
+
+        pub(super) fn save_on_pause(&mut self, current_word: usize) {
+            let _ = current_word;
+        }
+
+        fn cues_from(&self, base: usize) -> Vec<SoundCueAt> {
+            self.cues
+                .iter()
+                .filter_map(|cue| {
+                    Some(SoundCueAt {
+                        cue: cue.cue,
+                        offset: if cue.cue == SoundCue::Link {
+                            cue.offset.checked_sub(base)?
+                        } else {
+                            0
+                        },
+                    })
+                })
+                .collect()
+        }
+    }
+
+    pub(super) struct Coordinator;
+
+    #[allow(clippy::unused_self)]
+    impl Coordinator {
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn new(
+            backend: Backends,
+            tts: &Tts,
+            sound_cues: bool,
+            event_log: Option<&SpeechEventLog>,
+        ) -> Result<Self> {
+            let _ = (backend, tts, sound_cues, event_log);
+            Ok(Self)
+        }
+
+        pub(super) fn maintain(&mut self) {}
+
+        pub(super) fn play_status_cue(&mut self, tts: &Tts) -> bool {
+            tts.play_status_cue().unwrap_or(false)
+        }
+
+        pub(super) fn stop_live_cues(&mut self) {}
+
+        pub(super) fn on_voice_changed(&mut self) {}
+
+        pub(super) fn has_active_playback(&self) -> bool {
+            false
+        }
+
+        pub(super) fn pause_standalone(&mut self, text: &str) -> bool {
+            let _ = text;
+            false
+        }
+
+        pub(super) fn resume_standalone(&mut self, text: &str) -> Option<Result<(), RpcError>> {
+            let _ = text;
+            None
+        }
+
+        pub(super) fn stop_native(&mut self, stopping: Option<NativeUtteranceId>) -> bool {
+            let _ = stopping;
+            false
+        }
+
+        pub(super) fn start_speech(
+            &mut self,
+            tts: &Tts,
+            selected_voice: Option<&str>,
+            default_volume: f32,
+            suffix: &str,
+            base: usize,
+            utterance: &mut Utterance,
+        ) -> Result<CueStartResult, RpcError> {
+            let _ = (selected_voice, default_volume);
+            let cues = utterance.cues_from(base);
+            if !cues.is_empty() {
+                let result = classify_backend_attempt(tts.speak_with_cues(suffix, &cues))?;
+                let update_base = matches!(result, BackendAttempt::Completed(_));
+                return Ok(Some((result, update_base)));
+            }
+            Ok(None)
+        }
+
+        pub(super) fn next_tick(
+            &self,
+            has_active: bool,
+            active_unpaused: bool,
+        ) -> Option<Duration> {
+            let _ = (has_active, active_unpaused);
+            None
+        }
+
+        pub(super) fn advance_playback(
+            &mut self,
+            allow_start: bool,
+            events: &mut Vec<NativeEvent>,
+        ) -> Option<TtsError> {
+            let _ = (allow_start, events);
+            None
+        }
+
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn fallback_to_spoken_labels(
+            tts: &Tts,
+            text: &str,
+            base: usize,
+            utterance: &mut Utterance,
+        ) -> Result<BackendAttempt<Option<NativeUtteranceId>>, RpcError> {
+            let _ = (tts, text, base, utterance);
+            Ok(BackendAttempt::Completed(None))
+        }
+
+        pub(super) fn observe_live_cue_clock(&mut self) {}
+
+        pub(super) fn take_batch_events(
+            &mut self,
+            tts: &Tts,
+            native_events: &mpsc::Receiver<NativeEvent>,
+            active: Option<(&str, usize, Option<NativeUtteranceId>, &mut Utterance)>,
+        ) -> Option<Vec<NativeEvent>> {
+            let _ = (tts, native_events, active);
+            None
+        }
+
+        pub(super) fn before_batch_event(
+            &mut self,
+            tts: &Tts,
+            event: NativeEvent,
+            active_cues: Option<&mut Utterance>,
+        ) {
+            let _ = (tts, event, active_cues);
+        }
+
+        pub(super) fn finish_batch_events(&mut self) {}
+
+        pub(super) fn on_word_range(
+            &self,
+            utterance: &mut Utterance,
+            text: &str,
+            native_base: usize,
+            start: usize,
+            length: usize,
+        ) -> Option<usize> {
+            if text.is_empty() {
+                return None;
+            }
+            let position = native_base.saturating_add(start);
+            if position > text.len() || !text.is_char_boundary(position) {
+                return None;
+            }
+            utterance
+                .cues
+                .retain(|cue| cue.offset >= position.saturating_add(length));
+            Some(position)
+        }
+
+        #[allow(clippy::unnecessary_wraps)]
+        pub(super) fn complete_utterance(
+            &mut self,
+            tts: &Tts,
+            utterance: &mut Utterance,
+            native_id: &mut Option<NativeUtteranceId>,
+            paused: bool,
+            allow_cue: bool,
+        ) -> Result<bool, TtsError> {
+            let _ = (tts, utterance, native_id, paused, allow_cue);
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", windows)))]
 mod imp {
     use super::super::{BackendAttempt, NativeEvent, NativeUtteranceId, SpeechEventLog};
     use super::CueStartResult;
@@ -1307,11 +1592,12 @@ mod imp {
     impl Coordinator {
         #[allow(clippy::unnecessary_wraps)]
         pub(super) fn new(
+            backend: Backends,
             tts: &Tts,
             sound_cues: bool,
             event_log: Option<&SpeechEventLog>,
         ) -> Result<Self> {
-            let _ = (tts, sound_cues, event_log);
+            let _ = (backend, tts, sound_cues, event_log);
             Ok(Self)
         }
 

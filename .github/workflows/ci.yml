@@ -83,15 +83,16 @@ jobs:
         run: >-
           rustup toolchain install "$(scripts/check-rust-toolchain --channel)"
           --profile minimal --component clippy,llvm-tools,rustfmt --target "${{ matrix.target }}"
-      - name: Cache verified Ghostty and Zig artifacts
+      - name: Cache verified Ghostty, Orator, and Zig artifacts
         if: env.RUN_BUILD == 'true'
         # actions/cache v5
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
             target/ghostty-prebuilt
+            target/orator-prebuilt
             target/toolchains
-          key: ghostty-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**') }}
+          key: native-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**', 'crates/lector-tts/build.rs', 'crates/lector-tts/abi/**') }}
       - name: Verify canonical compiler and native architecture
         if: env.RUN_BUILD == 'true'
         run: >-
@@ -111,7 +112,7 @@ jobs:
           key: ${{ steps.cargo-cache-key.outputs.key }}
           workspaces: . -> target/cargo
           cache-bin: false
-          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY ORATOR
       - name: Build and test linked Ghostty metadata
         if: env.RUN_BUILD == 'true'
         run: cargo ghostty-check
@@ -160,15 +161,16 @@ jobs:
         run: >-
           rustup toolchain install "$(scripts/check-rust-toolchain --channel)"
           --profile minimal --component clippy,llvm-tools,rustfmt --target "${{ matrix.target }}"
-      - name: Cache verified Ghostty and Zig artifacts
+      - name: Cache verified Ghostty, Orator, and Zig artifacts
         if: needs.changes.outputs.build == 'true'
         # actions/cache v5
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
             target/ghostty-prebuilt
+            target/orator-prebuilt
             target/toolchains
-          key: ghostty-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**') }}
+          key: native-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**', 'crates/lector-tts/build.rs', 'crates/lector-tts/abi/**') }}
       - name: Verify canonical compiler and cross target
         if: needs.changes.outputs.build == 'true'
         run: scripts/check-rust-toolchain --host "${{ matrix.host }}" --target "${{ matrix.target }}"
@@ -186,7 +188,7 @@ jobs:
           key: ${{ steps.cargo-cache-key.outputs.key }}
           workspaces: . -> target/cargo
           cache-bin: false
-          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY ORATOR
       - name: Install pinned Zig C toolchain
         if: needs.changes.outputs.build == 'true'
         run: scripts/bootstrap_zig.sh
@@ -281,6 +283,7 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/lector-tmux-cache/target/ghostty-prebuilt
+            ${{ runner.temp }}/lector-tmux-cache/target/orator-prebuilt
             ${{ runner.temp }}/lector-tmux-cache/target/toolchains
           key: ${{ steps.tmux-cache-key.outputs.ghostty }}
       - name: Restore container compilation cache
@@ -312,7 +315,7 @@ jobs:
           cache=${RUNNER_TEMP:?}/lector-tmux-cache
           # A failed restore may leave partial files; drop only that part.
           if [[ "$GHOSTTY_RESTORE_OUTCOME" != success ]]; then
-            rm -rf -- "$cache/target/ghostty-prebuilt" "$cache/target/toolchains"
+            rm -rf -- "$cache/target/ghostty-prebuilt" "$cache/target/orator-prebuilt" "$cache/target/toolchains"
           fi
           if [[ "$CACHE_RESTORE_OUTCOME" != success ]]; then
             rm -rf -- "$cache/cargo-git" "$cache/cargo-registry" "$cache/target/debug"
@@ -352,6 +355,7 @@ jobs:
         with:
           path: |
             ${{ runner.temp }}/lector-tmux-cache/target/ghostty-prebuilt
+            ${{ runner.temp }}/lector-tmux-cache/target/orator-prebuilt
             ${{ runner.temp }}/lector-tmux-cache/target/toolchains
           key: ${{ steps.tmux-cache-key.outputs.ghostty }}
       - name: Run documentation tests
@@ -385,14 +389,15 @@ jobs:
         run: >-
           rustup toolchain install "$(scripts/check-rust-toolchain --channel)"
           --profile minimal --component clippy,llvm-tools,rustfmt --target "${{ matrix.target }}"
-      - name: Cache verified Ghostty and Zig artifacts
+      - name: Cache verified Ghostty, Orator, and Zig artifacts
         if: needs.changes.outputs.build == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
             target/ghostty-prebuilt
+            target/orator-prebuilt
             target/toolchains
-          key: ghostty-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**') }}
+          key: native-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**', 'crates/lector-tts/build.rs', 'crates/lector-tts/abi/**') }}
       - name: Identify Cargo cache inputs
         if: needs.changes.outputs.build == 'true'
         id: cargo-cache-key
@@ -407,7 +412,7 @@ jobs:
           key: ${{ steps.cargo-cache-key.outputs.key }}
           workspaces: . -> target/cargo
           cache-bin: false
-          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY ORATOR
       - name: Build and inspect explicitly static executable
         if: needs.changes.outputs.build == 'true'
         id: executable
@@ -441,15 +446,16 @@ jobs:
       # actions/checkout v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         if: needs.changes.outputs.build == 'true'
-      - name: Cache verified Ghostty and Zig artifacts
+      - name: Cache verified Ghostty, Orator, and Zig artifacts
         if: needs.changes.outputs.build == 'true'
         # actions/cache v5
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
         with:
           path: |
             target/ghostty-prebuilt
+            target/orator-prebuilt
             target/toolchains
-          key: ghostty-v1-${{ runner.os }}-${{ runner.arch }}-alpine-3.24-rustup-musl-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**') }}
+          key: native-v2-${{ runner.os }}-${{ runner.arch }}-alpine-3.24-rustup-musl-${{ hashFiles('scripts/bootstrap_*.sh', 'scripts/lib/lock.sh', 'build_support/ghostty.rs', 'crates/lector-ghostty/build.rs', 'crates/lector-ghostty/bootstrap/**', 'crates/lector-ghostty/abi/**', 'crates/lector-tts/build.rs', 'crates/lector-tts/abi/**') }}
       - name: Prepare Alpine with the repository Rust toolchain
         if: needs.changes.outputs.build == 'true'
         id: alpine
@@ -485,7 +491,7 @@ jobs:
           workspaces: . -> target/cargo
           cmd-format: docker exec --user ${{ steps.alpine.outputs.uid }} lector-alpine {0}
           cache-bin: false
-          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY ORATOR
       - name: Build and inspect with pinned Rust on Alpine
         if: needs.changes.outputs.build == 'true'
         run: |
@@ -520,6 +526,15 @@ jobs:
         run: >-
           scripts/check-rust-toolchain --host x86_64-pc-windows-msvc
           --target x86_64-pc-windows-msvc
+      - name: Cache verified Orator and Zig artifacts
+        if: needs.changes.outputs.build == 'true'
+        # actions/cache v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: |
+            target/orator-prebuilt
+            target/toolchains
+          key: orator-v1-${{ runner.os }}-${{ runner.arch }}-x86_64-pc-windows-msvc-${{ hashFiles('crates/lector-tts/build.rs', 'crates/lector-tts/abi/**') }}
       - name: Identify Cargo cache inputs
         if: needs.changes.outputs.build == 'true'
         id: cargo-cache-key
@@ -535,7 +550,7 @@ jobs:
           key: ${{ steps.cargo-cache-key.outputs.key }}
           workspaces: . -> target/cargo
           cache-bin: false
-          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY
+          env-vars: CARGO CC CFLAGS CXX CMAKE RUST LECTOR GHOSTTY ORATOR
       - name: Build and inspect release lector-tts
         if: needs.changes.outputs.build == 'true'
         id: executable

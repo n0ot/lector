@@ -56,8 +56,12 @@ The notes below describe the library's platform backends.
   * NVDA via the [NVDA Controller Client](https://github.com/nvaccess/nvda/tree/master/extras/controllerClient) (requires shipping `nvdaControllerClient.dll` with your application)
   * Screen readers/SAPI via Tolk (requires `tolk` Cargo feature)
   * WinRT
-* Linux via [Speech Dispatcher](https://freebsoft.org/speechd)
-* macOS/iOS/tvOS/watchOS/visionOS via AVFoundation (macOS 10.14 and above)
+  * Orator (built-in statically linked synthesizer; select with `--backend orator`)
+* Linux
+  * Orca
+  * [Speech Dispatcher](https://freebsoft.org/speechd)
+  * Orator (built-in statically linked synthesizer; plays over PulseAudio/PipeWire, select with `--backend orator`)
+* macOS/iOS/tvOS/watchOS/visionOS via AVFoundation (macOS 10.14 and above) and Orator (macOS)
 * Android
 * WebAssembly
 

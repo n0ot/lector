@@ -17,9 +17,9 @@ const OUTER_READY: &[u8] = b"LECTOR-OUTER-SHELL-READY";
 const OUTER_PROMPT: &[u8] = b"LECTOR-OUTER-PROMPT>";
 const INNER_PROMPT: &[u8] = b"LECTOR-INNER-PROMPT>";
 const COMPATIBLE_ENVIRONMENT: &[u8] = b"ENV:xterm-256color:sync";
-const SPOKEN_READY: &str = "LECTOR dash- BELL dash- READY";
-const SPOKEN_READY_UPDATE: &str = "BELL dash- READY";
-const SPOKEN_OUTER_READY: &str = "OUTER dash- SHELL dash- READY";
+const SPOKEN_READY: &str = "LECTOR dash BELL dash READY";
+const SPOKEN_READY_UPDATE: &str = "BELL dash READY";
+const SPOKEN_OUTER_READY: &str = "OUTER dash SHELL dash READY";
 const HOST_SCREEN: &[u8] = b"HOST-SCREEN-BEFORE-LECTOR";
 const PARENT_AFTER: &[u8] = b"LECTOR-PARENT-AFTER:0";
 const PARENT_INPUT_LEAK: &[u8] = b"LECTOR-PARENT-INPUT-LEAK";
@@ -1577,7 +1577,7 @@ fn assert_outer_review_reads_inner_prompt(size: TestTerminalSize) {
         "outer Lector did not display its shell prompt"
     );
     assert!(
-        lector.wait_for_outer_speech(Duration::from_secs(2), "OUTER dash- PROMPT"),
+        lector.wait_for_outer_speech(Duration::from_secs(2), "OUTER dash PROMPT"),
         "outer shell prompt did not settle before nested launch; speech={:?}",
         lector.outer_speech()
     );
@@ -1592,7 +1592,7 @@ fn assert_outer_review_reads_inner_prompt(size: TestTerminalSize) {
 
     lector.send(b"lector\r");
     assert!(
-        lector.wait_for_inner_speech(Duration::from_secs(3), "INNER dash- PROMPT"),
+        lector.wait_for_inner_speech(Duration::from_secs(3), "INNER dash PROMPT"),
         "{}x{}: inner Lector did not read its own default-shell prompt; outer speech={:?}; inner speech={:?}",
         size.columns,
         size.rows,
@@ -1628,7 +1628,7 @@ fn assert_outer_review_reads_inner_prompt(size: TestTerminalSize) {
     assert!(
         lector.wait_for_exact_outer_speech(
             Duration::from_secs(2),
-            "LECTOR dash- INNER dash- PROMPT greater "
+            "LECTOR dash INNER dash PROMPT greater "
         ),
         "{}x{}: outer M-i did not read the nested Lector's default-shell prompt; outer speech={:?}; inner speech={:?}",
         size.columns,

@@ -11,6 +11,8 @@ GHOSTTY_INPUTS = ['build_support/ghostty.rs', 'scripts/lib/lock.sh',
                   'crates/lector-ghostty/bootstrap/bootstrap_ghostty.sh',
                   'crates/lector-ghostty/bootstrap/bootstrap_zig.sh',
                   'crates/lector-ghostty/bootstrap/lock.sh',
+                  'crates/lector-tts/build.rs',
+                  'crates/lector-tts/abi/orator_abi_probe.c',
                   'scripts/bootstrap_ghostty.sh', 'scripts/bootstrap_zig.sh',
                   '.github/scripts/tmux_cache_key.py']
 

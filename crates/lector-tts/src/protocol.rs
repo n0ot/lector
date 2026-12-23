@@ -329,7 +329,7 @@ pub enum SoundCue {
 }
 
 impl SoundCue {
-    #[cfg(any(target_vendor = "apple", windows, test))]
+    #[cfg(any(target_vendor = "apple", target_os = "linux", windows, test))]
     pub(crate) const fn wav(self) -> &'static [u8] {
         match self {
             Self::Top => include_bytes!("../assets/top.wav"),
