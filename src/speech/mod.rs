@@ -1067,7 +1067,14 @@ fn expand_speech_text(
                         write!(run_string, "{} {} ", grapheme, symbol.replacement)
                             .expect("writing to a String cannot fail")
                     }
-                    symbols::IncludeOriginal::After if level != symbols::Level::Character => {
+                    symbols::IncludeOriginal::After
+                        if level != symbols::Level::Character
+                            && preserves_original_after(
+                                grapheme,
+                                !processed.is_empty(),
+                                &text[run_end..],
+                            ) =>
+                    {
                         write!(run_string, " {}{} ", symbol.replacement, grapheme)
                             .expect("writing to a String cannot fail")
                     }
@@ -1140,6 +1147,29 @@ fn expand_speech_text(
     }
 
     source_offsets
+}
+
+fn is_opening_punctuation(grapheme: &str) -> bool {
+    matches!(
+        grapheme,
+        "(" | "[" | "{" | "¡" | "¿" | "“" | "‘" | "«" | "（" | "【" | "「" | "『"
+    )
+}
+
+fn preserves_original_after(grapheme: &str, has_prefix: bool, trailing: &str) -> bool {
+    if is_opening_punctuation(grapheme) {
+        return true;
+    }
+    if !has_prefix {
+        return false;
+    }
+    let rest = trailing.trim_start_matches(|ch| {
+        matches!(
+            ch,
+            '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '!' | '?' | '.' | '…'
+        )
+    });
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
 }
 
 fn append_exact_text(
@@ -1687,7 +1717,7 @@ mod tests {
         assert!(!before.repeat);
 
         speech.speak("a!", false).unwrap();
-        speech.speak("?a", true).unwrap();
+        speech.speak("a?", true).unwrap();
         speech.speak("!", false).unwrap();
         speech.remove_symbol("!");
         assert!(speech.symbol("!").is_none());
@@ -1696,7 +1726,56 @@ mod tests {
 
         assert_eq!(
             output.borrow().as_slice(),
-            ["a! before ", " after? a", " before "]
+            ["a! before ", "a after? ", " before "]
+        );
+    }
+
+    #[test]
+    fn mid_token_punctuation_omits_fabricated_original_boundaries() {
+        let (mut speech, output) = recorder();
+        speech.set_symbol_level(symbols::Level::All);
+
+        for sample in [
+            "foo.com",
+            ".gitignore",
+            ". /etc/profile",
+            "? help",
+            "3.14",
+            "1–2",
+            "a – b",
+            "Hello. Next.",
+            "Are you sure?",
+            "\"Hello?\"",
+            "foo?bar",
+            "println!(x)",
+            "std::io",
+            "a, b",
+            "1,000",
+            "foo()?.bar()",
+        ] {
+            speech.speak(sample, false).unwrap();
+        }
+
+        assert_eq!(
+            output.borrow().as_slice(),
+            [
+                "foo dot com",
+                " dot gitignore",
+                " dot   slash etc slash profile",
+                " question  help",
+                "3 dot 14",
+                "1 en dash 2",
+                "a  en dash–  b",
+                "Hello dot.  Next dot. ",
+                "Are you sure question? ",
+                " quote Hello question?  quote ",
+                "foo question bar",
+                "println bang  left paren( x) right paren ",
+                "std colon  colon io",
+                "a comma,  b",
+                "1 comma 000",
+                "foo left paren( ) right paren  question  dot bar left paren( ) right paren ",
+            ]
         );
     }
 
