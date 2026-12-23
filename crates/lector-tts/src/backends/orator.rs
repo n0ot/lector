@@ -39,7 +39,9 @@ use self::{
 
 static NEXT_UTTERANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-const STREAM_CHUNK_SAMPLES: usize = 1024;
+const FIRST_STREAM_CHUNK_SAMPLES: usize = 1024;
+const STREAM_CHUNK_SAMPLES: usize = 2048;
+const MAX_PUMP_CHUNKS_PER_STEP: usize = 16;
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -844,77 +846,8 @@ enum PlaybackStep {
 }
 
 fn step_playback(playback: &mut ActivePlayback, callbacks: &Mutex<Callbacks>) -> PlaybackStep {
-    if playback.cancel.is_cancelled() {
-        return PlaybackStep::Cancelled;
-    }
-
-    // Fill `pending_pcm` if empty and the source still has audio.
-    if playback.pending_pos >= playback.pending_pcm.len() && !playback.source_eof {
-        playback.pending_pcm.clear();
-        playback.pending_pos = 0;
-        if let PlaybackSource::Stream {
-            stream,
-            mixer,
-            emitted_samples,
-            speech_eof,
-        } = &mut playback.source
-        {
-            if !*speech_eof {
-                let mut chunk = vec![0i16; STREAM_CHUNK_SAMPLES];
-                let mut marks: Vec<PlaybackMark> = Vec::new();
-                match stream.next_chunk(&mut chunk, &mut marks) {
-                    Ok(StreamChunk::Samples(n)) => {
-                        if let Err(error) =
-                            mixer.mix_chunk(*emitted_samples, &mut chunk[..n], &marks)
-                        {
-                            return PlaybackStep::Failed(error);
-                        }
-                        playback.tracker.push_marks(&marks);
-                        *emitted_samples = emitted_samples.saturating_add(n);
-                        playback.total_emitted = *emitted_samples as u64;
-                        chunk.truncate(n);
-                        playback.pending_pcm = chunk;
-                    }
-                    Ok(StreamChunk::Eof) => {
-                        *speech_eof = true;
-                    }
-                    Ok(StreamChunk::Cancelled) => return PlaybackStep::Cancelled,
-                    Err(error) => return PlaybackStep::Failed(error),
-                }
-            }
-            if *speech_eof && playback.pending_pcm.is_empty() {
-                let mut chunk = vec![0i16; STREAM_CHUNK_SAMPLES];
-                match mixer.drain_tail(*emitted_samples, &mut chunk) {
-                    Ok(0) => {
-                        playback.source_eof = true;
-                    }
-                    Ok(n) => {
-                        *emitted_samples = emitted_samples.saturating_add(n);
-                        playback.total_emitted = *emitted_samples as u64;
-                        chunk.truncate(n);
-                        playback.pending_pcm = chunk;
-                    }
-                    Err(error) => return PlaybackStep::Failed(error),
-                }
-            }
-        }
-    }
-
-    // Push pending PCM samples to the output sink (non-blocking).
-    if playback.pending_pos < playback.pending_pcm.len() {
-        match playback
-            .sink
-            .write(&playback.pending_pcm[playback.pending_pos..])
-        {
-            Ok(written) => {
-                playback.pending_pos += written;
-                if playback.pending_pos >= playback.pending_pcm.len() {
-                    playback.pending_pcm.clear();
-                    playback.pending_pos = 0;
-                }
-            }
-            Err(error) => return PlaybackStep::Failed(error),
-        }
+    if let Some(early) = pump_playback_pcm(playback) {
+        return early;
     }
 
     if playback.source_eof
@@ -947,6 +880,98 @@ fn step_playback(playback: &mut ActivePlayback, callbacks: &Mutex<Callbacks>) ->
     }
 
     PlaybackStep::Continue
+}
+
+fn pump_playback_pcm(playback: &mut ActivePlayback) -> Option<PlaybackStep> {
+    for _ in 0..MAX_PUMP_CHUNKS_PER_STEP {
+        if playback.cancel.is_cancelled() {
+            return Some(PlaybackStep::Cancelled);
+        }
+
+        if playback.pending_pos >= playback.pending_pcm.len()
+            && !playback.source_eof
+            && let Some(early) = pull_next_chunk(playback)
+        {
+            return Some(early);
+        }
+
+        if playback.pending_pos < playback.pending_pcm.len() {
+            match playback
+                .sink
+                .write(&playback.pending_pcm[playback.pending_pos..])
+            {
+                Ok(0) => break,
+                Ok(written) => {
+                    playback.pending_pos += written;
+                    if playback.pending_pos >= playback.pending_pcm.len() {
+                        playback.pending_pcm.clear();
+                        playback.pending_pos = 0;
+                    }
+                }
+                Err(error) => return Some(PlaybackStep::Failed(error)),
+            }
+        } else if playback.source_eof {
+            break;
+        }
+    }
+    None
+}
+
+fn pull_next_chunk(playback: &mut ActivePlayback) -> Option<PlaybackStep> {
+    playback.pending_pcm.clear();
+    playback.pending_pos = 0;
+    let PlaybackSource::Stream {
+        stream,
+        mixer,
+        emitted_samples,
+        speech_eof,
+    } = &mut playback.source
+    else {
+        return None;
+    };
+
+    let chunk_size = if *emitted_samples == 0 {
+        FIRST_STREAM_CHUNK_SAMPLES
+    } else {
+        STREAM_CHUNK_SAMPLES
+    };
+    if !*speech_eof {
+        let mut chunk = vec![0i16; chunk_size];
+        let mut marks: Vec<PlaybackMark> = Vec::new();
+        match stream.next_chunk(&mut chunk, &mut marks) {
+            Ok(StreamChunk::Samples(n)) => {
+                if let Err(error) = mixer.mix_chunk(*emitted_samples, &mut chunk[..n], &marks) {
+                    return Some(PlaybackStep::Failed(error));
+                }
+                playback.tracker.push_marks(&marks);
+                *emitted_samples = emitted_samples.saturating_add(n);
+                playback.total_emitted = *emitted_samples as u64;
+                chunk.truncate(n);
+                playback.pending_pcm = chunk;
+            }
+            Ok(StreamChunk::Eof) => {
+                *speech_eof = true;
+            }
+            Ok(StreamChunk::Cancelled) => return Some(PlaybackStep::Cancelled),
+            Err(error) => return Some(PlaybackStep::Failed(error)),
+        }
+    }
+    if *speech_eof && playback.pending_pcm.is_empty() {
+        let mut chunk = vec![0i16; STREAM_CHUNK_SAMPLES];
+        match mixer.drain_tail(*emitted_samples, &mut chunk) {
+            Ok(0) => {
+                playback.source_eof = true;
+            }
+            Ok(n) => {
+                *emitted_samples = emitted_samples.saturating_add(n);
+                playback.total_emitted = *emitted_samples as u64;
+                chunk.truncate(n);
+                playback.pending_pcm = chunk;
+            }
+            Err(error) => return Some(PlaybackStep::Failed(error)),
+        }
+    }
+    None
 }
 
 fn emit_word_progress(
@@ -1182,6 +1207,87 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn step_playback_pumps_multiple_chunks_until_sink_backpressure() {
+        struct BoundedSink {
+            max_writes: usize,
+            writes: usize,
+            written_samples: Arc<AtomicUsize>,
+        }
+        impl PcmSink for BoundedSink {
+            fn write(&mut self, samples: &[i16]) -> Result<usize, Error> {
+                if self.writes >= self.max_writes {
+                    return Ok(0);
+                }
+                self.writes += 1;
+                self.written_samples
+                    .fetch_add(samples.len(), Ordering::AcqRel);
+                Ok(samples.len())
+            }
+            fn played_samples(&mut self) -> Result<u64, Error> {
+                Ok(0)
+            }
+            fn finish_writing(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn is_drained(&mut self) -> Result<bool, Error> {
+                Ok(false)
+            }
+            fn pause(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn resume(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn stop(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let mut handle = OratorHandle::open().expect("open Orator");
+        let text = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda.";
+        let stream = handle
+            .start_stream_indexed(text, None)
+            .expect("start Orator stream");
+        let cues = Arc::new(CueBank24k::new().expect("cue bank"));
+        let callbacks = Arc::new(Mutex::new(Callbacks::default()));
+        let written_samples = Arc::new(AtomicUsize::new(0));
+        let mut playback = ActivePlayback {
+            id: UtteranceId::Orator(999),
+            cancel: Arc::new(ActiveCancel::new()),
+            sink: Box::new(BoundedSink {
+                max_writes: 6,
+                writes: 0,
+                written_samples: Arc::clone(&written_samples),
+            }),
+            source: PlaybackSource::Stream {
+                stream,
+                mixer: StreamMixer::new(cues, &[], 1.0),
+                emitted_samples: 0,
+                speech_eof: false,
+            },
+            tracker: WordTracker::new(text),
+            pending_pcm: Vec::new(),
+            pending_pos: 0,
+            total_emitted: 0,
+            source_eof: false,
+            finish_notified: false,
+            paused: false,
+        };
+
+        assert!(matches!(
+            step_playback(&mut playback, &callbacks),
+            PlaybackStep::Continue
+        ));
+        // Must fill multiple chunks in a single worker pass instead of sleeping
+        // between every chunk (1024 first chunk + 5 * 2048 steady chunks = 11264).
+        let written = written_samples.load(Ordering::Acquire);
+        assert!(
+            written >= FIRST_STREAM_CHUNK_SAMPLES + STREAM_CHUNK_SAMPLES * 4,
+            "expected multi-chunk prefill into sink, got {written} samples"
+        );
     }
 
     #[test]
