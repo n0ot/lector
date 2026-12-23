@@ -25,18 +25,18 @@ const MIN_API: &str = "26";
 /// Nothing in _Bridge.java_ needs newer, and 8 keeps `d8`'s output stable across JDKs.
 const JAVA_RELEASE: &str = "8";
 
-const ORATOR_COMMIT: &str = "a1cb2453e80e981540f6ee5eb5cc29d476218d0b";
+const ORATOR_COMMIT: &str = "8f34d4a96fa33ee0445489cbaa51416e8ff1d782";
 const ORATOR_ARCHIVE_URL: &str =
-    "https://github.com/n0ot/orator/archive/a1cb2453e80e981540f6ee5eb5cc29d476218d0b.tar.gz";
+    "https://github.com/n0ot/orator/archive/8f34d4a96fa33ee0445489cbaa51416e8ff1d782.tar.gz";
 const ORATOR_ARCHIVE_SHA256: &str =
-    "18c5be2bed2a5b1f36298f0d720324fe237a01855fd9d084df72ec456cbee5b7";
+    "cc7dadc66a12626247ae96c4c611d1780be070da3edafb52205f912365228529";
 const REQUIRED_ZIG_VERSION: &str = "0.17.0";
 const ORATOR_ABI_PROBE: &str = "abi/orator_abi_probe.c";
 
 const ORATOR_OPTIONS_ZIG: &str = "\
 pub const unicode_names: bool = true;
 pub const learned_spelling: bool = true;
-pub const productive_word_rules: bool = false;
+pub const productive_word_rules: bool = true;
 pub const WeakWords = enum { none, timing, reduced, budget, contextual };
 pub const klatt_weak_words: WeakWords = .none;
 pub const klatt_compact_comma: bool = false;
@@ -215,6 +215,7 @@ fn build_orator() {
 
     let abi_probe_source = crate_root.join(ORATOR_ABI_PROBE);
     let abi_probe_sha = sha256_file(&abi_probe_source);
+    let options_sha = sha256_bytes(ORATOR_OPTIONS_ZIG.as_bytes());
 
     let _lock = DirLock::acquire(
         &build_root.join("bootstrap-locks").join("orator"),
@@ -227,6 +228,7 @@ fn build_orator() {
         &target,
         optimize,
         &abi_probe_sha,
+        &options_sha,
     ) {
         let zig_bin = ensure_zig(&toolchain_root);
         let source_dir = ensure_orator_source(&build_root);
@@ -245,6 +247,7 @@ fn build_orator() {
         let metadata = format!(
             "orator_commit={ORATOR_COMMIT}\n\
              orator_archive_sha256={ORATOR_ARCHIVE_SHA256}\n\
+             orator_options_sha256={options_sha}\n\
              zig_version={REQUIRED_ZIG_VERSION}\n\
              target={target}\n\
              optimize={optimize}\n\
@@ -347,6 +350,7 @@ fn orator_cache_is_valid(
     target: &str,
     optimize: &str,
     abi_probe_sha: &str,
+    options_sha: &str,
 ) -> bool {
     if !archive_path.is_file() || !metadata_path.is_file() {
         return false;
@@ -357,6 +361,7 @@ fn orator_cache_is_valid(
     let expected = [
         ("orator_commit", ORATOR_COMMIT),
         ("orator_archive_sha256", ORATOR_ARCHIVE_SHA256),
+        ("orator_options_sha256", options_sha),
         ("zig_version", REQUIRED_ZIG_VERSION),
         ("target", target),
         ("optimize", optimize),
@@ -804,6 +809,18 @@ fn pid_is_alive(pid: u32) -> bool {
 #[cfg(not(unix))]
 fn pid_is_alive(_pid: u32) -> bool {
     true
+}
+
+/// FIPS 180-4 SHA-256 hex digest of `bytes`, avoiding external build dependencies.
+fn sha256_bytes(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        write!(hex, "{byte:02x}").expect("write hex");
+    }
+    hex
 }
 
 /// FIPS 180-4 SHA-256 hex digest of `path`, avoiding external build dependencies.

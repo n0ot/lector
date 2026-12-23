@@ -56,8 +56,9 @@ fn tts_host_is_registry_publishable_and_matches_the_pinned_upstream() {
     assert!(!backend_manifest.contains("publish = false"));
 
     let tts_build = include_str!("../crates/lector-tts/build.rs");
-    assert!(tts_build.contains("a1cb2453e80e981540f6ee5eb5cc29d476218d0b"));
-    assert!(tts_build.contains("18c5be2bed2a5b1f36298f0d720324fe237a01855fd9d084df72ec456cbee5b7"));
+    assert!(tts_build.contains("8f34d4a96fa33ee0445489cbaa51416e8ff1d782"));
+    assert!(tts_build.contains("cc7dadc66a12626247ae96c4c611d1780be070da3edafb52205f912365228529"));
+    assert!(tts_build.contains("orator_options_sha256"));
     assert!(tts_build.contains(ghostty::REQUIRED_ZIG_VERSION));
     assert!(tts_build.contains("abi/orator_abi_probe.c"));
     assert!(tts_build.contains("ORATOR_PREBUILT_ROOT"));
