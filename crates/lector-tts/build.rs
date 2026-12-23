@@ -25,11 +25,11 @@ const MIN_API: &str = "26";
 /// Nothing in _Bridge.java_ needs newer, and 8 keeps `d8`'s output stable across JDKs.
 const JAVA_RELEASE: &str = "8";
 
-const ORATOR_COMMIT: &str = "8f34d4a96fa33ee0445489cbaa51416e8ff1d782";
+const ORATOR_COMMIT: &str = "2f1e79ea5e13c82b3e5a57c8ae170291da88d9ae";
 const ORATOR_ARCHIVE_URL: &str =
-    "https://github.com/n0ot/orator/archive/8f34d4a96fa33ee0445489cbaa51416e8ff1d782.tar.gz";
+    "https://github.com/n0ot/orator/archive/2f1e79ea5e13c82b3e5a57c8ae170291da88d9ae.tar.gz";
 const ORATOR_ARCHIVE_SHA256: &str =
-    "cc7dadc66a12626247ae96c4c611d1780be070da3edafb52205f912365228529";
+    "ee9672a4bd84954b2d68801da1c311238389e752f56f0a0076d1c3bfecc737a3";
 const REQUIRED_ZIG_VERSION: &str = "0.17.0";
 const ORATOR_ABI_PROBE: &str = "abi/orator_abi_probe.c";
 
